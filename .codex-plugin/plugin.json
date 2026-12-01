@@ -1,0 +1,26 @@
+{
+  "name": "futureaide-control",
+  "version": "2.6.1",
+  "description": "Cross-client headless subagent controller for Antigravity, Codex, and Claude: dispatch codex-cli, claude-cli, and agy-cli fleets by role or name with <50ms callbacks, isolated git worktrees, team board @mentions, proxy locks, and live token billing.",
+  "author": {
+    "name": "FutureAide"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "FutureAide Control",
+    "shortDescription": "Dispatch and coordinate headless codex-cli, claude-cli, and agy-cli helpers from Antigravity, Codex, or Claude.",
+    "longDescription": "Dispatch and coordinate named headless helpers across codex-cli, claude-cli, and agy-cli from Antigravity, Codex, or Claude without overriding your existing workflow. Supports role numbering, up to 20 concurrent tasks, isolated Git worktrees with safe merge, fast callback bridging, zero-polling futureaide-wait, Win32 Job Object process containment, shared team board @mentions, proxy enforcement, and token usage reporting. Requires Windows and Node.js 24.14+.",
+    "developerName": "FutureAide",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Dispatch two backend helpers in isolated git worktrees to implement endpoints and unit tests, then merge their changes",
+      "Dispatch a lead helper to coordinate frontend and backend helpers via the shared team board",
+      "Inspect current team status, active proxy routes, and token usage"
+    ]
+  },
+  "mcpServers": "./.mcp.json"
+}

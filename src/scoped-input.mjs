@@ -1,0 +1,1339 @@
+import {
+  dispatchExpired, targetOf, NATIVE_ANSWER_REFUSALS, terminalRound, uid, now, safeError,
+  normalizeTurnTimeoutOptions, normalizeTarget, effectiveTrustedCaller, assertName, inferRoleFromName,
+  modelProviderFor, isHeadlessCli, publicResult, textMessage, requireWritableTarget, ACTIVE, compactText,
+  terminalNotice, MISSING_THREAD_CODE, ownedTree, attributedChanges, treeCoverage, publicTree,
+  sumTwoUsages, normalizeRole, assertMemberPath,
+} from './scoped-projections.mjs';
+import { submissionRef } from './roster-store.mjs';
+import { actualModelName } from './model-selection.mjs';
+import {
+  fullSha, worktreeError, createWorktree, withWorktreeLock, preflightWorktree,
+  verifyRunDirectory, worktreePathKey, inheritedWorktreeAnchor,
+} from './worktree-guard.mjs';
+import { normalizeProxySpec } from './cli-proxy.mjs';
+import { TEAM_RESTORE_CREATION, TRUSTED_CALLER, callingThread } from './calling-context.mjs';
+import { assertRunRoleTier, authorizeManagedTool, mergeRunTaskDefaults, resolveRunDirectory, verifyManagedCaller } from './managed-cli-policy.mjs';
+import { canCreateManagedChild, managedRoleTier } from './team-config-defaults.mjs';
+import { randomUUID } from 'node:crypto';
+import { hostLabel, TARGET_LABELS } from './agent-backend.mjs';
+import { inputWakeCursor } from './scoped-wait.mjs';
+import { CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId, priorities } from './tool-contract.mjs';
+import { resolveTurnTimeoutMs } from './codex-cli-runner.mjs';
+
+const preflightBinding = Symbol('run workdir preflight');
+
+export function createScopedInput({
+  store, backendFor, roundMovedOn, dispatchRefused, expireInput, saveDispatch, rootTurnFor,
+  activeTurnSelection, sendDispatch, pendingIn, negotiateTree, checkHost, observe, ensureWorker,
+  effortReceipt, hasModelRequest, applyCallerDefaults, context, queryContext, resolveTeamRootOwnerId, visibleRecords,
+  config, ensureTargetBackend, resolveRequestedPin, nameModelPin, prepare, normalizeRequestedMode,
+  saveSupplementReceipt, retainMissingTreeFailure, drainSubmissions, settleDelivery,
+  requireSettledSubmissions, blockUndelivered, urgentSend, modeUnsupported,
+  assertExplicitSelectionForRunning, supplementReceipt, drainSupplements, selectionRequest,
+  invalidateRelease, withName, named, callSendUnkeyed, teamConfigPath, callCreate, callSend, capacityWatermarks,
+}) {
+  function currentTimeout(record, supplied = {}, { active = false } = {}) {
+    const tier = managedRoleTier(record, roleOptions);
+    const roleMinutes = { lead: 90, review: 45 }[tier];
+    let { timeoutMs, timeoutMinutes } = supplied;
+    if (timeoutMs === undefined && timeoutMinutes === undefined && active) {
+      timeoutMs = record.task?.turnTimeoutMs;
+      timeoutMinutes = record.task?.turnTimeoutMinutes;
+    }
+    if (timeoutMs === undefined && timeoutMinutes === undefined) {
+      timeoutMs = record.turnTimeoutMs;
+      timeoutMinutes = record.turnTimeoutMinutes ?? roleMinutes;
+    }
+    const ms = resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config: config.behavior ?? config });
+    return { timeoutMs: ms, timeoutMinutes: ms / 60000 };
+  }
+
+  function runReceipt(record, result, extra) {
+    if (extra?.contract !== '2.6' || !record) return {};
+    const selection = record.task?.modelSelection;
+    const model = result.actualModel ?? actualModelName(selection) ?? actualModelName(record.modelPin);
+    const effort = result.actualEffort ?? selection?.reasoningEffort ?? record.modelPin?.reasoningEffort;
+    const spec = [targetOf(record), model && (effort ? `${model} (${effort})` : model)].filter(Boolean).join(' · ');
+    return { spec, timeoutMinutes: currentTimeout(record, {}, { active: true }).timeoutMinutes };
+  }
+
+  function shortWakeCmd(owner) {
+    if (owner?.source !== 'claude-desktop') return 'futureaide-wait';
+    const native = owner.nativeSessionId?.toLowerCase();
+    if (!native || !isWakeConversationId(native)) return undefined;
+    const others = store.listOwners().filter(other => other.ownerId !== owner.ownerId);
+    for (let length = 8; length <= native.length; length++) {
+      const prefix = native.slice(0, length);
+      if (others.every(other => [other.nativeSessionId, other.conversationId, other.threadId, other.ownerId?.replace(/^owner-/, '')]
+        .every(value => !value?.toLowerCase().startsWith(prefix)))) return `futureaide-wait -c ${prefix}`;
+    }
+    return `futureaide-wait -c ${native}`;
+  }
+
+  function buildWakeCmd(owner, taskKeys, { batch = false, surface, after, extra } = {}) {
+    const keys = Array.isArray(taskKeys) ? taskKeys : [taskKeys];
+    if (!keys.length || keys.some(key => typeof key !== 'string' || !/^[a-f0-9][a-f0-9-]{0,127}$/i.test(key))) return undefined;
+    if (extra?.contract === '2.6') return shortWakeCmd(owner);
+    const conv = owner?.callerAgentId ? owner.ownerId : owner?.source === 'antigravity'
+      ? owner.conversationId
+      : (owner?.source === 'codex-desktop' ? owner.threadId : (owner?.ownerId ?? owner?.nativeSessionId));
+    if (conv != null && !isWakeConversationId(conv)) return undefined;
+    let cursor;
+    if (after) {
+      try { cursor = inputWakeCursor(store, owner, resolveTeamRootOwnerId(owner, extra), keys); }
+      catch { return undefined; } // The optional command must not mask a durable input receipt.
+    }
+    if (cursor && !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(cursor)) return undefined;
+    const modern = surface === CURRENT_SURFACE || Boolean(cursor);
+    if (after === 'required' && !cursor) return undefined;
+    const convArg = conv ? ` --conv "${conv}"` : '';
+    const barrierArg = batch || keys.length > 1 ? ' --barrier all' : '';
+    const afterArg = cursor ? ` --after "${cursor}"` : '';
+    return `futureaide-wait${convArg} ${modern ? '--task-keys' : '--keys'} "${keys.join(',')}"${modern ? ' --follow-chain' : ''}${barrierArg}${afterArg}`;
+  }
+
+  function confirmedAnswer(record, answer) {
+    const receipt = store.backendState(record.agentId)?.answers?.[answer.answerId];
+    const ids = receipt?.consumedQuestionIds;
+    const expected = answer.questionIdsSeen;
+    return Array.isArray(ids) && ids.length && (!receipt.taskId || receipt.taskId === record.task.taskId)
+      && Array.isArray(expected) && ids.length === expected.length && expected.every(id => ids.includes(id)) ? receipt : undefined;
+  }
+
+  function recoverLegacyAnswer(record, answer) {
+    const confirmed = confirmedAnswer(record, answer);
+    if (confirmed) Object.assign(answer, { questionIds: confirmed.consumedQuestionIds,
+      continuation: confirmed.continuation ?? `Parent answer:\n${answer.message}\nContinue the same task.`,
+      ...(confirmed.nativeAnswered ? { dispatched: true, nativeAnswered: true, accepted: true } : {}) });
+    else Object.assign(answer, { dispatched: true, undelivered: "explicit-answer-required" });
+    store.save(record);
+  }
+
+  async function resolveAnswer(record, answer, { questionIds } = {}) {
+    if (answer.questionIds) return true;
+    const backend = await backendFor(record);
+    if (roundMovedOn(record)) throw dispatchRefused();
+    const item = store.supplement(answer.answerId);
+    if (item && dispatchExpired(item.created)) {
+      expireInput(record, undefined, item);
+      saveDispatch(record);
+      return false;
+    }
+    let result;
+    try {
+      const canAnswer = () => {
+        const latest = store.get(record.agentId);
+        return !roundMovedOn(record, latest) && !latest.task.cancelRequested && (!item || !dispatchExpired(item.created));
+      };
+      result = confirmedAnswer(record, answer) ?? await backend.answer({ answerId: answer.answerId, message: answer.message,
+        ...(Array.isArray(questionIds) && questionIds.length ? { questionIds } : {}),
+        ...(targetOf(record) === 'codex-desktop' ? { canAnswer } : {}) });
+    } catch (error) {
+      if (targetOf(record) === 'codex-desktop' && NATIVE_ANSWER_REFUSALS.has(error.code)) {
+        Object.assign(answer, { dispatched: true, undelivered: error.code });
+        if (item) store.setSupplement(item.requestId, 'blocked', error.code);
+        saveDispatch(record);
+      }
+      throw error;
+    }
+    if (result?.notSent === true || !result?.consumedQuestionIds?.length) {
+      // A backend that found the named question gone (or found nothing pending at all)
+      // is a settled no-send. A different question that appeared meanwhile is reported
+      // as `question-changed` with its actual text; it was never given this answer.
+      // Mark the intent so the scheduler never retries it, and let answerLocked
+      // return the public receipt.
+      const reported = Array.isArray(result?.pendingQuestions) ? result.pendingQuestions : undefined;
+      const code = result?.notSent === true && reported?.length ? 'question-changed' : 'question-not-pending';
+      Object.assign(answer, { dispatched: true, undelivered: code });
+      if (item) store.setSupplement(item.requestId, 'blocked', code);
+      saveDispatch(record);
+      throw Object.assign(new Error(code === 'question-changed'
+        ? 'The question this answer belonged to is no longer pending; a different question is pending now, so nothing was sent.'
+        : 'This subagent has no unanswered question; nothing was sent.'),
+      { code, notSent: true, ...(reported ? { pendingQuestions: reported } : {}) });
+    }
+    if (questionIds && (result.consumedQuestionIds.length !== questionIds.length
+        || questionIds.some(id => !result.consumedQuestionIds.includes(id)))) {
+      throw Object.assign(new Error("The backend did not confirm the selected question IDs."), { code: "question-changed" });
+    }
+    answer.questionIds = result.consumedQuestionIds;
+    if (result.nativeAnswered === true) {
+      answer.dispatched = true;
+      answer.nativeAnswered = true;
+      answer.delivery = 'answered';
+      answer.accepted = true;
+      // A native card reply lands in the turn that asked. Read that exact root turn
+      // once so the receipt names it instead of leaving the caller to infer it.
+      if (targetOf(record) === 'codex-desktop') {
+        try {
+          const root = await rootTurnFor(record);
+          if (root.known && root.turnId) {
+            answer.turnId = root.turnId;
+            const active = activeTurnSelection(record, root);
+            answer.actualEffort = active?.actualEffort ?? active?.reasoningEffort ?? null;
+            answer.actualEffortSource = answer.actualEffort != null ? (active?.actualEffortSource ?? null) : null;
+          }
+        } catch { /* the answer already succeeded; its route stays as the card path */ }
+      }
+      if (record.observation?.questions) record.observation.questions = record.observation.questions.map(question =>
+        answer.questionIds.includes(question.id) ? { ...question, state: 'answered' } : question);
+    } else {
+      answer.continuation = result.continuation ?? `主控回答：\n${answer.message}\n请继续完成原任务。`;
+      if (result.nativeFallback === true) answer.nativeFallback = true;
+    }
+    saveDispatch(record);
+    return true;
+  }
+
+  // A headless CLI turn owns its session until it exits and reads the answer on
+  // the next turn. A Codex Desktop
+  // helper keeps working after its question is recorded: its answer is sent at once
+  // and the adapter steers it into the turn that is still running.
+  const answersMidTurn = record => targetOf(record) === 'codex-desktop';
+
+  /**
+   * Send every resolved answer that has not gone out yet, joined into one input. The
+   * last answer intent owns the selection frozen for that dispatch; an answer recorded
+   * before the field existed keeps the old live-pin fallback.
+   * @returns {Promise<object|undefined>} The dispatch, or undefined when nothing was due.
+   */
+  async function dispatchAnswers(record, view) {
+    const task = record.task;
+    if (task.cancelRequested) return undefined;
+    const ready = [];
+    let expired = false;
+    let queuedAnswer;
+    for (const answer of task.answers ?? []) {
+      if (answer.dispatched || !answer.questionIds) continue;
+      const item = store.supplement(answer.answerId);
+      const created = item?.created ?? answer.created;
+      if (created && dispatchExpired(created)) {
+        // The original input is already six hours old. There is no native write for a
+        // never-dispatched continuation, so nothing can be accepted; record the age as
+        // a settled blocked input instead of writing it or holding the final forever.
+        const placeholder = { requestId: item?.requestId ?? answer.answerId, kind: 'answer',
+          answerIds: [...answer.questionIds], state: 'unknown', accepted: false,
+          startedAt: created, requestedAt: created };
+        task.dispatches.push(placeholder);
+        expireInput(record, placeholder, item);
+        placeholder.state = 'unknown';
+        Object.assign(answer, { dispatched: true, undelivered: 'dispatch-expired', delivery: 'unknown' });
+        expired = true;
+        continue;
+      }
+      // A supplement used as an answer keeps its original request ID and
+      // enqueue time all the way to the adapter's last send check.
+      if (item) {
+        if (!ready.length) { ready.push(answer); queuedAnswer = item; }
+        break;
+      }
+      ready.push(answer);
+    }
+    if (expired) saveDispatch(record);
+    if (!ready.length) return undefined;
+    const last = ready.at(-1);
+    const frozen = Object.prototype.hasOwnProperty.call(last, 'modelSelection')
+      ? { model: last.modelSelection, freezeModel: true,
+        selectionExplicit: last.selectionExplicit === true,
+        ...(last.created ? { requestedAt: last.created } : {}) } : {};
+    const dispatch = await sendDispatch(record, ready.map(answer => answer.continuation).join('\n\n'), 'answer',
+      ready.flatMap(answer => answer.questionIds), queuedAnswer?.requestId ?? last.answerId, view,
+      { ...frozen, nativeAnswerIds: ready.map(answer => answer.answerId) });
+    if (!dispatch) return undefined;
+    // The answer's own inspect row must carry the route the native write actually took.
+    // A later poll cannot reconstruct which turn received the text from the name state.
+    for (const answer of ready) {
+      Object.assign(answer, {
+        delivery: dispatch.accepted ? 'answered'
+          : dispatch.delivery === 'unknown' ? 'unknown' : 'answer-pending',
+        ...(dispatch.turnId ? { turnId: dispatch.turnId } : {}),
+        ...(dispatch.afterTurnId ? { afterTurnId: dispatch.afterTurnId } : {}),
+        accepted: dispatch.accepted === true,
+      });
+    }
+    saveDispatch(record);
+    return dispatch;
+  }
+
+  /**
+   * The receipt for an answer whose question was consumed before it could be sent.
+   * It is deliberately not an error: nothing was written, and the caller is told
+   * which questions are pending now. A different pending question is never answered
+   * with this text, which would otherwise cross from the old question to the new one.
+   */
+  function consumedAnswer(record, view, reason = 'question-not-pending') {
+    return { name: record.name, answered: false, delivered: false, queued: false,
+      state: record.state, reason, pendingQuestions: pendingIn(view).map(question => question.message),
+      note: reason === 'question-changed'
+        ? 'The question this answer belonged to is no longer pending; a different question is pending now, so nothing was sent.'
+        : 'The question was already consumed or is no longer pending, so this answer was not sent.' };
+  }
+
+  async function answerLocked(record, message, answerId, { questionIds, modelSelection } = {}) {
+    if (!record.task || record.closed || record.task.cancelRequested) throw new Error('This subagent has no open task waiting for an answer.');
+    // A finished round cannot be answered: its question is only information by then.
+    if (terminalRound(record)) throw Object.assign(new Error('This subagent’s round has already ended, so the question is only information; the answer was not delivered.'),
+      { code: 'round-finished', terminal: true });
+    // Keep the pending state the caller could have seen before this call observes the
+    // target. If that question is gone but another one is pending, the answer belongs
+    // to the old question and must not consume the new one.
+    const seenPending = pendingIn(record.observation);
+    await negotiateTree(record);
+    await checkHost(record);
+    const view = await observe(record);
+    const pending = pendingIn(view);
+    const existing = answerId && (record.task.answers ?? []).find(answer => answer.answerId === answerId);
+    if (existing && (!existing.explicit || existing.message !== message
+        || (questionIds && (questionIds.length !== existing.questionIdsSeen?.length
+          || !questionIds.every(id => existing.questionIdsSeen.includes(id)))))) {
+      return consumedAnswer(record, view, "question-changed");
+    }
+    if (existing?.questionIds) return { name: record.name, answered: true, state: record.state, questionIds: existing.questionIds,
+      answerId: existing.answerId, ...(existing.nativeAnswered ? { delivery: "native-question" } : {}) };
+    const ordered = store.submissionsInOrder(record.agentId, record.task.taskId)
+      .filter(item => item.kind === "ask").map(item => submissionRef(item.id));
+    const selected = existing?.questionIdsSeen ?? questionIds ?? [ordered.find(id => pending.some(question => question.id === id))
+      ?? (seenPending[0]?.id ?? pending[0]?.id)].filter(Boolean);
+    const noSend = (reason, actual) => consumedAnswer(record, actual, reason);
+    if (!pending.length && !(existing && confirmedAnswer(record, existing))) return noSend("question-not-pending", view);
+    if ((!selected.length || !selected.every(id => pending.some(question => question.id === id)))
+        && !(existing && confirmedAnswer(record, existing))) return noSend("question-changed", view);
+    record.task.answers ??= [];
+    const answer = existing ?? { answerId: answerId ?? uid("answer"), message, dispatched: false, explicit: true,
+      questionIdsSeen: selected, created: now(), modelSelection: modelSelection ? { ...modelSelection } : null };
+    if (!existing) record.task.answers.push(answer);
+    if (!store.saveAnswerWithTaskKey(record, answer.answerId)) throw dispatchRefused();
+    try {
+      if (!(await resolveAnswer(record, answer, { questionIds: answer.questionIdsSeen }))) {
+        return { name: record.name, answered: false, state: record.state, error: safeError(dispatchRefused('dispatch-expired')) };
+      }
+    } catch (error) {
+      // The backend may lose the same race after the preflight: its question was
+      // consumed between observe() and the native write. That is a settled no-send,
+      // not a failed answer, so keep its intent from being retried and report it.
+      if (error?.code === 'question-not-pending' || error?.code === 'question-changed'
+          || error?.code === 'native-question-not-pending') {
+        if (!answer.questionIds && !answer.dispatched) {
+          Object.assign(answer, { dispatched: true, undelivered: error.code });
+          saveDispatch(record);
+        }
+        // The preflight page still showed the question the backend just refused.
+        // Prefer the bridge's own actual pending list; otherwise read once more so
+        // pendingQuestions describes the actual state, not that stale page. A failed
+        // read means no pending question is provable.
+        let actual;
+        if (Array.isArray(error.pendingQuestions)) {
+          actual = { questions: error.pendingQuestions.map((message, index) => ({
+            id: `pending-${index}`, message, state: 'pending' })) };
+        } else {
+          actual = { questions: [] };
+          try { actual = await observe(record); } catch { /* keep the empty state */ }
+        }
+        return consumedAnswer(record, actual,
+          error.code === 'question-changed' ? 'question-changed' : 'question-not-pending');
+      }
+      if (error?.notSent !== true && !NATIVE_ANSWER_REFUSALS.has(error.code)) {
+        record.error = safeError(error); saveDispatch(record); await ensureWorker(record);
+      }
+      throw error;
+    }
+    // A final report seals its task: the helper has finished and reads nothing more.
+    // An answer that comes after it still closes the question, which releases the held
+    // report, but it is never written into the conversation, and the caller is told
+    // exactly that instead of "resuming".
+    if (!answer.nativeAnswered && [...(record.task.reports ?? []), ...(view.reports ?? [])].some(report => report.final === true)) {
+      answer.dispatched = true; answer.undelivered = 'final-submitted';
+      store.save(record);
+      await ensureWorker(record, { wake: true });
+      return { name: record.name, answered: false, state: record.state, answerId: answer.answerId,
+        error: { code: 'answer-not-delivered', message: `“${record.name}” had already submitted its final report, so this answer was not delivered. The final report is released to you now; if the work should continue, assign it again with futureaide_run.` } };
+    }
+    record.state = 'running'; record.task.state = 'running'; store.save(record);
+    await ensureWorker(record, { wake: true });
+    return { name: record.name, answered: true, state: 'resuming', answerId: answer.answerId, questionIds: answer.questionIds,
+      ...(answer.nativeAnswered ? { delivery: 'native-question', ...(answer.turnId ? { turnId: answer.turnId } : {}) } : answer.nativeFallback ? { delivery: 'continuation-queued' } : {}),
+      ...effortReceipt(answer.modelSelection, answer.actualEffort ?? null, undefined, answer.actualEffortSource),
+      actualModel: actualModelName(answer.modelSelection) ?? actualModelName(record.model) };
+  }
+
+  const roleOptions = { teamConfigPath };
+  function verifyRunCaller(caller) {
+    if (caller?.source !== 'managed-cli') return undefined;
+    return verifyManagedCaller(store, { agentId: caller.parentAgentId, taskId: caller.callerTaskId,
+      requestId: caller.callerRequestId, target: caller.target, ownerId: caller.ownerId,
+      workspace: caller.workspace, role: caller.callerRole });
+  }
+
+  function checkRunBinding(existing, { role_tier, target, baseSha, lifetime, workspaceMode }) {
+    if (role_tier !== undefined && managedRoleTier(existing, roleOptions) !== role_tier) {
+      throw Object.assign(new Error('An existing name cannot change its role tier.'), { code: 'role-tier-conflict' });
+    }
+    const wanted = target !== undefined ? normalizeTarget(target) : undefined;
+    if (wanted !== undefined && wanted !== targetOf(existing)) {
+      throw Object.assign(new Error(`The name “${existing.name}” is already bound to ${hostLabel(existing)}; it cannot run on ${TARGET_LABELS[wanted]}. Omit target to continue this name, or use another name.`), { code: 'target-conflict' });
+    }
+    if (baseSha !== undefined && existing.worktreeBaseHead?.toLowerCase() !== baseSha.toLowerCase()) {
+      throw worktreeError('worktree-base-conflict', 'An existing name cannot change its worktree base.');
+    }
+    if (workspaceMode !== undefined && workspaceMode !== (existing.workspaceMode ?? 'inherit')) {
+      throw worktreeError('worktree-binding-changed', 'An existing name cannot change its workspace mode.');
+    }
+    if (lifetime !== undefined && lifetime !== existing.lifetime) {
+      throw Object.assign(new Error(`The name “${existing.name}” is already a ${existing.lifetime} subagent; omit lifetime, pass ${existing.lifetime}, or use another name.`), { code: 'lifetime-conflict' });
+    }
+  }
+
+  async function preflightRunWorkspace(owner, parent, { workdir, workspaceMode, baseSha }, existing) {
+    if (workspaceMode !== undefined && !['inherit', 'worktree'].includes(workspaceMode)) {
+      throw worktreeError('invalid-workspace-mode', 'workspaceMode must be "inherit" or "worktree".');
+    }
+    const authority = parent ? parent.workspace : owner.workspace ?? config.workspace;
+    const directory = workdir !== undefined ? resolveRunDirectory(authority, workdir) : undefined;
+    if (existing) {
+      if (directory && worktreePathKey(directory.source) !== worktreePathKey(
+        resolveRunDirectory(existing.callerWorkspace ?? existing.workspace, '.').source)) {
+        throw worktreeError('worktree-binding-changed', 'An existing name cannot change its workdir.');
+      }
+      if (existing.workdirBinding) {
+        const binding = existing.workdirBinding;
+        const directParent = binding.parentAgentId && store.get(binding.parentAgentId);
+        if ((existing.parentAgentId ?? null) !== binding.parentAgentId
+            || (binding.parentAgentId && (!directParent || directParent.closed))) {
+          throw worktreeError('worktree-binding-changed', 'The original direct parent changed.');
+        }
+        await verifyRunDirectory(binding, binding.parentAgentId ? directParent.workspace
+          : store.owner(existing.ownerId)?.workspace ?? (existing.ownerId === owner.ownerId ? authority : undefined), directParent);
+      }
+      return;
+    }
+    const isolation = workspaceMode === 'worktree' && await preflightWorktree(directory?.source ?? authority, baseSha, {
+      workspaceAnchor: parent?.repoRoot ?? parent?.workspaceAnchor, directory, parent,
+    });
+    if (!directory) return;
+    return { ...directory, parentAgentId: parent?.agentId ?? null,
+      ...(isolation ? { checkout: isolation.checkout, base: isolation.base, subdir: isolation.subdir } : {}) };
+  }
+
+  async function entryCreate({ name, role, role_tier, priority, lifetime: rawLifetime, target: rawTarget, model: rawModel, effort: rawEffort, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, timeoutMinutes, timeoutMs, _revivedSessionId, _revivedFrom, _revivedReadOnlyScout, _revivedRoleTier, [preflightBinding]: preparedBinding } = {}, extra) {
+    const restoration = extra?.[TEAM_RESTORE_CREATION];
+    const boardRoute = restoration?.boardRoute;
+    if (!boardRoute) store.assertIntakeOpen();
+    const caller = effectiveTrustedCaller(extra);
+    const verified = verifyRunCaller(caller);
+    assertRunRoleTier(role_tier, verified, roleOptions);
+    if (restoration && caller?.source === 'managed-cli') {
+      throw worktreeError('permission-denied', 'A managed dispatch cannot substitute archived owner authority.');
+    }
+    const normalizedTimeout = normalizeTurnTimeoutOptions({ timeoutMs, timeoutMinutes });
+    const callerHasModelRequest = hasModelRequest({ model: rawModel, effort: rawEffort });
+    const {
+      explicitRole,
+      target,
+      model,
+      effort,
+      lifetime,
+      autoFilledModel,
+    } = applyCallerDefaults({ role, target: rawTarget, model: rawModel, effort: rawEffort, lifetime: rawLifetime });
+    const resolvedWorkspaceMode = workspaceMode ?? workspace_mode ?? (worktree === true ? 'worktree' : worktree === false ? 'inherit' : 'inherit');
+    if (!['inherit', 'worktree'].includes(resolvedWorkspaceMode)) {
+      throw Object.assign(new Error('workspaceMode must be "inherit" or "worktree".'), { code: 'invalid-workspace-mode' });
+    }
+    if (boardRoute && resolvedWorkspaceMode !== 'inherit') {
+      throw worktreeError('board-route-stale', 'A pending board route can only revive its archived workspace binding.');
+    }
+    if (baseSha !== undefined && (resolvedWorkspaceMode !== 'worktree' || !fullSha(baseSha))) {
+      throw worktreeError('invalid-base-sha', 'baseSha requires a worktree and a full hexadecimal commit SHA.');
+    }
+    if (!['once', 'persistent'].includes(lifetime)) throw new Error('lifetime must be once or persistent.');
+    let normalizedProxyOverride;
+    if (proxy !== undefined && proxy !== null && proxy !== '') {
+      const proxyStr = typeof proxy === 'string' ? proxy.trim().toLowerCase() : '';
+      if (proxyStr !== 'faswitch' && proxyStr !== 'auto') {
+        normalizeProxySpec(proxy);
+        normalizedProxyOverride = typeof proxy === 'string' && /^\d{1,5}$/.test(proxy.trim())
+          ? Number.parseInt(proxy.trim(), 10)
+          : proxy;
+      }
+    }
+    const backendTarget = normalizeTarget(target);
+    let owner = restoration ? store.owner(restoration.ownerId)
+      : await (workdir === undefined ? context(extra) : queryContext(extra));
+    if (!owner) throw worktreeError('permission-denied', 'The archived team owner no longer exists.');
+    const rootOwnerId = restoration ? owner.ownerId : resolveTeamRootOwnerId(owner, extra);
+    const restoreParent = restoration?.parentAgentId ? store.get(restoration.parentAgentId) : undefined;
+    if (restoration?.parentAgentId && (!restoreParent || restoreParent.closed)) {
+      throw worktreeError(restoreParent ? 'parent-closed' : 'parent-missing', 'The archived member has no open parent.');
+    }
+    const managedParent = verified && store.get(verified.callerAgentId);
+    if (verified && !managedParent) {
+      throw worktreeError('parent-missing', 'The managed parent session no longer exists.');
+    }
+    if (managedParent && (typeof managedParent.workspace !== 'string' || !managedParent.workspace)) {
+      throw worktreeError('worktree-binding-changed', 'The managed parent session has no verified direct workspace.');
+    }
+    const expectedParent = managedParent && { agentId: verified.callerAgentId, ownerId: verified.ownerId,
+      taskId: verified.callerTaskId, requestId: verified.callerRequestId, target: verified.target,
+      workspace: managedParent.workspace };
+    const parent = restoreParent ?? managedParent
+      ?? (restoration || caller ? undefined : store.agentForCodexThread(callingThread(extra), { includeAutoClosed: true }));
+
+    let chosenName;
+    if ((name === undefined || (typeof name === 'string' && !name.trim())) && explicitRole) {
+      const teamMembers = visibleRecords(rootOwnerId).all;
+      const ownMembers = store.list(owner.ownerId);
+      const stubs = store.listAgentStubs(rootOwnerId);
+      const usedNames = new Set([
+        ...teamMembers.map(r => r.name),
+        ...ownMembers.map(r => r.name),
+        ...stubs.map(s => s.name),
+      ]);
+      let seq = 1;
+      while (usedNames.has(`${explicitRole}${seq}`)) seq += 1;
+      chosenName = assertName(`${explicitRole}${seq}`);
+    } else {
+      chosenName = assertName(name);
+    }
+    const resolvedRole = explicitRole ?? inferRoleFromName(chosenName);
+    const agentId = uid('agent');
+    const workspaceParent = restoreParent ?? managedParent;
+    const baseWorkspace = workspaceParent?.workspace ?? owner.workspace ?? config.workspace;
+    const workspaceAnchor = workspaceParent?.repoRoot ?? workspaceParent?.workspaceAnchor;
+    const childRole = { role: resolvedRole, roleTier: role_tier ?? _revivedRoleTier,
+      target: backendTarget, lifetime, workspaceMode: resolvedWorkspaceMode, proxyOverride: normalizedProxyOverride,
+      readOnlyScout: caller?.readOnlyScout === true || _revivedReadOnlyScout === true };
+    if (managedParent && !canCreateManagedChild(managedParent, childRole, roleOptions)) {
+      throw worktreeError('permission-denied', 'This caller cannot create a member with that effective role.');
+    }
+    const workdirBinding = preparedBinding ?? (workdir === undefined ? undefined
+      : await preflightRunWorkspace(owner, managedParent, { workdir, workspaceMode: resolvedWorkspaceMode, baseSha }));
+    if (workdirBinding && !restoration) {
+      owner = await context(extra);
+      const currentParent = managedParent && store.get(managedParent.agentId);
+      const authority = managedParent ? currentParent?.workspace : owner.workspace ?? config.workspace;
+      if (authority !== workdirBinding.authority) {
+        throw worktreeError('worktree-binding-changed', 'The direct caller workspace changed before creation.');
+      }
+      if (!workdirBinding.checkout) await verifyRunDirectory(workdirBinding, authority, currentParent);
+    }
+    const selectedWorkspace = workdirBinding?.source ?? baseWorkspace;
+    const inheritedAnchor = !workdirBinding ? workspaceAnchor
+      : resolvedWorkspaceMode === 'inherit' && await inheritedWorktreeAnchor(selectedWorkspace, managedParent);
+    const isolated = resolvedWorkspaceMode === "worktree"
+      ? await createWorktree(selectedWorkspace, chosenName.replace(/[^a-zA-Z0-9\u4e00-\u9fa5._-]+/g, "-")
+        + "-" + agentId.slice(6, 14), workdirBinding?.base ?? baseSha, {
+        workspaceAnchor, directory: workdirBinding, parent: managedParent, signal: extra?.signal,
+      }) : undefined;
+    const rollbackWorktree = async () => {
+      if (!isolated) return;
+      const { removeVerifiedWorktree } = await import('./scoped-worktree.mjs');
+      return withWorktreeLock(isolated.repoRoot, () => removeVerifiedWorktree({ ...isolated, rootWorkspace: isolated.repoRoot }),
+        { operation: 'create' });
+    };
+
+    const record = {
+      ...(priority === undefined ? {} : { priority }),
+      agentId,
+      ownerId: owner.ownerId,
+      sessionId: uid('session-codex'),
+      name: chosenName,
+      ...(resolvedRole ? { role: resolvedRole } : {}),
+      ...(role_tier !== undefined || _revivedRoleTier != null ? { roleTier: role_tier ?? _revivedRoleTier } : {}),
+      lifetime,
+      target: backendTarget,
+      workspace: isolated?.workspace ?? selectedWorkspace,
+      ...(isolated ? { ...isolated, workspaceMode: "worktree", rootWorkspace: isolated.repoRoot } : {}),
+      ...(workdirBinding ? { workdirBinding } : {}),
+      ...(!isolated && inheritedAnchor ? { workspaceAnchor: inheritedAnchor } : {}),
+      ...(caller?.readOnlyScout === true || _revivedReadOnlyScout === true ? { readOnlyScout: true } : {}),
+      ...(_revivedFrom ? { revivedFrom: _revivedFrom } : {}),
+      ...(normalizedProxyOverride !== undefined ? { proxyOverride: normalizedProxyOverride } : {}),
+      ...(normalizedTimeout.timeoutMs !== undefined ? { turnTimeoutMs: normalizedTimeout.timeoutMs } : {}),
+      ...(normalizedTimeout.timeoutMinutes !== undefined ? { turnTimeoutMinutes: normalizedTimeout.timeoutMinutes } : {}),
+      state: 'creating',
+      createdAt: now(),
+      updatedAt: now(),
+      history: [],
+      ...(parent ? { parentAgentId: parent.agentId } : {}),
+    };
+    const requireOpenParent = Boolean(parent);
+    try {
+      await ensureTargetBackend(record);
+      {
+        // Resolve against the live target catalog before the name exists, so a typo
+        // creates nothing and a valid pin is part of the first durable record.
+        let preview;
+        let pinModel = model;
+        try {
+          preview = await resolveRequestedPin(record, { model, effort });
+        } catch (error) {
+          if (callerHasModelRequest) throw error;
+          if (autoFilledModel && error?.code === 'model-not-found') {
+            pinModel = undefined;
+            preview = await resolveRequestedPin(record, effort !== undefined ? { effort } : {}).catch(() => undefined);
+          } else if (autoFilledModel && error?.code === 'model-catalog-unavailable' && model) {
+            preview = {
+              provider: modelProviderFor(backendTarget),
+              model,
+              ...(effort ? { reasoningEffort: effort } : {}),
+              requestedEffort: effort ?? null,
+              effortSource: effort ? 'role-default' : null,
+              selectedEffort: effort ?? null,
+            };
+          }
+        }
+        if (preview) record.creationSelection = preview;
+        if (preview && pinModel !== undefined) record.modelPin = nameModelPin(record, preview);
+        if (effort !== undefined) record.pendingEffort = effort;
+      }
+      if (workdirBinding && !workdirBinding.checkout) {
+        await verifyRunDirectory(workdirBinding, workdirBinding.authority, managedParent);
+      }
+      store.insert(record, { requireOpenParent, intake: true, boardRoute, ...(expectedParent ? { expectedParent, roleOptions } : {}) });
+    } catch (error) {
+      await rollbackWorktree();
+      throw error;
+    }
+    if (extra) extra[Symbol.for('futureaide.feedbackDispatchScope')] = { agentId: record.agentId, taskId: null };
+    return store.locked(record.agentId, async () => {
+      if (!store.get(record.agentId)) throw new Error('This subagent was removed while it was being created.');
+      try {
+        await prepare(record);
+        if (_revivedSessionId && isHeadlessCli(backendTarget)) {
+          const currentNative = store.backendState(record.agentId) ?? { seq: 0, requests: {}, answers: {}, answered: [] };
+          if (backendTarget === 'codex-cli') {
+            store.saveBackendState(record.agentId, { ...currentNative, threadId: _revivedSessionId, started: true });
+          } else if (backendTarget === 'claude-cli') {
+            store.saveBackendState(record.agentId, { ...currentNative, sessionId: _revivedSessionId, started: true });
+          } else if (backendTarget === 'agy-cli') {
+            store.saveBackendState(record.agentId, { ...currentNative, conversationId: _revivedSessionId, started: true });
+          }
+        }
+        const receipt = { ...publicResult(record), created: true, modelRequestsStarted: 0,
+          // A creation receipt reports the resolved pin even when the target has
+          // no session-level selection API yet; list/wait still report only an
+          // observed actual model.
+          actualModel: actualModelName(record.model) ?? actualModelName(record.modelPin) };
+        return { ...receipt, ...runReceipt(record, receipt, extra),
+          ...(extra?.contract === '2.6' ? { wakeCmd: shortWakeCmd(owner) } : {}) };
+      } catch (error) {
+        const failedWhileDraining = boardRoute && store.intakeSealed();
+        record.state = failedWhileDraining ? 'failed' : 'reconnecting';
+        record.error = safeError(error);
+        store.save(record);
+        if (!failedWhileDraining) await ensureWorker(record);
+        return { ...publicResult(record), created: false };
+      }
+    });
+  }
+
+  async function entrySendUnkeyed({ name, message, model, effort, mode, priority, defaultPriority, timeoutMinutes, timeoutMs, surface, requestId: inputId }, extra, setReceiptOwner) {
+    store.assertIntakeOpen();
+    textMessage(message);
+    const normalizedTimeout = normalizeTurnTimeoutOptions({ timeoutMs, timeoutMinutes });
+    const requestedMode = normalizeRequestedMode(mode, surface);
+    const modern = surface === 'v2.5';
+    const priorityFor = record => priority ?? (defaultPriority !== undefined
+      ? record.manualPriority ?? defaultPriority
+      : requestedMode === 'urgent' ? 'high' : record.manualPriority ?? record.priority ?? 'normal');
+    let request = { model, effort };
+    let wantsSelection = hasModelRequest(request);
+    const supplementStates = new Set(['running', 'awaiting_input', 'awaiting_report', 'reconnecting']);
+    let enteredOperation = false;
+    let assignment;
+    const assignmentFor = owner => ({
+      rootOwnerId: resolveTeamRootOwnerId(owner, extra),
+      authorAgentId: owner.callerAgentId ?? (!effectiveTrustedCaller(extra)
+        ? store.agentForCodexThread(callingThread(extra))?.agentId ?? null : null),
+    });
+    // What this call means on this target when the caller did not name a mode.
+    // A headless CLI supplement is read between turns. Codex Desktop can
+    // add an ordinary supplement to the live turn when one is running (= steer).
+    const effectiveMode = (record, { answer = false, start = false } = {}) => {
+      if (requestedMode) return requestedMode === 'urgent' ? 'steer' : requestedMode;
+      if (answer || start) return 'steer';
+      return modern || isHeadlessCli(targetOf(record)) ? 'queue' : 'steer';
+    };
+    const queued = (record, pin, extraReceipt = {}) => ({
+      name: record.name, accepted: false, queued: true, state: record.state,
+      requestId: extraReceipt.requestId,
+      ...(extraReceipt.taskKey ? { taskKey: extraReceipt.taskKey } : {}),
+      mode: extraReceipt.mode ?? 'steer',
+      delivery: extraReceipt.delivery ?? 'local-pending',
+      ...(extraReceipt.afterTurnId ? { afterTurnId: extraReceipt.afterTurnId } : {}),
+      ...(extraReceipt.turnId ? { turnId: extraReceipt.turnId } : {}),
+      // The receipt reports the full ID resolved for this input, not a stale
+      // display value from before the pin changed.
+      ...effortReceipt(pin),
+
+      actualModel: actualModelName(pin) ?? actualModelName(record.model),
+      ...(record.callbackBlocked ? { callbackError: { code: 'native-callback-unavailable', message: 'The desktop does not permit background reports to this native multi-agent v2 sub-agent.' } } : {}),
+    });
+    const queue = async (record, pin, { usePinnedModel = false, savePin = false,
+      requestId = uid('request'), mode, selectionExplicit = false, afterTurnId } = {}) => {
+      if (!pin) pin = await resolveRequestedPin(record, request);
+      usePinnedModel = false;
+      const previous = record.modelPin;
+      if (savePin && request.model !== undefined) record.modelPin = { provider: pin.provider, model: pin.model };
+      let changed;
+      try {
+        // With no explicit selection the SQL copies the live pin in the same
+        // INSERT SELECT, so a poll's stale body cannot overwrite a newer value.
+        changed = store.enqueueSupplement(record, requestId, message, pin ? { ...pin } : undefined,
+          { ...(usePinnedModel ? { usePinnedModel: true } : {}), ...(savePin ? { saveRecord: true } : {}),
+            mode: mode ?? 'steer', selectionExplicit: selectionExplicit === true, priority: priorityFor(record), assignment });
+      } catch (error) {
+        if (savePin) record.modelPin = previous;
+        throw error;
+      }
+      if (!changed) {
+        if (savePin) record.modelPin = previous;
+        throw Object.assign(new Error('The task changed, stopped or is no longer accepting supplements.'), { code: 'supplement-unavailable' });
+      }
+      const taskKey = store.saveTaskKey(record.ownerId, record.agentId, requestId, mode === 'queue' ? null : record.task?.taskId);
+      await ensureWorker(store.get(record.agentId) ?? record, { wake: true });
+      const current = store.get(record.agentId) ?? record;
+      const queuedMode = mode ?? 'steer';
+      // A steer is never registered behind a turn. Only an explicit queue may carry
+      // the afterTurnId it waits behind, even if a caller passes one by mistake.
+      const waitTurnId = queuedMode === 'queue' ? afterTurnId : undefined;
+      // A queue that the caller can already place behind a named turn persists that
+      // route now, so the first inspect after this receipt says the same thing.
+      if (waitTurnId) saveSupplementReceipt(requestId, 'queued', null,
+        { delivery: 'after-current', afterTurnId: waitTurnId, mode: queuedMode,
+          accepted: false, queued: true, selectionExplicit: selectionExplicit === true });
+      // The INSERT SELECT may have captured a newer live pin than this caller
+      // read; report the selection actually frozen on the queued row.
+      const frozen = (store.supplements(record.agentId) ?? []).find(item => item.requestId === requestId)?.selection;
+      return queued(current, pin ?? frozen ?? current.modelPin,
+        { requestId, taskKey, mode: queuedMode, delivery: waitTurnId ? 'after-current' : 'local-pending',
+          ...(waitTurnId ? { afterTurnId: waitTurnId } : {}) });
+    };
+    // The no-wait path is only for a supplement that changes no selection: the
+    // INSERT SELECT itself freezes the current pin. An explicit model/effort must
+    // take the ordinary 10s lock so a poll cannot save an older body over modelPin.
+    const enqueueWithoutWait = async (record, { mode, afterTurnId } = {}) => {
+      const fresh = store.get(record.agentId) ?? record;
+      return queue(fresh, undefined, { usePinnedModel: true, mode, afterTurnId });
+    };
+    // Named so the busy retry below runs exactly this body against a fresh record.
+    const operation = async (record, owner) => {
+      assignment = assignmentFor(owner);
+      enteredOperation = true;
+      setReceiptOwner?.(owner);
+      requireWritableTarget(record);
+      const closing = ['cleaning', 'cleanup_failed', 'creating', 'supplement_blocked'];
+      if (record.closed || closing.includes(record.state)) throw new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+      retainMissingTreeFailure(record);
+      // A terminal row may still have a callback accepted by another process.
+      // Fold it into that round before deciding whether this input is a new task.
+      if (!ACTIVE.has(record.state) || terminalRound(record)) {
+        await drainSubmissions(record, { currentOnly: true, readOnDemand: true });
+      }
+      let previousReport;
+      if (record.state === 'delivery_pending') {
+        const prior = (record.task?.reports ?? []).filter(report => !report.failure).at(-1);
+        previousReport = prior ? { delivered: prior.delivery.state === 'delivered',
+          summary: compactText(prior.message, 299) } : undefined;
+        await settleDelivery(record);
+        // Settling a one-shot agent's final finishes its task and removes the name on
+        // the spot, so the ordinary closing error applies instead of a new dispatch.
+        if (record.closed || !store.get(record.agentId) || closing.includes(record.state)) throw new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+        await requireSettledSubmissions(record);
+        if (record.state === 'delivery_pending') {
+          // The caller is demonstrably still here (it just called send). Stop
+          // waiting for confirmation, keep the body, and let the new task start.
+          for (const report of record.task?.reports ?? []) {
+            if (!terminalNotice(report.delivery)) blockUndelivered(report.delivery, 'unconfirmed',
+              'A new task was assigned before this report’s delivery was confirmed. Its body is kept.');
+          }
+          await settleDelivery(record);
+          const latest = store.get(record.agentId);
+          if (!latest || latest.closed || closing.includes(latest.state)) throw new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+          record = latest;
+        }
+        const latest = store.get(record.agentId);
+        if (latest) record = latest;
+        if (previousReport) previousReport.delivered = previousReport.delivered === true
+          || (record.task?.reports ?? []).filter(report => !report.failure).at(-1)?.delivery.state === 'delivered';
+      }
+      if (!record.created) throw new Error('This subagent is still connecting; check its list status before sending a task.');
+
+      const stoppedTask = Boolean(terminalRound(record));
+      if (!ACTIVE.has(record.state) || stoppedTask) await requireSettledSubmissions(record);
+      const pendingReports = (record.task?.reports ?? []).filter(report => !terminalNotice(report.delivery));
+      // A delivered final can leave an earlier callback in backoff. Keep that
+      // callback on this round until its delivery outcome is recorded.
+      const pendingIdleCallback = record.state === 'idle' && pendingReports.some(report => report.id?.startsWith('submission:'));
+      if ((stoppedTask && (record.lifetime === 'once' || pendingReports.length)) || pendingIdleCallback) {
+        if (pendingReports.length) await ensureWorker(record, { wake: true });
+        throw new Error(stoppedTask
+          ? 'This task stopped; delete the one-shot agent or wait for its submitted reports before reusing a persistent agent.'
+          : 'Wait for this task’s submitted reports before reusing the name.');
+      }
+      if (record.state !== 'idle' && !stoppedTask && record.task?.reports?.some(report => report.final)) {
+        // A final that is still waiting for its tree is still a sealed final. Its
+        // own pending submission must not mask the more specific final-report rule.
+        throw new Error('The agent has submitted its final report; wait for delivery or explicitly delete the agent.');
+      }
+      const target = targetOf(record);
+      if (record.worktreeMerge) throw worktreeError("worktree-busy", "Finish the worktree merge before assigning another turn.");
+      const activeTask = record.task && !stoppedTask && ACTIVE.has(record.state);
+      if (requestedMode === 'urgent' && activeTask) {
+        if (isHeadlessCli(target)) {
+          const pin = wantsSelection ? await resolveRequestedPin(record, request) : undefined;
+          return urgentSend(record, owner, extra, { message, pin, priority: priorityFor(record), requestId: inputId });
+        }
+        if (target !== 'codex-desktop') return modeUnsupported(record, 'urgent', []);
+        const root = await rootTurnFor(record).catch(() => ({}));
+        if (!root.known || root.running !== true || store.openQuestions(record).unanswered
+            || record.task.dispatches?.[0]?.accepted !== true) {
+          return modeUnsupported(record, 'urgent', ['queue']);
+        }
+      }
+      // An input that arrives behind an existing queue takes its place at the tail
+      // and never jumps a queued start, even when this caller could write at once.
+      const queuedAhead = () => activeTask
+        && (store.supplements(record.agentId) ?? []).some(item => item.task === record.task?.taskId && item.status !== 'blocked');
+      // Everything that must refuse before touching the name is past. A requested
+      // substring is resolved to its real ID before any busy/model decision, so an
+      // unknown model still reports the catalog.
+      const resolvePin = async (root, view) => {
+        const pin = await resolveRequestedPin(record, request);
+        if (wantsSelection && target === 'codex-desktop' && activeTask) {
+          if (!root || root.known === false) {
+            throw Object.assign(new Error('The running turn’s model and reasoning effort could not be confirmed, so this selection was not sent.'),
+              { code: 'model-selection-unconfirmed', uncertain: true, terminal: true });
+          }
+          if (root.running) await assertExplicitSelectionForRunning(record, pin, root);
+        }
+        return pin;
+      };
+      if (activeTask) {
+        if (normalizedTimeout.timeoutMs !== undefined || normalizedTimeout.timeoutMinutes !== undefined) {
+          const effective = extra?.contract === '2.6' ? currentTimeout(record, normalizedTimeout) : normalizedTimeout;
+          if (effective.timeoutMs !== undefined) record.task.turnTimeoutMs = effective.timeoutMs;
+          if (effective.timeoutMinutes !== undefined) record.task.turnTimeoutMinutes = effective.timeoutMinutes;
+          store.save(record);
+        }
+        // Before the first write there is no native root to read yet. An ordinary
+        // supplement without a new selection is stored straight away; probing the
+        // host here would turn a normal queue write into a failed send.
+        if (target === 'codex-desktop' && !wantsSelection
+            && record.task.dispatches?.[0]?.accepted !== true) {
+          const mode = effectiveMode(record);
+          const receipt = await queue(record, undefined, { usePinnedModel: true, mode, selectionExplicit: false });
+          return supplementReceipt(record, receipt.requestId, { mode, delivery: 'local-pending' });
+        }
+
+        let view;
+        try { view = await observe(record); }
+        catch (error) {
+          if (target !== 'codex-desktop') throw error;
+          if (wantsSelection) throw Object.assign(new Error('The running turn selection could not be confirmed; this input was not sent.'),
+            { code: 'model-selection-unconfirmed', terminal: true, notSent: true });
+          // A root observation failure is not permission to drop the input. An
+          // ordinary queue is stored first and reported local-pending; the worker
+          // will read the root when it is readable again.
+          const pin = await resolveRequestedPin(record, request);
+          const mode = effectiveMode(record);
+          const receipt = await queue(record, pin, { ...(wantsSelection ? {} : { usePinnedModel: true }),
+            mode, selectionExplicit: wantsSelection });
+          return supplementReceipt(record, receipt.requestId, { pin, mode, delivery: 'local-pending' });
+        }
+        if ((view.reports ?? []).some(report => report.final)) throw new Error('The agent has already submitted its final report.');
+        const pendingQuestion = pendingIn(view).length > 0 || store.openQuestions(record).unanswered > 0;
+        if (pendingQuestion && requestedMode === 'urgent') return modeUnsupported(record, 'urgent', ['queue']);
+        if (isHeadlessCli(target)) {
+          if (pendingQuestion) {
+            const pin = await resolvePin(undefined, view);
+            const receipt = await queue(record, pin, { ...(wantsSelection ? { savePin: true } : { usePinnedModel: true }),
+              mode: 'queue', selectionExplicit: wantsSelection });
+            return supplementReceipt(record, receipt.requestId, { pin, mode: 'queue', delivery: 'local-pending' });
+          }
+          if (view.running === true && requestedMode === 'steer') {
+            return modeUnsupported(record, 'steer', ['queue']);
+          }
+          const pin = await resolvePin(undefined, view);
+          const ahead = queuedAhead();
+          // An explicit steer between turns starts now; an omitted or queue input
+          // waits for the next resume. Neither is ever reported as a steer.
+          const cliMode = requestedMode === 'steer' ? 'steer' : 'queue';
+          const receipt = await queue(record, pin, { ...(wantsSelection ? { savePin: true } : { usePinnedModel: true }),
+            mode: cliMode, selectionExplicit: wantsSelection });
+          if (!ahead) await drainSupplements(record, { view });
+          return supplementReceipt(store.get(record.agentId) ?? record, receipt.requestId,
+            { pin, mode: cliMode, delivery: 'local-pending' });
+        }
+
+        // Codex: only the native root turn decides current vs next turn. A read
+        // failure leaves the input local; it never guesses an idle root.
+        let root;
+        try { root = await rootTurnFor(record); }
+        catch { root = { known: false }; }
+        if (pendingQuestion) {
+          const pin = await resolvePin(root, view);
+          // A running turn cannot change its selection through a queue row either.
+          // The pin is written only after a native start proves the new turn used it.
+          const receipt = await queue(record, pin, { ...(wantsSelection ? {} : { usePinnedModel: true }),
+            mode: 'queue', selectionExplicit: wantsSelection,
+            ...(root.running && root.turnId ? { afterTurnId: root.turnId } : {}) });
+          // The return value is not the only place this route must survive: inspect
+          // reads the row later, after the caller's receipt is gone.
+          saveSupplementReceipt(receipt.requestId, 'queued', null,
+            { delivery: root.running ? 'after-current' : 'local-pending',
+              ...(root.running && root.turnId ? { afterTurnId: root.turnId } : {}),
+              mode: 'queue', accepted: false, queued: true, selectionExplicit: wantsSelection === true });
+          return supplementReceipt(record, receipt.requestId,
+            { pin, mode: 'queue', delivery: root.running ? 'after-current' : 'local-pending',
+              ...(root.running && root.turnId ? { afterTurnId: root.turnId } : {}) });
+        }
+        const pin = await resolvePin(root, view);
+        const mode = effectiveMode(record);
+        const ahead = queuedAhead();
+        // Only an explicit queue is registered behind the running turn. A steer is
+        // written into that turn; until a native receipt proves it, the input is a
+        // local pending write and must not claim a wait it is not in.
+        const waitTurnId = mode === 'queue' && root.running && root.turnId ? root.turnId : undefined;
+        const receipt = await queue(record, pin, { ...(wantsSelection ? {} : { usePinnedModel: true }),
+          mode, selectionExplicit: wantsSelection,
+          ...(waitTurnId ? { afterTurnId: waitTurnId } : {}) });
+        // A running root can take a steer even when earlier queue rows wait; only an
+        // idle root with rows ahead must leave the new input at the tail.
+        if (!ahead || root.running) await drainSupplements(record, { view });
+        return supplementReceipt(store.get(record.agentId) ?? record, receipt.requestId,
+          { pin, mode, delivery: waitTurnId ? 'after-current' : 'local-pending',
+            ...(waitTurnId ? { afterTurnId: waitTurnId } : {}) });
+      }
+      // No live task: a new name/round starts normally. This is the one path where
+      // both modes mean the same thing.
+      if (record.task?.treeUnavailable === MISSING_THREAD_CODE || record.task?.expired?.unconfirmed) {
+        const view = await observe(record, { checkingRestoredProfile: true });
+        // An earlier cancellation request can no longer keep a missing task open.
+        // After the profile returns, verify that the old tree has actually stopped.
+        const settled = view.tree?.settled === true && view.tree.running === false && ownedTree(record, view).complete;
+        if (view.running || !settled) {
+          throw Object.assign(new Error('The previous task is visible again but its task tree has not settled.'),
+            { code: 'previous-task-unsettled', retryable: true });
+        }
+      }
+      if (request.effort === undefined && record.pendingEffort !== undefined && request.model === undefined) {
+        request = { ...request, effort: record.pendingEffort };
+        wantsSelection = true;
+      }
+      let pin, pendingSelection;
+      try { pin = await resolvePin(undefined, undefined); }
+      catch (error) {
+        if (!(error?.retryableRead || error?.code === 'agent-busy') || wantsSelection) throw error;
+        const behavior = config.behavior ?? config;
+        pendingSelection = { input: selectionRequest(request), config: { defaultEffort: behavior.defaultEffort,
+          modelDefaultEfforts: { ...(behavior.modelDefaultEfforts ?? {}) } } };
+      }
+      const snapshot = record.task ? { ...record.task, ...(publicResult(record).error ? { error: publicResult(record).error } : {}),
+        changes: attributedChanges(record, record.observation ?? {}),
+        coverage: treeCoverage(record, record.observation ?? {}), tree: publicTree(record, record.observation ?? {}) } : undefined;
+      // finalReminder marks this task as one that may be reminded once when a turn
+      // ends without a final report. Tasks created before this rule carry no marker,
+      // so a sleeping awaiting_report from an older version stays quiet.
+      // The selected model is frozen with the task: a desktop first dispatch is
+      // delayed through the worker queue and must not read a later pin change.
+      const requestId = uid('request');
+      const archivedUsage = sumTwoUsages(record.historicalUsage, record.task?.usage);
+      const effective = extra?.contract === '2.6' ? currentTimeout(record, normalizedTimeout) : normalizedTimeout;
+      const effectivePriority = priorityFor(record);
+      const next = { ...record, state: 'running', observation: undefined, error: undefined,
+        priority: effectivePriority,
+        nextAttemptAt: undefined, retryAttempts: 0, sleep: undefined,
+        ...(archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
+        ...(request.model !== undefined ? { modelPin: nameModelPin(record, pin) } : {}),
+        pendingEffort: undefined,
+        // A pin saved before the lock was turned on goes with the next task.
+
+        task: { taskId: uid('task'), requestId, message, mode: requestedMode ?? 'steer', priority: effectivePriority,
+          state: 'starting', startedAt: now(), dispatches: [], answers: [],
+          ...(effective.timeoutMs !== undefined ? { turnTimeoutMs: effective.timeoutMs } : {}),
+          ...(effective.timeoutMinutes !== undefined ? { turnTimeoutMinutes: effective.timeoutMinutes } : {}),
+          modelSelection: pin ? { ...pin } : null, ...(pendingSelection ? { pendingSelection } : {}), selectionExplicit: wantsSelection, finalReminder: 'armed' } };
+      // A task assignment ends the previous round for good: its release attempt loses
+      // its ticket here, so the host refuses it at the point where it would unsubscribe
+      // and the new turn is free to subscribe the thread again.
+      invalidateRelease(next);
+      if (!store.replaceTask(next, record, snapshot, { assignment })) {
+        const latest = store.get(record.agentId);
+        if (!latest) throw new Error('This subagent instance has already been removed.');
+        return operation(latest, owner);
+      }
+      record = next;
+      if (extra) extra[Symbol.for('futureaide.feedbackDispatchScope')] = { agentId: record.agentId, taskId: record.task.taskId };
+      const taskKey = store.taskKeyForRequest(record.ownerId, requestId, record.agentId);
+      await ensureWorker(record, { wake: true });
+      return { priority: effectivePriority, ...queued(record, pin, { requestId, taskKey, mode: effectiveMode(record, { start: true }),
+        delivery: 'local-pending' }), ...(previousReport ? { previousReport } : {}) };
+    };
+    const nameOptions = { extended: modern, ...(requestedMode === 'urgent' ? {} : { waitMs: 0 }) };
+    try { return await withName(extra, name, operation, nameOptions); } catch (error) {
+      if (enteredOperation || error.code !== 'agent-busy') throw error;
+      const owner = await context(extra);
+      assignment = assignmentFor(owner);
+      setReceiptOwner?.(owner);
+      const record = requireWritableTarget(named(owner, name, extra, nameOptions));
+      const target = targetOf(record);
+      const activeTask = record.task && !terminalRound(record) && ACTIVE.has(record.state);
+      // Capability refusals do not wait for the name lock: they never write.
+
+      if (activeTask && isHeadlessCli(target) && effectiveMode(record) === 'steer') {
+        let view;
+        try { view = await observe(record); } catch { view = undefined; }
+        if (view?.running === true && !(view.questions ?? []).some(question => question.state === 'pending')) {
+          return modeUnsupported(record, 'steer', ['queue']);
+        }
+      }
+      let root;
+      if (activeTask && target === 'codex-desktop') {
+        try { root = await rootTurnFor(record); }
+        catch { root = { known: false }; }
+      }
+      if (wantsSelection && activeTask && target === 'codex-desktop') {
+        const pin = await resolveRequestedPin(record, request);
+        if (!root || root.known === false) {
+          throw Object.assign(new Error('The running turn’s model and reasoning effort could not be confirmed, so this selection was not sent.'),
+            { code: 'model-selection-unconfirmed', uncertain: true, terminal: true });
+        }
+        if (root.running) {
+          await assertExplicitSelectionForRunning(record, pin, root);
+          // The same selection needs no pin write: queue it directly under the lock-
+          // free durable path. The worker will steer or start it. Only a queue is
+          // placed behind the running turn; a steer stays local until it is written.
+          const busyMode = effectiveMode(record);
+          return queue(record, pin, { mode: busyMode, selectionExplicit: true,
+            ...(busyMode === 'queue' && root.running && root.turnId ? { afterTurnId: root.turnId } : {}) });
+        }
+      }
+      if (wantsSelection) {
+        // Resolve first: a missing ID must report the catalog, not a busy state.
+        await resolveRequestedPin(record, request);
+        // Between turns, take the normal
+        // 10s lock so the pin is saved against the live body rather than a poll's
+        // stale snapshot.
+        return withName(extra, name, operation, { extended: modern });
+      }
+      // A poll holds this lock for one round only. A no-selection supplement keeps
+      // the old no-wait durable queue; anything that starts a task should wait.
+      if (record.state === 'delivery_pending' || !supplementStates.has(record.state)) {
+        return withName(extra, name, operation, { extended: modern });
+      }
+      const busyMode = effectiveMode(record);
+      return enqueueWithoutWait(record, { mode: busyMode,
+        ...(busyMode === 'queue' && root?.running && root.turnId ? { afterTurnId: root.turnId } : {}) });
+    }
+  }
+
+  async function entrySend(args, extra) {
+    let owner;
+    const result = await callSendUnkeyed(args, extra, verified => { owner = verified; });
+    if (result.requestId && !result.taskKey) throw Object.assign(new Error('The original dispatch receipt is unavailable.'), { code: 'task-receipt-unavailable' });
+    if (owner && result.taskKey) {
+      const wakeCmd = buildWakeCmd(owner, result.taskKey, { after: 'required', extra });
+      if (wakeCmd) return { ...result, wakeCmd };
+    }
+    return result;
+  }
+
+  /**
+     * Create the name if it is new and send the task, in one call. An existing name
+     * keeps its own application and lifetime, so a conflicting explicit value is
+     * refused instead of quietly running the task on the wrong backend.
+     */
+  async function entryRun(args, extra, options) {
+    const result = await run(args, extra, options);
+    return { ...result, ...await capacityWatermarks() };
+  }
+
+  async function run({ tasks, name, role, role_tier, message, lifetime: rawLifetime, target: rawTarget, model: rawModel, effort: rawEffort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, timeoutMinutes, timeoutMs, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface } = {}) {
+    store.assertIntakeOpen();
+    const modern = surface === CURRENT_SURFACE || extra?.contract === '2.6';
+    const caller = effectiveTrustedCaller(extra);
+    const verified = verifyRunCaller(caller);
+    const parent = verified && store.get(verified.callerAgentId);
+    const validatePriority = explicit => {
+      if (explicit !== undefined && !priorities.includes(explicit)) {
+        throw worktreeError('invalid-arguments', 'priority must be "high", "normal" or "low".');
+      }
+    };
+    validatePriority(priority);
+    const forcedPriority = priority ?? (mode === 'urgent' ? 'high' : undefined);
+    const defaultPriority = managedRoleTier(parent, roleOptions) === 'lead'
+      ? parent.manualPriority ?? parent.priority ?? 'normal' : 'normal';
+    if (surface === LEGACY_SURFACE && (workdir !== undefined || Array.isArray(tasks) && tasks.some(item => item?.workdir !== undefined))) {
+      throw worktreeError('surface-upgrade-required', 'workdir requires a v2.5.2 loopback service.');
+    }
+    assertRunRoleTier(role_tier, verified, roleOptions);
+    if (verified) {
+      const authorized = authorizeManagedTool(store, verified, modern ? 'futureaide_run' : 'futureaide_run_agent', {
+        tasks, name, role, role_tier, message, lifetime: rawLifetime, target: rawTarget,
+        worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy,
+      }, roleOptions, extra);
+      if (authorized.readOnlyScout) extra = { ...extra, [TRUSTED_CALLER]: authorized };
+    }
+    if (tasks !== undefined) {
+      if (!Array.isArray(tasks) || tasks.length === 0 || modern && (tasks.length > 20 || message !== undefined)) {
+        throw Object.assign(new Error('tasks must be a non-empty array of task items.'), { code: 'invalid-arguments' });
+      }
+      const owner = await queryContext(extra);
+      const rootOwnerId = resolveTeamRootOwnerId(owner, extra);
+      const teamMembers = visibleRecords(rootOwnerId).all;
+      const ownMembers = store.list(owner.ownerId);
+      const stubs = store.listAgentStubs(rootOwnerId, { readOnly: true });
+      const usedNames = new Set([
+        ...teamMembers.map(r => r.name),
+        ...ownMembers.map(r => r.name),
+        ...stubs.map(s => s.name),
+      ]);
+      const selectedNames = new Set();
+      const hasWorkdir = workdir !== undefined || tasks.some(item => item?.workdir !== undefined);
+      const shared = { role, role_tier, lifetime: rawLifetime, target: rawTarget, model: rawModel, effort: rawEffort,
+        mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, timeoutMinutes, timeoutMs };
+      const prepared = await Promise.all(tasks.map(async item => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw Object.assign(new Error('Each entry in tasks must be an object.'), { code: 'invalid-arguments' });
+        }
+        const spec = mergeRunTaskDefaults(shared, item);
+        validatePriority(spec.priority);
+        if (extra?.contract === '2.6') {
+          if (item.timeoutMinutes != null || item.timeout_minutes != null) spec.timeoutMs = item.timeoutMs;
+          normalizeTurnTimeoutOptions(spec);
+          normalizeRequestedMode(spec.mode, surface);
+          if (spec.workspaceMode !== undefined && !['inherit', 'worktree'].includes(spec.workspaceMode)) {
+            throw worktreeError('invalid-workspace-mode', 'workspaceMode must be "inherit" or "worktree".');
+          }
+          if (spec.lifetime !== undefined && !['once', 'persistent'].includes(spec.lifetime)) {
+            throw worktreeError('invalid-arguments', 'lifetime must be once or persistent.');
+          }
+          if (spec.proxy != null && spec.proxy !== '' && !/^(?:faswitch|auto)$/i.test(String(spec.proxy).trim())) {
+            normalizeProxySpec(spec.proxy);
+          }
+        }
+        assertRunRoleTier(spec.role_tier, verified, roleOptions);
+        textMessage(spec.message);
+        const itemRole = normalizeRole(spec.role, { teamConfigPath });
+        let assignedName;
+        if (typeof item.name === 'string' && item.name.trim()) {
+          assignedName = modern ? assertMemberPath(item.name) : assertName(item.name);
+          usedNames.add(assignedName);
+        } else if (item.name !== undefined && item.name !== '') {
+          assignedName = assertName(item.name);
+          usedNames.add(assignedName);
+        } else if (itemRole) {
+          let seq = 1;
+          while (usedNames.has(`${itemRole}${seq}`)) seq += 1;
+          assignedName = assertName(`${itemRole}${seq}`);
+          usedNames.add(assignedName);
+        } else {
+          for (let attempt = 0; attempt < 20 && assignedName === undefined; attempt++) {
+            const candidate = `助手-${randomUUID().replaceAll('-', '').slice(0, 4)}`;
+            if (!usedNames.has(candidate)) assignedName = candidate;
+          }
+          if (!assignedName) throw new Error('Could not generate an unused subagent name; pass one explicitly.');
+          usedNames.add(assignedName);
+        }
+        if (spec.baseSha !== undefined && (spec.workspaceMode !== "worktree" || !fullSha(spec.baseSha))) {
+          throw worktreeError("invalid-base-sha", "baseSha requires a worktree and a full hexadecimal commit SHA.");
+        }
+        if (modern) {
+          let existing;
+          try { existing = named(owner, assignedName, extra, { extended: true }); }
+          catch (error) { if (error.code !== 'agent-not-found' || assignedName.includes('/')) throw error; }
+          const identity = existing?.agentId ?? assignedName;
+          if (selectedNames.has(identity)) throw Object.assign(new Error('The batch selects the same member more than once.'), { code: 'invalid-arguments' });
+          selectedNames.add(identity);
+          if (existing) checkRunBinding(existing, spec);
+          else normalizeTarget(applyCallerDefaults({ ...spec, role: itemRole }).target);
+          if (hasWorkdir) {
+            if (existing?.worktreeMerge) throw worktreeError('worktree-busy', 'Finish the worktree merge before assigning another turn.');
+            try { spec[preflightBinding] = await preflightRunWorkspace(owner, parent, spec, existing); }
+            catch (error) {
+              if (extra?.contract !== '2.6' || error.code !== 'invalid-base-sha') throw error;
+              return { name: assignedName, role: itemRole, error: safeError(error) };
+            }
+          }
+        }
+        return { ...spec, name: assignedName, role: itemRole };
+      }));
+      const items = await Promise.all(prepared.map(async spec => {
+        if (spec.error) return spec;
+        try {
+          return await run({ ...spec, surface }, extra);
+        } catch (error) {
+          return { name: spec.name, ...(spec.role ? { role: spec.role } : {}), error: safeError(error) };
+        }
+      }));
+      const taskKeys = items.map(entry => entry?.taskKey).filter(Boolean);
+      const wakeCmd = buildWakeCmd(owner, taskKeys, { batch: true, surface, after: true, extra });
+      const errors = items.filter(item => item?.error).map(({ name, error }) => ({ name, error }));
+      return {
+        batch: true,
+        items,
+        taskKeys,
+        ...(wakeCmd ? { wakeCmd } : {}),
+        ...(errors.length ? { errors } : {}),
+      };
+    }
+
+    if (modern && message === undefined) {
+      return callCreate({ name, role, role_tier, lifetime: rawLifetime ?? (role ? undefined : 'once'),
+        target: rawTarget, model: rawModel, effort: rawEffort, worktree, workdir, baseSha, workspaceMode,
+        workspace_mode, proxy, priority: forcedPriority ?? defaultPriority, timeoutMinutes, timeoutMs }, extra);
+    }
+    textMessage(message);
+    const requestedMode = normalizeRequestedMode(mode, surface);
+    const {
+      explicitRole,
+      target,
+      lifetime: effectiveLifetime,
+    } = applyCallerDefaults({ role, target: rawTarget, model: rawModel, effort: rawEffort, lifetime: rawLifetime });
+    const owner = await queryContext(extra);
+    const wanted = normalizeTarget(target);
+    const createdLifetime = effectiveLifetime ?? 'once';
+    if (!['once', 'persistent'].includes(createdLifetime)) throw new Error('lifetime must be once or persistent.');
+    const effectiveWorkspaceMode = workspaceMode ?? workspace_mode ?? (worktree === true ? 'worktree' : worktree === false ? 'inherit' : undefined);
+    if (baseSha !== undefined && (effectiveWorkspaceMode !== "worktree" || !fullSha(baseSha))) {
+      throw worktreeError("invalid-base-sha", "baseSha requires a worktree and a full hexadecimal commit SHA.");
+    }
+    const sent = result => ({ state: result.state, accepted: result.accepted === true,
+      ...(result.priority ? { priority: result.priority } : {}),
+      ...(result.requestId ? { requestId: result.requestId } : {}),
+      ...(result.taskKey ? { taskKey: result.taskKey } : {}),
+      ...(result.mode ? { mode: result.mode } : {}),
+      ...(Object.hasOwn(result, 'delivery') ? { delivery: result.delivery } : {}),
+      ...(result.turnId ? { turnId: result.turnId } : {}),
+      ...(result.afterTurnId ? { afterTurnId: result.afterTurnId } : {}),
+      actualModel: result.actualModel ?? null,
+      ...effortReceipt(result, result.actualEffort ?? null, result.effortAdjustment, result.actualEffortSource),
+      ...(result.modelLocked ? { modelLocked: true } : {}),
+      ...(result.queued !== undefined ? { queued: result.queued === true } : {}), ...(result.retrying ? { retrying: true } : {}),
+      ...(result.callbackError ? { callbackError: result.callbackError } : {}), ...(result.error ? { error: result.error } : {}) });
+    const trimmedName = name !== undefined && name !== '' ? (modern ? assertMemberPath(name) : assertName(name)) : undefined;
+    let existing;
+    if (trimmedName !== undefined) {
+      try { existing = named(owner, trimmedName, extra, { extended: modern }); }
+      catch (error) { if (error.code !== "agent-not-found") throw error; }
+    }
+    if (existing?.worktreeMerge) throw worktreeError("worktree-busy", "Finish the worktree merge before assigning another turn.");
+    if (existing) {
+      requireWritableTarget(existing);
+      // send only says "closing, blocked or not ready"; a caller that picked this
+      // name needs to know the name is on its way out rather than misbound.
+      if (existing.closed || ['cleaning', 'cleanup_failed'].includes(existing.state)) {
+        throw Object.assign(new Error(`The name “${existing.name}” is still being cleaned up. Wait until it leaves list, or use another name.`),
+          { code: 'name-closing' });
+      }
+      const boundTarget = targetOf(existing);
+      checkRunBinding(existing, { role_tier, target: rawTarget, baseSha, lifetime: rawLifetime,
+        workspaceMode: modern ? effectiveWorkspaceMode : undefined });
+      await preflightRunWorkspace(owner, parent, { workdir, workspaceMode: effectiveWorkspaceMode, baseSha }, existing);
+      if (!modern && explicitRole && !existing.role
+          && managedRoleTier(existing, roleOptions) === managedRoleTier({ ...existing, role: explicitRole }, roleOptions)) {
+        existing.role = explicitRole;
+        store.save(existing);
+      }
+      const result = await callSend({ name: trimmedName, message, model: rawModel, effort: rawEffort,
+        mode: requestedMode, priority: forcedPriority, defaultPriority, timeoutMinutes, timeoutMs,
+        surface: modern ? CURRENT_SURFACE : surface, requestId }, extra);
+      const wakeCmd = result.wakeCmd ?? buildWakeCmd(owner, result.taskKey, { surface, extra });
+      return {
+        name: existing.name,
+        ...(existing.role ? { role: existing.role } : {}),
+        lifetime: existing.lifetime,
+        target: boundTarget,
+        ...sent(result),
+        ...runReceipt(store.get(existing.agentId), result, extra),
+        ...(wakeCmd ? { wakeCmd } : {}),
+        reused: true,
+      };
+    }
+    let chosen = trimmedName;
+    if (chosen === undefined && !explicitRole) {
+      for (let attempt = 0; attempt < 5 && chosen === undefined; attempt++) {
+        const candidate = `助手-${randomUUID().replaceAll('-', '').slice(0, 4)}`;
+        if (!store.named(owner.ownerId, candidate)) chosen = candidate;
+      }
+      if (chosen === undefined) throw new Error('Could not generate an unused subagent name; pass one explicitly.');
+    }
+    const created = await callCreate({
+      ...(chosen !== undefined ? { name: chosen } : {}),
+      ...(explicitRole ? { role: explicitRole } : {}),
+      role_tier,
+      ...(rawLifetime !== undefined ? { lifetime: rawLifetime } : (!explicitRole ? { lifetime: createdLifetime } : {})),
+      ...(rawTarget !== undefined ? { target: rawTarget } : (!explicitRole ? { target: wanted } : {})),
+      model: rawModel,
+      effort: rawEffort,
+      workspaceMode: effectiveWorkspaceMode,
+      workdir,
+      [preflightBinding]: preparedBinding,
+      baseSha,
+      proxy,
+      priority: forcedPriority ?? defaultPriority,
+      timeoutMinutes,
+      timeoutMs,
+    }, extra);
+    // A failed creation keeps its own receipt: sending into a name that never
+    // connected would report a delivery nobody is waiting for.
+    if (created.created !== true || created.error) return created;
+    const finalName = created.name;
+    try {
+      const result = await callSend({ name: finalName, message, model: rawModel, effort: rawEffort,
+        mode: requestedMode, priority: forcedPriority, defaultPriority, timeoutMinutes, timeoutMs,
+        surface: modern ? CURRENT_SURFACE : surface, requestId }, extra);
+      const wakeCmd = buildWakeCmd(owner, result.taskKey, { surface, extra });
+      return {
+        name: finalName,
+        ...(created.role ? { role: created.role } : {}),
+        ...(created.workspaceMode ? { workspaceMode: created.workspaceMode } : {}),
+        lifetime: created.lifetime ?? createdLifetime,
+        target: wanted,
+        ...sent(result),
+        ...runReceipt(extra?.contract === '2.6' ? store.named(owner.ownerId, finalName) : undefined, result, extra),
+        ...(wakeCmd ? { wakeCmd } : {}),
+        created: true,
+      };
+    } catch (error) {
+      // The name exists now, so a thrown send would hide the name the caller must
+      // use to continue; report the created name with the failure instead.
+      const current = store.named(owner.ownerId, finalName);
+      return {
+        name: finalName,
+        ...(current?.role ?? created.role ? { role: current?.role ?? created.role } : {}),
+        lifetime: created.lifetime ?? createdLifetime,
+        target: wanted,
+        created: true, state: current?.state ?? 'reconnecting', accepted: false,
+        actualModel: actualModelName(current?.model) ?? actualModelName(current?.modelPin), error: safeError(error),
+      };
+    }
+  }
+
+  async function entryAnswer({ name, message, questionId, question_id: wireQuestionId, questionIds, answerId } = {}, extra) {
+    textMessage(message);
+    const single = questionId !== undefined ? questionId : wireQuestionId;
+    const ids = single !== undefined ? [single] : questionIds;
+    if ((questionId !== undefined && wireQuestionId !== undefined) || (single !== undefined && questionIds !== undefined)
+        || (ids !== undefined && (!Array.isArray(ids) || !ids.length
+          || ids.some(id => typeof id !== "string" || !id.trim()) || new Set(ids).size !== ids.length))
+        || (answerId !== undefined && (typeof answerId !== "string" || !answerId.trim()))) {
+      throw Object.assign(new Error("Choose one question ID or a nonempty array of unique question IDs."), { code: "invalid-question-selection" });
+    }
+    return withName(extra, name, async (record, owner) => {
+      requireWritableTarget(record);
+      const selection = await resolveRequestedPin(record, {});
+      const result = await answerLocked(record, message, answerId, { questionIds: ids, modelSelection: selection });
+      const taskKey = result.answerId && store.taskKeyForRequest(record.ownerId, result.answerId, record.agentId);
+      const wakeCmd = taskKey && buildWakeCmd(owner, taskKey, { after: 'required', extra });
+      return { ...result, ...runReceipt(record, result, extra),
+        ...(taskKey ? { taskKey } : {}), ...(wakeCmd ? { wakeCmd } : {}) };
+    }, { extended: true });
+  }
+
+  return {
+    recoverLegacyAnswer, resolveAnswer, answersMidTurn, dispatchAnswers, buildWakeCmd, entryCreate,
+    entrySendUnkeyed, entrySend, entryRun, entryAnswer,
+  };
+}

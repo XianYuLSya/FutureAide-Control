@@ -1,0 +1,421 @@
+import { execFile } from 'node:child_process';
+import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { findClaudeCli } from '../src/claude-cli-locator.mjs';
+
+export { findClaudeCli };
+
+const PLUGIN = 'futureaide-control';
+const MARKETPLACE = 'futureaide-control';
+const pluginId = PLUGIN + '@' + MARKETPLACE;
+const CLAUDE_MARKETPLACE = 'futureaide';
+const claudePluginId = PLUGIN + '@' + CLAUDE_MARKETPLACE;
+const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const execFileAsync = promisify(execFile);
+
+async function readOptional(filename, fallback = '') {
+  try { return await readFile(filename, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
+}
+
+// Copy regular files without unlinking/replacing links in the user's directories.
+async function copyTree(source, destination) {
+  const metadata = await lstat(source);
+  if (metadata.isSymbolicLink()) throw new Error('Installation source is a link: ' + source);
+  const existing = await lstat(destination).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (existing?.isSymbolicLink()) throw new Error('Installation target is a link: ' + destination);
+  if (metadata.isDirectory()) {
+    await mkdir(destination, { recursive: true });
+    for (const entry of await readdir(source)) await copyTree(path.join(source, entry), path.join(destination, entry));
+  } else if (metadata.isFile()) {
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(source, destination);
+  } else throw new Error('Unsupported installation source: ' + source);
+}
+
+/**
+ * Update only owned table keys, preserving unrelated config and comments. Keys in
+ * keep are written when missing and otherwise left as the user set them.
+ */
+export function upsertTomlTable(contents, segments, values, { keep = [] } = {}) {
+  const lines = contents.split(/\r?\n/);
+  const table = segments.map(value => JSON.stringify(value)).join('.');
+  const headers = lines.flatMap((line, index) => {
+    if (/^\s*\[\[.+\]\]\s*(?:#.*)?$/.test(line)) return [{ index, key: null }];
+    const match = line.match(/^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/);
+    if (!match) return [];
+    const parts = match[1].match(/"(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+/g);
+    if (!parts) return [];
+    const key = parts.map(part => part.startsWith('"') ? JSON.parse(part) : part.replace(/^'|'$/g, ''));
+    return [{ index, key }];
+  });
+  const matches = headers.filter(header => JSON.stringify(header.key) === JSON.stringify(segments));
+  if (matches.length > 1) throw new Error('Duplicate configuration table: ' + table);
+  const start = matches[0]?.index;
+  if (start === undefined) {
+    return contents.trimEnd() + '\n\n[' + table + ']\n'
+      + Object.entries(values).map(([key, value]) => key + ' = ' + JSON.stringify(value)).join('\n') + '\n';
+  }
+  const end = headers.find(header => header.index > start)?.index ?? lines.length;
+  const body = lines.slice(start + 1, end);
+  for (const [key, value] of Object.entries(values)) {
+    const index = body.findIndex(line => new RegExp('^\\s*' + key + '\\s*=').test(line));
+    const replacement = key + ' = ' + JSON.stringify(value);
+    if (index < 0) body.push(replacement);
+    else if (!keep.includes(key)) body[index] = replacement;
+  }
+  return [...lines.slice(0, start + 1), ...body, ...lines.slice(end)].join('\n');
+}
+
+async function writeJson(filename, value) {
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeFile(filename, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+}
+
+/** Plugin commands end with one JSON receipt, while plugin list prints a JSON array. */
+export async function runClaudeCommand(cli, args, { exec = execFileAsync } = {}) {
+  if (!cli) throw new Error('The Claude CLI was not found.');
+  const listing = args[0] === 'plugin' && args[1] === 'list';
+  let stdout, failure;
+  try { ({ stdout } = await exec(cli, args, { encoding: 'utf8', windowsHide: true })); }
+  catch (error) {
+    failure = error;
+    stdout = error.stdout;
+  }
+  const output = String(stdout ?? '').trim();
+  const json = listing ? output : output.split(/\r?\n/).at(-1);
+  let result;
+  try { result = JSON.parse(json); } catch { /* Some CLI failures only write stderr. */ }
+  if (failure) {
+    const detail = result?.message || failure.stderr?.trim() || failure.message;
+    throw Object.assign(new Error('Claude command failed: ' + args.join(' ') + ': ' + detail), { code: result?.failureCode });
+  }
+  if (result === undefined) throw new Error('Claude returned no JSON result for: ' + args.join(' ') + ': ' + json);
+  if (listing) {
+    if (Array.isArray(result)) return result;
+    throw new Error('Claude returned an invalid installed plugin list.');
+  }
+  if (result?.outcome !== 'ok') {
+    const detail = result?.message ? ': ' + result.message : '';
+    throw Object.assign(new Error('Claude reported outcome ' + JSON.stringify(result?.outcome ?? null) + ' for: ' + args.join(' ') + detail),
+      { code: result?.failureCode });
+  }
+  return result;
+}
+
+/** Register a thin Claude plugin; it carries no runtime, only the manifests and a skill. */
+export async function installClaudePlugin({
+  sourceRoot = packageRoot,
+  configFile = path.join(sourceRoot, '.runtime', 'config.json'),
+  claudeCli,
+  runClaude = (cli, args) => runClaudeCommand(cli, args),
+} = {}) {
+  sourceRoot = path.resolve(sourceRoot);
+  const manifest = JSON.parse(await readFile(path.join(sourceRoot, '.claude-plugin', 'plugin.json'), 'utf8'));
+  if (manifest.name !== PLUGIN) throw new Error('The installation package has the wrong Claude plugin name.');
+  const { version } = JSON.parse(await readFile(path.join(sourceRoot, 'package.json'), 'utf8'));
+  const bootstrap = path.join(sourceRoot, 'src', 'claude-report-bootstrap.mjs');
+  await lstat(bootstrap);
+  const marketplaceRoot = path.join(sourceRoot, '.runtime', 'claude-marketplace');
+  const pluginRoot = path.join(marketplaceRoot, 'plugins', PLUGIN);
+  await copyTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
+  await writeJson(path.join(pluginRoot, '.mcp.json'), { mcpServers: { 'futureaide-report': {
+    command: process.execPath,
+    args: [bootstrap, '--config', configFile],
+    env: { FUTUREAIDE_CONFIG: configFile },
+  } } });
+  await writeJson(path.join(pluginRoot, '.claude-plugin', 'plugin.json'), manifest);
+  await writeJson(path.join(marketplaceRoot, '.claude-plugin', 'marketplace.json'), {
+    name: CLAUDE_MARKETPLACE, owner: { name: 'FutureAide' },
+    plugins: [{ name: PLUGIN, source: './plugins/' + PLUGIN, description: manifest.description, version }],
+  });
+  const userOptions = ['--scope', 'user', '--json'];
+  await runClaude(claudeCli, ['plugin', 'marketplace', 'add', marketplaceRoot, ...userOptions]);
+  // Re-running install re-enables a disabled plugin. Use it only when Claude
+  // confirms there is no installation at the requested scope.
+  let update;
+  try { update = await runClaude(claudeCli, ['plugin', 'update', claudePluginId, ...userOptions]); }
+  catch (error) {
+    if (!['not_installed', 'not_installed_at_scope'].includes(error.code)) throw error;
+    await runClaude(claudeCli, ['plugin', 'install', claudePluginId, ...userOptions]);
+  }
+  const installedVersion = update?.newVersion ?? (await runClaude(claudeCli, ['plugin', 'list', '--json']))
+    .find(plugin => plugin.id === claudePluginId && plugin.scope === 'user')?.version;
+  if (!installedVersion || installedVersion !== version) {
+    throw new Error(`Expected version ${version} for ${claudePluginId}. Claude reports ${installedVersion ?? 'no user installation'}.`);
+  }
+  return { registered: true, marketplaceRoot, pluginId: claudePluginId, version: installedVersion,
+    ...(update?.updateOutcome ? { updateOutcome: update.updateOutcome } : {}) };
+}
+
+/**
+ * Stage a thin Antigravity global plugin (no runtime copy, only manifest, mcp_config.json,
+ * and skills) using only copies and in-place writes. Never edits ~/.gemini/config/config.json.
+ */
+export async function installAntigravityPlugin({
+  sourceRoot = packageRoot,
+  configFile = path.join(sourceRoot, '.runtime', 'config.json'),
+  antigravityPluginDir,
+  coldStartMonitor = true,
+} = {}) {
+  sourceRoot = path.resolve(sourceRoot);
+  const defaultConfigRoot = path.join(homedir(), '.gemini', 'config');
+  const explicitDir = Boolean(antigravityPluginDir);
+  if (!explicitDir) {
+    const exists = await lstat(defaultConfigRoot).then(stat => stat.isDirectory()).catch(() => false);
+    if (!exists) return { registered: false, reason: 'Antigravity configuration directory (~/.gemini/config) was not found.' };
+  }
+  const pluginRoot = path.resolve(antigravityPluginDir || path.join(defaultConfigRoot, 'plugins', PLUGIN));
+  const { version } = JSON.parse(await readFile(path.join(sourceRoot, 'package.json'), 'utf8'));
+  const bootstrap = path.join(sourceRoot, 'src', 'antigravity-caller-bootstrap.mjs');
+  await lstat(bootstrap);
+  const args = [bootstrap, ...(coldStartMonitor === false ? ['--no-cold-start'] : [])];
+  await copyTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
+  await writeJson(path.join(pluginRoot, 'plugin.json'), {
+    name: PLUGIN,
+    displayName: 'FutureAide Control',
+    version,
+    description: 'Manage headless Codex CLI, Claude CLI, and Antigravity CLI (agy-cli) subagents with team board & worktree governance via FutureAide Control.',
+  });
+  await writeJson(path.join(pluginRoot, 'mcp_config.json'), {
+    mcpServers: {
+      futureaide: {
+        command: process.execPath,
+        args,
+        env: { FUTUREAIDE_CONFIG: configFile },
+      },
+    },
+  });
+  return { registered: true, pluginRoot, version };
+}
+
+/**
+ * Generate zero-warning global CLI shims (`futureaide-wait.cmd` and `futureaide.cmd` on Windows,
+ * plus POSIX shell wrappers on Unix) under `~/.local/bin` (or an injected `binDir`).
+ */
+export async function installCliShims({
+  sourceRoot = packageRoot,
+  configFile = path.join(sourceRoot, '.runtime', 'config.json'),
+  binDir = path.join(homedir(), '.local', 'bin'),
+  nodeExecutable = process.execPath,
+  platform = process.platform,
+} = {}) {
+  sourceRoot = path.resolve(sourceRoot);
+  configFile = path.resolve(configFile);
+  const cliScript = path.join(sourceRoot, 'src', 'cli.mjs');
+  const hasCli = await lstat(cliScript).then(stat => stat.isFile()).catch(() => false);
+  if (!hasCli) {
+    return { registered: false, reason: 'CLI entry (src/cli.mjs) was not found in sourceRoot.' };
+  }
+  const targetBinDir = path.resolve(binDir);
+  await mkdir(targetBinDir, { recursive: true });
+
+  if (platform === 'win32') {
+    const launcher = 'futureaide-shim.ps1';
+    const binding = Buffer.from(JSON.stringify({ nodeExecutable, configFile, cliScript })).toString('base64');
+    // cmd reads batch text in its current code page. Keep installer paths in
+    // ASCII transport and pass command-line arguments to the companion normally.
+    const powershell = [
+      "$ErrorActionPreference = 'Stop'",
+      `$binding = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${binding}')) | ConvertFrom-Json`,
+      'if (-not $env:FUTUREAIDE_CONFIG) { $env:FUTUREAIDE_CONFIG = $binding.configFile }',
+      "$argv = @('--no-warnings', $binding.cliScript) + $args",
+      // PowerShell 5.1 takes a Windows command line here. Quote each argument
+      // independently to preserve empty strings, quotes and trailing backslashes.
+      String.raw`$encoded = foreach ($arg in $argv) { '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }`,
+      '$start = New-Object Diagnostics.ProcessStartInfo',
+      '$start.FileName = $binding.nodeExecutable',
+      "$start.Arguments = $encoded -join ' '",
+      '$start.UseShellExecute = $false',
+      '$process = [Diagnostics.Process]::Start($start)',
+      '$process.WaitForExit()',
+      'exit $process.ExitCode',
+      '',
+    ].join('\r\n');
+    await writeFile(path.join(targetBinDir, launcher), powershell, 'ascii');
+    const files = [];
+    for (const [name, prefix] of [['futureaide', ''], ['futureaide-wait', 'wait ']]) {
+      const filename = path.join(targetBinDir, name + '.cmd');
+      const cmd = [
+        '@echo off',
+        'setlocal DisableDelayedExpansion',
+        `"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0${launcher}" ${prefix}%*`,
+        'exit /b %ERRORLEVEL%',
+        '',
+      ].join('\r\n');
+      await writeFile(filename, cmd, 'ascii');
+      files.push(filename);
+    }
+    return { registered: true, binDir: targetBinDir, files };
+  }
+
+  const waitShPath = path.join(targetBinDir, 'futureaide-wait');
+  const mainShPath = path.join(targetBinDir, 'futureaide');
+  const sq = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+  const setConfig = `if [ -z "\${FUTUREAIDE_CONFIG:-}" ]; then export FUTUREAIDE_CONFIG=${sq(configFile)}; fi`;
+  const waitSh = [
+    '#!/usr/bin/env sh',
+    setConfig,
+    `exec ${sq(nodeExecutable)} --no-warnings ${sq(cliScript)} wait "$@"`,
+    '',
+  ].join('\n');
+  const mainSh = [
+    '#!/usr/bin/env sh',
+    setConfig,
+    `exec ${sq(nodeExecutable)} --no-warnings ${sq(cliScript)} "$@"`,
+    '',
+  ].join('\n');
+  await writeFile(waitShPath, waitSh, { mode: 0o755 });
+  await writeFile(mainShPath, mainSh, { mode: 0o755 });
+  return {
+    registered: true,
+    binDir: targetBinDir,
+    files: [waitShPath, mainShPath],
+  };
+}
+
+export async function checkRuntime() {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 24 || (major === 24 && minor < 14)) throw new Error('Node.js 24.14 or newer is required.');
+  const { DatabaseSync } = await import('node:sqlite');
+  const database = new DatabaseSync(':memory:');
+  database.prepare('SELECT 1').get();
+  database.close();
+  await import('@modelcontextprotocol/sdk/server/mcp.js');
+  await import('zod');
+}
+
+/** Installation uses only copies and in-place writes; no removal or rename. */
+export async function installPlugin({
+  sourceRoot = packageRoot,
+  codexHome = process.env.CODEX_HOME || path.join(homedir(), '.codex'),
+  configFile,
+  skipClaude = false,
+  skipAntigravity = false,
+  skipShims = false,
+  antigravityPluginDir,
+  binDir,
+  claudeCli,
+  verifyRuntime = checkRuntime,
+  findCli = findClaudeCli,
+  runClaude,
+} = {}) {
+  await verifyRuntime();
+  sourceRoot = path.resolve(sourceRoot);
+  if (process.platform === 'win32' && path.parse(sourceRoot).root.toLowerCase() === 'c:\\') {
+    throw new Error('Keep the runtime package on D: or another non-C: drive. Setup does not move or delete files on C:.');
+  }
+  codexHome = path.resolve(codexHome);
+  const runtime = path.join(sourceRoot, '.runtime');
+  const installedConfig = path.join(runtime, 'config.json');
+  const defaultConfig = path.join(codexHome, PLUGIN, 'config.json');
+  if (!configFile && !process.env.FUTUREAIDE_CONFIG) {
+    const exists = async filename => {
+      try { await lstat(filename); return true; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; return false; }
+    };
+    if (await exists(installedConfig)) configFile = installedConfig;
+    else if (await exists(defaultConfig)) configFile = defaultConfig;
+  }
+  configFile = path.resolve(configFile || process.env.FUTUREAIDE_CONFIG || installedConfig);
+  const marketplaceRoot = path.join(runtime, 'marketplace');
+  const descriptorRoot = path.join(marketplaceRoot, 'plugins', PLUGIN);
+  const cacheRoot = path.join(codexHome, 'plugins', 'cache', MARKETPLACE, PLUGIN, 'local');
+  const manifest = JSON.parse(await readFile(path.join(sourceRoot, '.codex-plugin', 'plugin.json'), 'utf8'));
+  if (manifest.name !== PLUGIN) throw new Error('The installation package has the wrong plugin name.');
+  await lstat(path.join(sourceRoot, 'src', 'mcp-server.mjs'));
+  await mkdir(runtime, { recursive: true, mode: 0o700 });
+  await mkdir(path.dirname(configFile), { recursive: true, mode: 0o700 });
+  try { await writeFile(configFile, '{}\n', { flag: 'wx', mode: 0o600 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const mcp = { mcpServers: { futureaide: {
+    command: process.execPath,
+    args: [path.join(sourceRoot, 'src', 'mcp-server.mjs')],
+    env: { FUTUREAIDE_CONFIG: configFile },
+    startup_timeout_sec: 20, tool_timeout_sec: 60,
+  } } };
+  for (const root of [descriptorRoot, cacheRoot]) {
+    await copyTree(path.join(sourceRoot, 'skills'), path.join(root, 'skills'));
+    await writeJson(path.join(root, '.mcp.json'), mcp);
+    await writeJson(path.join(root, '.codex-plugin', 'plugin.json'), manifest);
+  }
+  await writeJson(path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'), {
+    name: MARKETPLACE, interface: { displayName: 'FutureAide Control' },
+    plugins: [{ name: PLUGIN, category: 'Productivity',
+      source: { source: 'local', path: './plugins/' + PLUGIN },
+      policy: { installation: 'AVAILABLE', authentication: 'ON_USE' } }],
+  });
+  const codexConfig = path.join(codexHome, 'config.toml');
+  const original = await readOptional(codexConfig);
+  const configured = upsertTomlTable(upsertTomlTable(original, ['marketplaces', MARKETPLACE], {
+    source_type: 'local', source: marketplaceRoot,
+  // Reinstalling is how upgrades happen, so it must not undo a plugin the user turned
+  // off: a machine wired through [mcp_servers] would otherwise get a second server.
+  }), ['plugins', pluginId], { enabled: true }, { keep: ['enabled'] });
+  if (configured !== original) {
+    if (original) {
+      const backup = path.join(runtime, 'rollback', Date.now() + '-codex');
+      await mkdir(backup, { recursive: true });
+      await copyFile(codexConfig, path.join(backup, 'config.toml'));
+    }
+    await mkdir(codexHome, { recursive: true });
+    await writeFile(codexConfig, configured, { mode: 0o600 });
+  }
+  // A missing or refusing Claude CLI must not lose the Codex registration, so the
+  // outcome is reported instead of thrown.
+  let claude;
+  if (skipClaude) claude = { registered: false, reason: 'Skipped by --skip-claude.' };
+  else {
+    try {
+      const cli = claudeCli || await findCli();
+      if (!cli) throw new Error('The Claude CLI was not found. Put claude on PATH, pass --claude-cli <path>, or use --skip-claude.');
+      claude = await installClaudePlugin({ sourceRoot, configFile, claudeCli: cli, runClaude });
+    } catch (error) { claude = { registered: false, reason: error.message, ...(error.code ? { code: error.code } : {}) }; }
+  }
+  let antigravity;
+  if (skipAntigravity) antigravity = { registered: false, reason: 'Skipped by --skip-antigravity.' };
+  else {
+    try {
+      antigravity = await installAntigravityPlugin({ sourceRoot, configFile, antigravityPluginDir });
+    } catch (error) { antigravity = { registered: false, reason: error.message, ...(error.code ? { code: error.code } : {}) }; }
+  }
+  let shims;
+  if (skipShims) shims = { registered: false, reason: 'Skipped by --skip-shims.' };
+  else {
+    try {
+      shims = await installCliShims({ sourceRoot, configFile, ...(binDir ? { binDir } : {}) });
+    } catch (error) { shims = { registered: false, reason: error.message, ...(error.code ? { code: error.code } : {}) }; }
+  }
+  return {
+    installed: true, pluginId, packageRoot: sourceRoot, configFile,
+    codex: { registered: true, cacheRoot, currentChatLoaded: false }, claude, antigravity, shims,
+    next: 'Reload plugins or start a new Codex/Antigravity chat, then call the status or agent list tool. Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
+  };
+}
+
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  const args = process.argv.slice(2);
+  const options = {};
+  for (let index = 0; index < args.length; index++) {
+    const key = args[index];
+    if (key === '--skip-host') continue;
+    else if (key === '--dsh-home' && args[index + 1]) ++index;
+    else if (key === '--config' && args[index + 1]) options.configFile = args[++index];
+    else if (key === '--skip-claude') options.skipClaude = true;
+    else if (key === '--skip-antigravity') options.skipAntigravity = true;
+    else if (key === '--skip-shims') options.skipShims = true;
+    else if (key === '--antigravity-plugin-dir' && args[index + 1]) options.antigravityPluginDir = args[++index];
+    else if (key === '--bin-dir' && args[index + 1]) options.binDir = args[++index];
+    else if (key === '--claude-cli' && args[index + 1]) options.claudeCli = args[++index];
+    else if (key === '--codex-home' && args[index + 1]) options.codexHome = args[++index];
+    else throw new Error('Unknown or incomplete option: ' + key);
+  }
+  try { process.stdout.write(JSON.stringify(await installPlugin(options), null, 2) + '\n'); }
+  catch (error) { process.stderr.write(error.message + '\n'); process.exitCode = 1; }
+}

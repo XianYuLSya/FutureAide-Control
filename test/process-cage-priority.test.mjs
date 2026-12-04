@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config.mjs';
-import { checkWorkerCapacity, getWorkerCapacitySnapshot, reserveWorkerSlot, spawnHeadlessWorker,
+import { checkWorkerCapacity, getWorkerCapacitySnapshot, isProcessAlive, lowerBackgroundProcessPriority,
+  queryWin32ProcessPriorities, reserveWorkerSlot, spawnHeadlessWorker,
   withWorkerAdmission } from '../src/process-cage.mjs';
+
+const cageModuleUrl = pathToFileURL(fileURLToPath(new URL('../src/process-cage.mjs', import.meta.url))).href;
 
 const mib = 1024 ** 2;
 const gib = 1024 ** 3;
@@ -158,3 +165,156 @@ test('spawn applies the selected priority to the last memory check and releases 
   }
   await checkWorkerCapacity(config, options);
 });
+
+async function waitUntil(predicate, { timeoutMs = 10000, intervalMs = 25, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() >= deadline) assert.fail(`Timed out waiting for ${label}`);
+    await delay(intervalMs);
+  }
+}
+
+test('spawnHeadlessWorker applies 3-tier Windows SchedulingClass, ProcessIoPriority and ProcessMemoryPriority with grandchild inheritance',
+  { skip: process.platform !== 'win32', timeout: 30000 }, async t => {
+    const root = await fixture(t);
+    const owned = new Set();
+    t.after(async () => {
+      for (const pid of owned) {
+        if (isProcessAlive(pid)) {
+          try { process.kill(pid); } catch { /* ignore */ }
+        }
+      }
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && [...owned].some(pid => isProcessAlive(pid))) {
+        await delay(25);
+      }
+    });
+
+    const slotRoot = path.join(root, 'slots');
+    const workerScript = path.join(root, 'tier-worker.mjs');
+    await writeFile(workerScript, [
+      `import { spawn } from 'node:child_process';`,
+      `import { existsSync, renameSync, writeFileSync } from 'node:fs';`,
+      `import path from 'node:path';`,
+      `import { setTimeout as delay } from 'node:timers/promises';`,
+      `import { attachCurrentProcessToJobCage } from ${JSON.stringify(cageModuleUrl)};`,
+      `const directory = process.argv.at(-1);`,
+      `const at = name => path.join(directory, name);`,
+      `const limits = await attachCurrentProcessToJobCage();`,
+      `const grandchild = spawn(process.execPath, ['-e', "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);", at('grandchild.pid')], { stdio: 'ignore', windowsHide: true });`,
+      `grandchild.unref();`,
+      `while (!existsSync(at('grandchild.pid')) && grandchild.exitCode === null) await delay(20);`,
+      `writeFileSync(at('ready.tmp'), JSON.stringify({ workerPid: process.pid, grandchildPid: grandchild.pid, cagePid: limits.cagePid ?? null }));`,
+      `renameSync(at('ready.tmp'), at('ready.json'));`,
+      `const deadline = Date.now() + 8000;`,
+      `while (!existsSync(at('stop')) && Date.now() < deadline) await delay(25);`,
+      `if (!limits.ok) { try { grandchild.kill(); } catch {} }`,
+      `process.exit(0);`,
+    ].join('\n'), 'utf8');
+
+    const tiers = [
+      ['high', { treeSchedulingClass: 4, treePriorityClass: 0x4000, priorityClass: 0x4000, ioPriority: 1, pagePriority: 3 }],
+      ['normal', { treeSchedulingClass: 2, treePriorityClass: 0x40, priorityClass: 0x40, ioPriority: 1, pagePriority: 2 }],
+      ['low', { treeSchedulingClass: 0, treePriorityClass: 0x40, priorityClass: 0x40, ioPriority: 0, pagePriority: 1 }],
+    ];
+
+    for (const [tier, expected] of tiers) {
+      const turnDir = path.join(root, `turn-${tier}`);
+      await mkdir(turnDir, { recursive: true });
+      const admission = await reserveWorkerSlot({ maxGlobalRunning: 8 }, { root: slotRoot, freeMemory: () => 8 * gib, priority: tier });
+      const { pid: workerPid } = await spawnHeadlessWorker(workerScript, turnDir, { admission, priority: tier });
+      owned.add(workerPid);
+
+      const ready = await waitUntil(async () => {
+        try { return JSON.parse(await readFile(path.join(turnDir, 'ready.json'), 'utf8')); } catch { return null; }
+      }, { label: `${tier} worker ready` });
+      owned.add(ready.grandchildPid);
+      if (ready.cagePid) owned.add(ready.cagePid);
+
+      const limits = await waitUntil(async () => {
+        const raw = await readFile(path.join(turnDir, 'worker-limits.json'), 'utf8').catch(() => '');
+        return raw.endsWith('\n') ? JSON.parse(raw) : null;
+      }, { label: `${tier} worker-limits.json` });
+
+      assert.equal(limits.treeSchedulingClass, expected.treeSchedulingClass, `${tier} treeSchedulingClass`);
+      assert.equal(limits.treePriorityClass, expected.treePriorityClass, `${tier} treePriorityClass`);
+
+      const workerPriorities = await queryWin32ProcessPriorities(workerPid);
+      assert.deepEqual(workerPriorities, {
+        priorityClass: expected.priorityClass,
+        ioPriority: expected.ioPriority,
+        pagePriority: expected.pagePriority,
+      }, `${tier} worker kernel priorities`);
+
+      const grandchildPriorities = await queryWin32ProcessPriorities(ready.grandchildPid);
+      assert.ok(grandchildPriorities, `${tier} grandchild priorities readable`);
+      assert.equal(grandchildPriorities.priorityClass, expected.priorityClass, `${tier} grandchild priorityClass`);
+      assert.equal(grandchildPriorities.ioPriority, expected.ioPriority, `${tier} grandchild ioPriority`);
+      assert.equal(grandchildPriorities.pagePriority, expected.pagePriority, `${tier} grandchild pagePriority`);
+      if (tier === 'low') {
+        assert.equal(grandchildPriorities.ioPriority, 0, 'low grandchild must inherit IoPriorityVeryLow (0)');
+        assert.equal(grandchildPriorities.pagePriority, 1, 'low grandchild must inherit MEMORY_PRIORITY_VERY_LOW (1)');
+      }
+
+      await writeFile(path.join(turnDir, 'stop'), '');
+      await waitUntil(() => !isProcessAlive(workerPid), { label: `${tier} worker exit` });
+      await waitUntil(() => !isProcessAlive(ready.grandchildPid), { label: `${tier} grandchild exit` });
+      owned.delete(workerPid);
+      owned.delete(ready.grandchildPid);
+      if (ready.cagePid) {
+        await waitUntil(() => !isProcessAlive(ready.cagePid), { label: `${tier} cage exit` });
+        owned.delete(ready.cagePid);
+      }
+    }
+  });
+
+test('lowerBackgroundProcessPriority lowers an auxiliary background process to BelowNormal CPU, Low I/O and BelowNormal page priority',
+  { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
+    assert.equal(typeof lowerBackgroundProcessPriority, 'function');
+    const root = await fixture(t);
+    const script = path.join(root, 'aux-background.mjs');
+    const readyFile = path.join(root, 'aux.ready');
+    const stopFile = path.join(root, 'aux.stop');
+    await writeFile(script, [
+      `import { existsSync, writeFileSync } from 'node:fs';`,
+      `import { setTimeout as delay } from 'node:timers/promises';`,
+      `import { lowerBackgroundProcessPriority } from ${JSON.stringify(cageModuleUrl)};`,
+      `const [readyPath, stopPath] = process.argv.slice(2);`,
+      `lowerBackgroundProcessPriority();`,
+      `writeFileSync(readyPath, String(process.pid));`,
+      `const deadline = Date.now() + 8000;`,
+      `while (!existsSync(stopPath) && Date.now() < deadline) await delay(25);`,
+    ].join('\n'), 'utf8');
+
+    const child = spawn(process.execPath, [script, readyFile, stopFile], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    t.after(async () => {
+      if (child.exitCode === null) {
+        try { child.kill(); } catch { /* ignore */ }
+        await once(child, 'exit').catch(() => undefined);
+      }
+    });
+
+    await waitUntil(async () => {
+      try { return (await readFile(readyFile, 'utf8')).trim().length > 0; } catch { return false; }
+    }, { label: 'auxiliary child ready' });
+
+    const observed = await waitUntil(async () => {
+      const current = await queryWin32ProcessPriorities(child.pid);
+      return current?.priorityClass === 0x4000 && current?.ioPriority === 1 && current?.pagePriority === 3
+        ? current : null;
+    }, { timeoutMs: 8000, label: 'auxiliary child lowered kernel priorities' });
+
+    assert.deepEqual(observed, {
+      priorityClass: 0x4000,
+      ioPriority: 1,
+      pagePriority: 3,
+    });
+
+    await writeFile(stopFile, '');
+    await once(child, 'exit');
+  });

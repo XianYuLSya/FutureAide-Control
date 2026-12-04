@@ -25,10 +25,10 @@ import { ensureSharedMonitor } from './shared-monitor.mjs';
 import { RosterStore } from './roster-store.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import { currentContractHeaders, PUBLIC_TOOLS, forwardCall, isForwardedFeedback,
-  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs } from './tool-contract.mjs';
+  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
 
 export const BOOTSTRAP_NAME = 'futureaide-report';
-export const BOOTSTRAP_VERSION = '1.0.0';
+export const BOOTSTRAP_VERSION = SERVER_VERSION;
 const HEALTH_CONFIRM_TIMEOUT_MS = 5000;
 // Never faster than this: the comparison lists the service's tools over the loopback
 // transport, and a tight loop would poll the monitor for nothing.
@@ -281,7 +281,7 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         });
         const token = extra._meta?.progressToken;
         return await Promise.race([client.callTool(input, undefined, {
-          signal: controller.signal, timeout: 100000000, maxTotalTimeout: 100000000,
+          signal: controller.signal, timeout: MCP_WAIT_TRANSPORT_MS, maxTotalTimeout: MCP_WAIT_TRANSPORT_MS,
           resetTimeoutOnProgress: true,
           onprogress: progress => {
             if (token !== undefined && !controller.signal.aborted) {

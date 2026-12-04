@@ -28,8 +28,8 @@ const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const builders = [createCodexCliBackend, createClaudeCliBackend, createAgyCliBackend];
 const readers = [readCodexTurn, readClaudeTurn, readAgyTurn];
 const cancellers = [cancelCodexTurn, cancelClaudeTurn, cancelAgyTurn];
-const baseTools = ['ask_parent', 'feedback', 'futureaide_board', 'report_parent'];
-const managementTools = ['answer', 'board', 'inspect', 'list', 'run', 'team', 'wait'].map(name => 'futureaide_' + name);
+const managementTools = ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'].map(name => 'futureaide_' + name);
+const managedTools = [...managementTools, 'ask_parent', 'feedback', 'report_parent'].sort();
 const currentRequest = record => record.task.dispatches.at(-1).requestId;
 const binding = record => ({ agentId: record.agentId, taskId: record.task.taskId,
   requestId: currentRequest(record), target: record.target });
@@ -87,7 +87,7 @@ async function connectMemory(server) {
 }
 
 function runCli(args, options = {}) {
-  return execFileSync(process.execPath, ['src/cli.mjs', ...args], { cwd: packageRoot, encoding: 'utf8', ...options });
+  return execFileSync(process.execPath, ['src/cli.mjs', ...args], { cwd: packageRoot, encoding: 'utf8', windowsHide: true, ...options });
 }
 
 test('H02 headless backends consume exact question IDs and MCP and CLI expose the selector', async t => {
@@ -133,7 +133,7 @@ test('H02 headless backends consume exact question IDs and MCP and CLI expose th
   assert.equal(calls.length, 1);
   const sha = 'a'.repeat(40);
   await client.callTool({ name: 'futureaide_run_agent', arguments: {
-    role: 'builder', worktree: true, baseSha: sha, tasks: [{ message: 'first' }, { message: 'second', baseSha: 'b'.repeat(40) }],
+    worktree: true, baseSha: sha, tasks: [{ name: 'first', message: 'first' }, { name: 'second', message: 'second', baseSha: 'b'.repeat(40) }],
   } });
   assert.equal(calls[1][1].baseSha, sha);
   assert.equal(calls[1][1].tasks[1].baseSha, 'b'.repeat(40));
@@ -163,19 +163,20 @@ test('H05 matches a real roster listener and persists scoped offline posts throu
     env: { ...envFor(caller, store.location, desktopFile), FUTUREAIDE_REPORT_PORT: '1' },
     log: code => diagnostics.push(code), });
   cleanup(() => bridge.close());
-  assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), baseTools);
+  assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), managedTools);
   assert.equal(diagnostics.at(-1), 'managed-cli-token-unavailable');
   const urgent = body(await bridge.callTool('futureaide_board_post', { message: '@lead/section/worker now', urgent: true }));
   assert.deepEqual(urgent.mentions, ['lead/section/worker']);
-  assert.equal(urgent.deferred[0].targetAgentId, worker.agentId);
-  assert.equal(urgent.deferred[0].targetTaskId, worker.task.taskId);
-  assert.equal(urgent.deferred[0].urgent, true);
+  assert.deepEqual(urgent.deferred, ['lead/section/worker']);
+  const [route] = store.boardRoutes(worker.agentId);
+  assert.equal(route.authorAgentId, caller.agentId);
+  assert.equal(Boolean(route.urgent), true);
   const denied = await bridge.callTool('futureaide_board_post', { message: '@worker @sibling invalid', urgent: true });
   assert.equal(body(denied).error.code, 'permission-denied');
   const offline = body(await bridge.callTool('futureaide_board_read'));
   assert.equal(offline.latestSeq, urgent.seq);
-  assert.equal(offline.messages[0].authorAgentId, caller.agentId);
-  assert.deepEqual(offline.messages[0].mentions, ['lead/section/worker']);
+  assert.equal(offline.messages[0].authorAgentId, undefined);
+  assert.equal(offline.messages[0].author, 'lead/section');
   assert.equal(offline.messages.length, 1);
   const config = path.join(root, 'config.json');
   await writeFile(config, JSON.stringify({ stateDirectory: root, workspace: box.workspace, idleSessionCleanup: false }));
@@ -188,10 +189,13 @@ test('H05 matches a real roster listener and persists scoped offline posts throu
   cleanup(() => otherBridge.close());
   assert.deepEqual(body(await otherBridge.callTool('futureaide_board_read')).messages, []);
 
-  const service = { store, readBoard: (_args, extra) => ({ online: true, caller: extra[TRUSTED_CALLER].callerAgentId }) };
+  const service = { store, readBoard: (_args, extra) => {
+    assert.equal(extra[TRUSTED_CALLER].callerAgentId, caller.agentId);
+    return { messages: [], latestSeq: urgent.seq };
+  } };
   let report = await startReportService({ port: 0, store, antigravityCallerTokenFile: desktopFile });
   try {
-    assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), baseTools);
+    assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), managedTools);
     assert.equal(diagnostics.at(-1), 'report-service-callback-only');
   } finally { await report.close(); }
 
@@ -199,10 +203,10 @@ test('H05 matches a real roster listener and persists scoped offline posts throu
     management: scopedManagement({ service }) });
   try {
     assert.ok((await bridge.listTools()).some(tool => tool.name === 'futureaide_run'));
-    assert.deepEqual(body(await bridge.callTool('futureaide_board_read')), { online: true, caller: caller.agentId });
+    assert.deepEqual(body(await bridge.callTool('futureaide_board_read')), { messages: [], latestSeq: urgent.seq });
     const tokenInfo = JSON.parse(await readFile(report.managedCliTokenFile, 'utf8'));
     await writeFile(report.managedCliTokenFile, JSON.stringify({ ...tokenInfo, token: 'expired-test-token' }));
-    assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), baseTools);
+    assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), managedTools);
     assert.equal(diagnostics.at(-1), 'managed-cli-token-rejected (HTTP 401)');
     await writeFile(report.managedCliTokenFile, JSON.stringify(tokenInfo));
     assert.ok((await bridge.listTools()).some(tool => tool.name === 'futureaide_run'));
@@ -328,7 +332,7 @@ async function checkPreemption(t) {
 async function checkPublicPackage(t) {
   const root = await tempRoot(t);
   const npm = process.env.npm_execpath || (process.platform === 'win32'
-    ? path.join(path.dirname(execFileSync('where.exe', ['npm.cmd'], { encoding: 'utf8' }).trim().split(/\r?\n/)[0]),
+    ? path.join(path.dirname(execFileSync('where.exe', ['npm.cmd'], { encoding: 'utf8', windowsHide: true }).trim().split(/\r?\n/)[0]),
       'node_modules', 'npm', 'bin', 'npm-cli.js') : undefined);
   const args = ['pack', '--ignore-scripts', '--json', '--pack-destination', root];
   const [pkg] = JSON.parse(execFileSync(npm ? process.execPath : 'npm', npm ? [npm, ...args] : args,
@@ -393,22 +397,20 @@ test('H06 headless CLI transports enforce roster roles, scoped dispatch and sepa
       const client = await connectStdio(record, store.location, desktopFile);
       const call = (name, args) => client.callTool({ name, arguments: args });
       try {
-        const expected = record === leaf ? baseTools : [...managementTools, 'ask_parent', 'feedback', 'report_parent'].sort();
-        assert.deepEqual(names(await client.listTools()), expected, target + '/' + record.role);
+        assert.deepEqual(names(await client.listTools()), managedTools, target + '/' + record.name);
         assert.equal(body(await call('futureaide_list', { scope: 'all' })).error.code, 'permission-denied');
         assert.equal(body(await call('futureaide_list_agents', { scope: 'all' })).error.code, 'permission-denied');
         assert.equal(body(await call('futureaide_cancel_agent', { name: 'leaf-' + index })).error.code, 'permission-denied');
         if (record !== reviewer) continue;
 
-        const run = args => call('futureaide_run_agent', { role: '调查员', message: 'Read files', ...args });
+        const run = args => call('futureaide_run', { name: scout.name, message: 'Read files', ...args });
         const before = writes.length;
-        for (const args of [{ target: 'agy-cli' }, { lifetime: 'persistent' }, { name: scout.name }, { worktree: true },
-          { tasks: [{ message: 'read' }, { message: 'edit', role: 'builder' }] }]) {
+        for (const args of [{ name: leaf.name }, { name: lead.name }]) {
           assert.equal(body(await run(args)).error.code, 'permission-denied');
         }
         assert.equal(writes.length, before);
         assert.equal((await run({ target: 'codex-cli' })).isError, undefined);
-        assert.equal(writes.at(-1).caller.readOnlyScout, true);
+        assert.equal(writes.at(-1).caller.callerAgentId, reviewer.agentId);
         assert.equal((await call('futureaide_cancel_agent', { name: scout.name })).isError, undefined);
       } finally { await client.close(); }
     }
@@ -421,7 +423,7 @@ test('H06 headless CLI transports enforce roster roles, scoped dispatch and sepa
         authorization: 'Bearer ' + token, ...headers, ...overrides },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
     for (const bad of [{ 'x-futureaide-agent-id': lead.agentId }, { 'x-futureaide-request-id': 'old' },
-      { 'x-futureaide-task-id': 'wrong' }, { 'x-futureaide-target': 'other' }, { 'x-futureaide-role': 'planner-lead' },
+      { 'x-futureaide-task-id': 'wrong' }, { 'x-futureaide-target': 'other' },
       { 'x-futureaide-owner-id': 'fake-owner' }, { 'x-futureaide-workspace-b64': Buffer.from(path.join(root, 'wrong')).toString('base64') }]) {
       const response = await rpc(bad);
       assert.equal(response.status, 403);
@@ -434,11 +436,10 @@ test('H06 headless CLI transports enforce roster roles, scoped dispatch and sepa
     assert.equal(wrongToken.status, 401);
     await wrongToken.json();
   }
-  assert.deepEqual(allowedCallbackTools('relay', '审查员'),
-    callableNames('审查员').map(name => 'mcp__relay__' + name));
-  const fresh = buildCodexCliArgs({ readOnly: true });
-  assert.equal(fresh[fresh.indexOf('--sandbox') + 1], 'read-only');
-  assert.ok(buildCodexCliArgs({ readOnly: true, resume: true, threadId: 'uuid' }).includes('sandbox_mode="read-only"'));
+  assert.deepEqual(allowedCallbackTools('relay'), callableNames().map(name => 'mcp__relay__' + name));
+  assert.deepEqual(buildCodexCliArgs({ readOnly: true }), buildCodexCliArgs());
+  const resume = { resume: true, threadId: 'uuid' };
+  assert.deepEqual(buildCodexCliArgs({ ...resume, readOnly: true }), buildCodexCliArgs(resume));
   await checkPreemption(t);
   await checkPublicPackage(t);
 });

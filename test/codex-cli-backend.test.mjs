@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import { diagnoseTarget, resolveBackend, TARGETS } from '../src/agent-backend.mjs';
 import { createDesktopCleanup } from '../src/cleanup-desktop.mjs';
 import { createCodexCliBackend } from '../src/codex-cli-backend.mjs';
@@ -11,7 +12,12 @@ import {
   buildCodexCliArgs,
   probeCodexCli,
   readCodexCliModels,
+  readCodexTurn,
+  resolveCodexHome,
 } from '../src/codex-cli-runner.mjs';
+
+const FRESH_REPLY = 'Fresh reply: ok [--proxy-pass="fixture secret"] [-U"fixture user":fixture-pass] [12:30] Build finished.';
+const SAFE_FRESH_REPLY = 'Fresh reply: ok [--proxy-pass=[redacted]] [-U[redacted]] [12:30] Build finished.';
 
 async function startTcpServer() {
   const server = net.createServer(socket => socket.end());
@@ -65,7 +71,7 @@ if (args[0] === 'exec') {
     setInterval(() => {}, 1000);
     await new Promise(() => {});
   }
-  const reply = isResume ? 'Resumed reply: ' + stdin.trim().slice(-40) : 'Fresh reply: ok';
+  const reply = isResume ? 'Resumed reply: ' + stdin.trim().slice(-40) : ${JSON.stringify(FRESH_REPLY)};
   console.log(JSON.stringify({
     type: 'item.completed',
     item: { id: 'item_0', type: 'agent_message', text: reply },
@@ -88,6 +94,99 @@ async function waitFor(fn, timeoutMs = 10000) {
     await new Promise(resolve => setTimeout(resolve, 40));
   }
   throw new Error('Timed out waiting for condition.');
+}
+
+async function assertCachedFailureProjections(requestDirectory) {
+  const taskId = 'legacy-task';
+  const failedId = 'legacy-failed';
+  const missingId = 'legacy-missing';
+  const reminderId = 'reminder';
+  const code = 'codex-cli-exit-nonzero';
+  const userInfo = 'fixture-user:fixture%20secret';
+  const proxy = `http://${userInfo}@proxy.example:8080`;
+  const message = `Proxy handshake failed using ${proxy}`;
+  const safeMessage = 'Proxy handshake failed using http://proxy.example:8080';
+  const cached = { code, source: 'model', message };
+  const failed = { taskId, status: 'accepted', terminal: { failure: cached, lastActivity: message } };
+  const reminderMessage = { role: 'assistant', text: 'Reminder received.' };
+  const requests = { [failedId]: failed, [missingId]: failed, [reminderId]: { taskId, status: 'accepted' } };
+  let active;
+  const reads = [];
+  const backend = createCodexCliBackend({ sessionId: 'legacy-session', task: {
+    taskId, dispatches: [{ requestId: reminderId, reminder: true }],
+  } }, {
+    requestDirectory: () => requestDirectory,
+    readNativeState: () => structuredClone({ requests, active }),
+    readParentSubmissions: async () => ({}),
+    runner: { readCodexTurn: async directory => {
+      reads.push(path.basename(directory));
+      return readCodexTurn(directory);
+    } },
+  });
+  const writeTurn = async (id, snapshot, route) => {
+    const dir = path.join(requestDirectory, 'codex-cli', 'turns', id);
+    await mkdir(dir, { recursive: true });
+    await Promise.all([
+      writeFile(path.join(dir, 'turn.json'), JSON.stringify({ requestId: snapshot.requestId, route })),
+      writeFile(path.join(dir, 'state.json'), JSON.stringify(snapshot)),
+    ]);
+  };
+  const native = { requestId: failedId, state: 'failed', error: { code, message }, lastActivity: message };
+  const route = { mode: 'proxy', proxyUrl: proxy };
+  await writeTurn(failedId, native, route);
+  await writeTurn(reminderId, { requestId: reminderId, state: 'ended', messages: [reminderMessage] });
+
+  const assertObserve = async (id, detail, reply) => {
+    const view = await backend.observe();
+    assert.deepEqual(view.turnFailure, { requestId: id, ...detail });
+    assert.deepEqual(view.tree.rootSummary, { ready: true, state: 'failed', ...reply });
+  };
+  const codeOnly = { code, source: 'model' };
+  await assertObserve(missingId, codeOnly);
+  reads.length = 0;
+  assert.deepEqual(await backend.history({ requestId: missingId }), {
+    messages: [reminderMessage], hasMore: false, failure: codeOnly,
+  });
+  assert.deepEqual(reads, [reminderId, missingId, failedId]);
+
+  reads.length = 0;
+  const safeFailure = { ...codeOnly, message: safeMessage };
+  assert.deepEqual(await backend.history({ requestId: failedId, maxMessages: 1 }), {
+    messages: [reminderMessage], hasMore: true, failure: safeFailure,
+  });
+  assert.deepEqual(reads, [reminderId, failedId]);
+  assert.deepEqual(await backend.history(), { messages: [reminderMessage], hasMore: false });
+
+  delete requests[missingId];
+  await assertObserve(failedId, { ...safeFailure, lastActivity: safeMessage }, { reply: safeMessage });
+  for (const mismatch of [
+    { ...native, requestId: 'different-request' },
+    { ...native, error: { ...native.error, code: 'different-error' } },
+  ]) {
+    await writeTurn(failedId, mismatch, route);
+    await assertObserve(failedId, codeOnly);
+    assert.deepEqual((await backend.history({ requestId: failedId })).failure, codeOnly);
+  }
+
+  const stateFile = path.join(requestDirectory, 'codex-cli', 'turns', failedId, 'state.json');
+  await writeFile(stateFile, '{"requestId":');
+  await assertObserve(failedId, codeOnly);
+  reads.length = 0;
+  assert.deepEqual(await backend.history({ requestId: failedId }), {
+    messages: [reminderMessage], hasMore: false, failure: codeOnly,
+  });
+  assert.deepEqual(reads, [reminderId, failedId]);
+  reads.length = 0;
+  assert.deepEqual(await backend.history({ requestId: failedId, maxMessages: 1 }), {
+    messages: [reminderMessage], hasMore: true, failure: codeOnly,
+  });
+  assert.deepEqual(reads, [reminderId, failedId]);
+
+  active = failedId;
+  requests[failedId] = { taskId, status: 'accepted' };
+  await assert.rejects(backend.observe(), SyntaxError);
+  await assert.rejects(backend.history({ requestId: failedId }), SyntaxError);
+  assert.equal(cached.message, message);
 }
 
 test('TARGETS includes codex-cli and buildCodexCliArgs injects stdin prompt and callback MCP without --cd on resume', () => {
@@ -146,10 +245,264 @@ test('readCodexCliModels parses models_cache.json and config.toml default model'
     assert.equal(catalog.default.reasoningEffort, 'xhigh');
     assert.deepEqual(catalog.groups[0].models.map(m => m.id), ['gpt-6.2-sol']);
     assert.deepEqual(catalog.groups[0].models[0].reasoning.efforts.map(e => e.id), ['low', 'high', 'xhigh']);
+    await assertBackendModelHomes(home);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
 });
+
+async function assertBackendModelHomes(dir) {
+  const rawHome = ' audit-home';
+  const workspace = path.join(dir, 'member');
+  const host = path.join(dir, 'host');
+  const memberHome = path.join(workspace, rawHome);
+  const hostHome = path.join(host, rawHome);
+  for (const [home, slug] of [[memberHome, 'member'], [hostHome, 'host']]) {
+    await mkdir(home, { recursive: true });
+    await writeFile(path.join(home, 'models_cache.json'), JSON.stringify({ models: [{ slug }] }));
+  }
+
+  const previousCwd = process.cwd();
+  try {
+    process.chdir(host);
+
+    const probe = await probeCodexCli({
+      workspace,
+      cli: process.execPath,
+      env: { CODEX_HOME: rawHome },
+      resolveRoute: async () => ({ ok: true, mode: 'direct' }),
+      exec: async (_command, args, { env }) => {
+        if (args[0] === '--version') return { stdout: 'codex-cli 0.171.0-fake' };
+        const cache = JSON.parse(await readFile(path.join(env.CODEX_HOME, 'models_cache.json'), 'utf8'));
+        return { stdout: cache.models[0].slug };
+      },
+    });
+    assert.equal(probe.auth?.detail, 'member');
+
+    const legacyProbe = { ok: probe.ok, route: probe.route };
+    const resolvedProbe = { ...probe, codexHome: probe.codexHome ?? memberHome };
+    const memberRoute = { ok: true, codexHome: memberHome };
+    const brokenRoute = () => { throw new Error('route failed'); };
+    for (const [message, record, info, fallbackHome, expected, boundHome, resolveRoute] of [
+      ['uses the probed home before the fallback', { workspace }, resolvedProbe, hostHome, 'member', hostHome, brokenRoute],
+      ['resolves the fallback from the loaded workspace', { workspace }, legacyProbe, rawHome, 'member'],
+      ['resolves the fallback from cwd without a workspace', {}, legacyProbe, rawHome, 'host'],
+      ['uses the bound home without a probe result', { workspace }, null, hostHome, 'member', memberHome],
+      ['uses the bound home when the probe rejects', { workspace }, new Error('probe failed'), hostHome, 'member', memberHome],
+      ['uses the member route without a probe result', { workspace }, null, hostHome, 'member', undefined, async opts => {
+        assert.equal(opts.target, 'codex-cli');
+        assert.equal(opts.client, 'codex');
+        assert.equal(opts.config.requireProxy, true);
+        assert.equal(opts.requireProxy, true);
+        return memberRoute;
+      }],
+      ['uses the member route when the probe rejects', { workspace }, new Error('probe failed'), hostHome, 'member',
+        undefined, async () => memberRoute],
+      ['keeps the host fallback when route lookup fails', { workspace }, null, hostHome, 'host', undefined, brokenRoute],
+    ]) {
+      let catalogHome;
+      const backend = createCodexCliBackend({ workspace: host }, {
+        load: () => record,
+        config: { requireProxy: true },
+        readNativeState: () => boundHome && { codexHome: boundHome },
+        resolveRoute,
+        runner: {
+          probeCodexCli: async () => {
+            if (info instanceof Error) throw info;
+            return info;
+          },
+          resolveCodexHome: options => resolveCodexHome({ ...options, env: { CODEX_HOME: fallbackHome } }),
+          readCodexCliModels: options => {
+            catalogHome = options.codexHome;
+            return readCodexCliModels(options);
+          },
+        },
+      });
+      const catalog = await backend.models();
+      assert.equal(catalogHome, expected === 'member' ? memberHome : hostHome, message);
+      assert.deepEqual(catalog.groups[0].models.map(model => model.id), [expected], message);
+    }
+
+    await writeFile(path.join(memberHome, 'auth.json'), '{}');
+    const selectedHome = await realpath(memberHome);
+    const record = { workspace };
+    const config = { codexHomes: [memberHome] };
+    await writeFile(path.join(hostHome, 'auth.json'), '{}');
+    const homesState = path.join(dir, 'codex-homes-state.json');
+    const poolConfig = { configFile: path.join(dir, 'config.json'), codexHomes: [hostHome, memberHome] };
+    await writeFile(homesState, JSON.stringify({ activeHome: selectedHome }));
+    const pooledBackend = createCodexCliBackend(record, {
+      config: poolConfig,
+      resolveRoute: async () => ({ ok: true, codexHome: hostHome }),
+      runner: {
+        probeCodexCli: async () => null,
+        resolveCodexHome: options => resolveCodexHome({ ...options, env: { CODEX_HOME: hostHome } }),
+        readCodexCliModels,
+      },
+    });
+    const pooledCatalog = await pooledBackend.models();
+    assert.deepEqual(pooledCatalog.groups[0].models.map(model => model.id), ['member']);
+
+    const versionCalls = [];
+    const versionResults = [];
+    const unavailableRunner = {
+      probeCodexCli: async opts => {
+        const result = await probeCodexCli({
+          ...opts,
+          cli: process.execPath,
+          env: { CODEX_HOME: hostHome },
+          resolveRoute: async () => ({ ok: true, mode: 'direct' }),
+          exec: async (_command, args, { env }) => {
+            versionCalls.push([args, env.CODEX_HOME]);
+            throw Object.assign(new Error('version unavailable'), { code: 1 });
+          },
+        });
+        versionResults.push(result);
+        return result;
+      },
+      resolveCodexHome: options => resolveCodexHome({ ...options, env: { CODEX_HOME: hostHome } }),
+      readCodexCliModels,
+    };
+    for (const [modelConfig, boundHome, probedHome] of [
+      [config, undefined, selectedHome],
+      [{}, memberHome, hostHome],
+    ]) {
+      const backend = createCodexCliBackend(record, {
+        config: modelConfig,
+        readNativeState: () => boundHome && { codexHome: boundHome },
+        runner: unavailableRunner,
+      });
+      const catalog = await backend.models();
+      assert.deepEqual(catalog.groups[0].models.map(model => model.id), ['member']);
+      assert.deepEqual(versionCalls.splice(0), [[['--version'], probedHome]]);
+      const [result] = versionResults.splice(0);
+      assert.equal(result?.code, 'codex-cli-probe-failed');
+      assert.equal(result?.codexHome, probedHome);
+    }
+
+    const threadId = 'member-thread';
+    const activeHome = await realpath(hostHome);
+    await writeFile(homesState, JSON.stringify({ activeHome, threadHomes: { [threadId]: selectedHome } }));
+    const threadBackend = createCodexCliBackend(record, {
+      config: poolConfig,
+      readNativeState: () => ({ threadId }),
+      runner: unavailableRunner,
+    });
+    const catalogs = await Promise.all([threadBackend.models(), threadBackend.models()]);
+    for (const catalog of catalogs) assert.deepEqual(catalog.groups[0].models.map(model => model.id), ['member']);
+    assert.deepEqual(versionCalls.splice(0), [[['--version'], activeHome], [['--version'], selectedHome]]);
+    assert.deepEqual(versionResults.splice(0).map(result => result.code), ['codex-cli-probe-failed']);
+
+    for (const codexHomes of [[], [{ home: memberHome, enabled: false }], [path.join(dir, 'missing-home')]]) {
+      const unavailable = {
+        ...unavailableRunner,
+        resolveCodexHome: () => assert.fail('resolved a host fallback for an unavailable pool'),
+        readCodexCliModels: () => assert.fail('read a catalog for an unavailable pool'),
+      };
+      const config = { ...poolConfig, codexHomes };
+      const backend = createCodexCliBackend(record, { config, runner: unavailable });
+      await assert.rejects(backend.models(), { code: 'codex-cli-no-enabled-home' });
+      const configured = createCodexCliBackend(record, {
+        config: { ...config, models: { 'codex-cli': ['configured-model'] } },
+        runner: unavailable,
+      });
+      const catalog = await configured.models();
+      assert.equal(catalog.modelError?.code, 'codex-cli-no-enabled-home');
+      assert.deepEqual(catalog.groups[0].models.map(model => model.id), ['configured-model']);
+    }
+
+    const inaccessible = path.join(dir, 'denied-home');
+    await mkdir(inaccessible);
+    const deniedAuth = path.join(await realpath(inaccessible), 'auth.json');
+    const lstat = fs.lstat;
+    const denied = mock.method(fs, 'lstat', async (name, ...options) => {
+      if (name === deniedAuth) throw Object.assign(new Error('Cannot inspect ' + name), { code: 'EACCES', path: name });
+      return lstat(name, ...options);
+    });
+    syncBuiltinESMExports();
+    try {
+      const catalogHomes = [];
+      const deniedRunner = {
+        ...unavailableRunner,
+        readCodexCliModels: opts => {
+          catalogHomes.push(opts.codexHome);
+          return readCodexCliModels(opts);
+        },
+      };
+      const brokenConfig = { ...poolConfig, codexHomes: [inaccessible] };
+      const backend = createCodexCliBackend(record, { config: brokenConfig, runner: deniedRunner });
+      await assert.rejects(backend.models(), error => {
+        assert.equal(error.code, 'EACCES');
+        assert.doesNotMatch(error.message, /[\\/]denied-home/);
+        return true;
+      });
+      const configured = createCodexCliBackend(record, {
+        config: { ...brokenConfig, models: { 'codex-cli': ['configured-model'] } }, runner: deniedRunner,
+      });
+      const configuredCatalog = await configured.models();
+      assert.equal(configuredCatalog.modelError?.code, 'EACCES');
+      assert.deepEqual(configuredCatalog.groups[0].models.map(model => model.id), ['configured-model']);
+      assert.deepEqual(catalogHomes, []);
+
+      const bound = createCodexCliBackend(record, {
+        config: { ...poolConfig, codexHomes: [inaccessible, memberHome] },
+        readNativeState: () => ({ threadId }), runner: deniedRunner,
+      });
+      assert.deepEqual((await bound.models()).groups[0].models.map(model => model.id), ['member']);
+      assert.deepEqual(catalogHomes, [selectedHome]);
+      assert.equal(versionCalls.length, 0);
+    } finally {
+      denied.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    const loginHomes = [];
+    const runner = {
+      probeCodexCli: async opts => {
+        const result = await probeCodexCli({
+          ...opts,
+          cli: process.execPath,
+          env: { CODEX_HOME: hostHome },
+          resolveRoute: async () => ({ ok: true, mode: 'direct' }),
+          exec: async (_command, args, { env }) => {
+            if (args[0] === '--version') return { stdout: 'codex-cli 0.171.0-fake' };
+            assert.deepEqual(args, ['login', 'status']);
+            loginHomes.push(env.CODEX_HOME);
+            throw Object.assign(new Error(`Not logged in at ${env.CODEX_HOME}`), { code: 1 });
+          },
+        });
+        assert.equal(result.code, 'codex-cli-auth-required');
+        assert.equal(result.codexHome, selectedHome);
+        return result;
+      },
+      resolveCodexHome: options => resolveCodexHome({ ...options, env: { CODEX_HOME: hostHome } }),
+      readCodexCliModels,
+    };
+    const route = { source: 'inherit', mode: 'direct' };
+    const backend = createCodexCliBackend(record, { config, runner });
+    await assert.rejects(backend.probe(), error => {
+      assert.equal(error.code, 'codex-cli-auth-required');
+      assert.ok(!error.message.includes(selectedHome));
+      assert.equal('codexHome' in error, false);
+      assert.deepEqual(error.route, route);
+      return true;
+    });
+    const catalog = await backend.models();
+    assert.deepEqual(catalog.groups[0].models.map(model => model.id), ['member']);
+    assert.deepEqual(loginHomes, [selectedHome]);
+
+    const diagnosed = await diagnoseTarget('codex-cli', { record, config, deps: { runner } });
+    assert.equal(diagnosed.ready, false);
+    assert.equal(diagnosed.reason.code, 'codex-cli-auth-required');
+    assert.ok(!diagnosed.reason.message.includes(selectedHome));
+    assert.equal('codexHome' in diagnosed, false);
+    assert.deepEqual(diagnosed.route, route);
+    assert.deepEqual(diagnosed.models, ['member']);
+    assert.deepEqual(loginHomes, [selectedHome, selectedHome]);
+  } finally {
+    process.chdir(previousCwd);
+  }
+}
 
 test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, answers questions, cancels, and cleans up', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa-codex-e2e-'));
@@ -187,9 +540,9 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
       mode: 'proxy',
       proxyUrl: `http://127.0.0.1:${proxy.port}`,
       port: proxy.port,
-      profileName: 'xiayuip-win',
+      profileName: 'fixture-profile',
       profileId: 'prof-1',
-      node: 'fa:clash:Xiayu',
+      node: 'fa:clash:fixture-node',
       codexHome,
     };
 
@@ -221,7 +574,7 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
     const probed = await backend.probe();
     assert.equal(probed.treeProtocol, 1);
     assert.equal(probed.reportProtocol, 1);
-    assert.equal(probed.route.profile, 'xiayuip-win');
+    assert.equal(probed.route.profile, 'fixture-profile');
     assert.equal(probed.route.port, proxy.port);
 
     // 2. Create reserves session with 0 model requests
@@ -252,8 +605,12 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
     assert.equal(inv1.codexHome, codexHome);
     assert.ok(inv1.args.some(a => a.includes('mcp_servers.futureaide_report.command=')));
 
+    const turnDir = path.join(requestDir, 'codex-cli', 'turns', 'req-1');
+    const savedTurn = JSON.parse(await readFile(path.join(turnDir, 'state.json'), 'utf8'));
     const hist1 = await backend.history({ maxMessages: 10 });
-    assert.ok(hist1.messages.some(m => m.role === 'assistant' && m.text.includes('Fresh reply: ok')));
+    for (const { messages } of [savedTurn, await readCodexTurn(turnDir), hist1]) {
+      assert.equal(messages.find(m => m.role === 'assistant')?.text, SAFE_FRESH_REPLY);
+    }
 
     // 4. Question & answer flow
     submissions.questions.push({ id: 'q-1', taskId: 'task-1', state: 'pending', message: 'Proceed?' });
@@ -296,6 +653,8 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
     const removed = await cleanup.remove(record, nativeState, inspected);
     assert.equal(removed.removed, true);
     assert.equal(removed.nativeSessionRetained, true);
+
+    await assertCachedFailureProjections(path.join(dir, 'legacy-state'));
   } finally {
     if (prevRecordFile === undefined) delete process.env.FAKE_CODEX_RECORD_FILE;
     else process.env.FAKE_CODEX_RECORD_FILE = prevRecordFile;

@@ -1,18 +1,25 @@
 import { authorizeManagedTool, managedBindingFromEnv, verifyManagedCaller } from './managed-cli-policy.mjs';
 import { normalizeQuestionIds } from './cli-question-selection.mjs';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { createProfile, listProfiles, loadConfig, loadManagedRosterConfig, maintenanceConfigPath } from './config.mjs';
-import { boundedOutput, errorResult } from './control-errors.mjs';
+import { createProfile, listProfiles, loadConfig, loadManagedRosterConfig, maintenanceConfigPath,
+  resolveCodexFallbackHomes, usesExplicitCodexHomes } from './config.mjs';
+import { buildCliProxyEnv, publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
+import { boundedOutput, cliLoginGuidance, errorResult, taskFailureError } from './control-errors.mjs';
 import { terminalRound } from './scoped-projections.mjs';
-import { CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId,
-  parseInput, proxySchema, RETIRED_TOOLS, taskKey } from './tool-contract.mjs';
+import { DEFAULT_TIMEOUT_TIERS } from './turn-timeout.mjs';
+import { CLI_TARGETS, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId,
+  parseInput, proxySchema, RETIRED_TOOLS, runSchema, taskKey } from './tool-contract.mjs';
+import { lowerBackgroundProcessPriority } from './process-cage.mjs';
 
 const { values, positionals } = parseArgs({
+  args: import.meta.main ? process.argv.slice(2) : [],
   allowPositionals: true,
   options: {
     config: { type: 'string' }, profile: { type: 'string' }, workspace: { type: 'string' },
@@ -29,6 +36,7 @@ const { values, positionals } = parseArgs({
     barrier: { type: 'string' }, after: { type: 'string' }, target: { type: 'string' }, proxy: { type: 'string' },
     event: { type: 'string' }, summary: { type: 'string' }, evidence: { type: 'string' },
     'agent-preset': { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' },
+    effort: { type: 'string' }, workdir: { type: 'string' },
     'reasoning-effort': { type: 'string' }, 'tool-name': { type: 'string' }, 'no-activate': { type: 'boolean' },
     'host-profile-directory': { type: 'string' }, refresh: { type: 'boolean' }, rebind: { type: 'boolean' },
     'agent-id': { type: 'string' }, 'task-name': { type: 'string' },
@@ -45,9 +53,10 @@ const { values, positionals } = parseArgs({
     parent: { type: 'string' }, 'reparent-to': { type: 'string' },
     'kill-tree': { type: 'boolean' }, 'keep-children': { type: 'string' },
     author: { type: 'string' }, urgent: { type: 'boolean' },
-    role: { type: 'string' }, lifetime: { type: 'string' }, worktree: { type: 'boolean' },
+    lifetime: { type: 'string' }, worktree: { type: 'boolean' }, 'no-worktree': { type: 'boolean' },
     'base-sha': { type: 'string' }, 'discard-worktree': { type: 'boolean' },
     'question-id': { type: 'string', multiple: true },
+    'codex-home': { type: 'string' },
   },
 });
 
@@ -196,9 +205,9 @@ async function readHostSelector(config, identities, workspace, selector, { antig
       ).get();
       // Older rosters have task keys but no record of a failure claim.
       const unclaimedFailure = tables.has('task_keys') ? db.prepare(`
-        SELECT 1 FROM task_keys AS k WHERE k.agent=? AND k.task=?
+        SELECT 1 FROM task_keys AS k WHERE k.owner=? AND k.agent=? AND k.task=?
           AND (k.expiresAt IS NULL OR k.expiresAt>?) ${tracksFailureClaims ? `
-          AND NOT EXISTS (SELECT 1 FROM task_keys WHERE agent=k.agent AND task=k.task AND waitFailureClaimed=1)` : ''}
+          AND NOT EXISTS (SELECT 1 FROM task_keys WHERE owner=k.owner AND agent=k.agent AND task=k.task AND waitFailureClaimed=1)` : ''}
         LIMIT 1`) : undefined;
       const rootOf = record => {
         const seen = new Set();
@@ -220,11 +229,11 @@ async function readHostSelector(config, identities, workspace, selector, { antig
         if (pathKey(resolved) !== directory) continue;
         if (pending?.get(id) || agents?.all(id).some(({ body }) => {
           const agent = JSON.parse(body);
-          if (agent.closed) return false;
-          const state = terminalRound(agent);
+          if (agent.closed && agent.state !== 'cleanup_failed') return false;
+          const state = agent.state === 'cleanup_failed' ? 'failed' : terminalRound(agent);
           return state === 'failed'
             ? agent.ownerId === id && agent.task?.taskId
-              && unclaimedFailure?.get(agent.agentId, agent.task.taskId, now) && rootOf(agent) === id
+              && unclaimedFailure?.get(agent.ownerId, agent.agentId, agent.task.taskId, now) && rootOf(agent) === id
             : waitStates.has(agent.state);
         })) candidates.push(identity.registered(id));
       }
@@ -285,19 +294,129 @@ async function loadScopedCliConfig({ wait = false } = {}) {
   }
 }
 
-const usage = `futureaide-control <team|board|wait|proxy|profiles|profile-create|codex-status|cleanup>
-  team run --role ROLE --message TEXT [--worktree --base-sha SHA]
-  team create --role ROLE [--worktree --base-sha SHA]
+async function loginHomePath(home) {
+  try { return await realpath(home); }
+  catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    return path.resolve(home);
+  }
+}
+
+async function selectCodexLoginHome(config, env, selector, getPoolDefault) {
+  const directory = config.configFile ? path.dirname(config.configFile) : process.cwd();
+  const entries = resolveCodexFallbackHomes(config, env, directory);
+  const canonical = await Promise.all((entries ?? []).map(async home => ({
+    ...home, codexHome: await loginHomePath(home.codexHome),
+  })));
+  const configured = new Map();
+  for (const home of canonical) {
+    const key = pathKey(home.codexHome);
+    if (!configured.has(key)) configured.set(key, home);
+  }
+  const homes = [...configured.values()].filter(home => home.enabled !== false);
+  const explicit = usesExplicitCodexHomes(config, env);
+  if (explicit && !homes.length) {
+    throw Object.assign(new Error('No enabled Codex Home is available.'), { code: 'codex-cli-no-enabled-home' });
+  }
+  if (selector !== undefined) {
+    if (!selector.trim()) throw invalid('--codex-home requires a path or configuration label.');
+    const labeled = path.isAbsolute(selector) ? [] : homes.filter(home => home.label === selector);
+    if (labeled.length > 1) throw invalid('The Codex Home label matches multiple accounts. Select a path.');
+    const requested = await loginHomePath(selector);
+    const selected = homes.find(home => pathKey(home.codexHome) === pathKey(requested));
+    if (labeled[0] && labeled[0] !== selected) {
+      const matchesDefault = !selected && !explicit && entries !== undefined
+        && pathKey(requested) === pathKey(await getPoolDefault());
+      if (selected || matchesDefault) {
+        throw invalid('The Codex Home path and label match different accounts. Select an absolute path.');
+      }
+      return labeled[0];
+    }
+    if (selected) return selected;
+    if (!explicit) return { requestedDefault: requested, usePoolDefault: entries !== undefined };
+    throw invalid('--codex-home must match an enabled Codex Home in the configuration.');
+  }
+  if (explicit && homes.length === 1) return homes[0];
+  if (homes.length) {
+    throw Object.assign(new Error('Choose the Codex account with --codex-home <path|label>.'),
+      { code: 'codex-cli-login-home-required' });
+  }
+  if (entries !== undefined) return { usePoolDefault: true };
+}
+
+export async function loginWithCliRoute({ target, args = [], configFile, profile, codexHome }, {
+  env = process.env, load = loadConfig, findCli, spawnChild = spawn, checkProxy, write = console.error,
+} = {}) {
+  const name = target?.endsWith('-cli') ? target : target + '-cli';
+  if (!CLI_TARGETS.includes(name)) throw invalid('Usage: futureaide auth login <claude-cli|codex-cli|agy-cli> [-- CLI_ARGS]');
+  if (name === 'agy-cli') throw Object.assign(new Error(cliLoginGuidance(name)), { code: 'agy-cli-login-unsupported' });
+  const claude = name === 'claude-cli';
+  if (claude && codexHome !== undefined) throw invalid('--codex-home applies to Codex login.');
+
+  const config = await load(configFile, profile);
+  const { codexLaunchEnvironment, findCodexCli, normalizeCliSpec, resolveCodexHome } = await import('./codex-cli-runner.mjs');
+  const routeOptions = { target: name, config, env, requireProxy: config?.requireProxy === true,
+    ...(checkProxy ? { checkProxy } : {}) };
+  let sharedRoute;
+  const getSharedRoute = () => sharedRoute ??= resolveCliRoute(routeOptions);
+  const getPoolDefault = async () => loginHomePath(path.resolve(config.workspace ?? process.cwd(),
+    resolveCodexHome({ route: await getSharedRoute(), env })));
+  const home = claude ? undefined : await selectCodexLoginHome(config, env, codexHome, getPoolDefault);
+  const proxy = home?.proxy ?? home?.proxyPort;
+  const route = proxy === undefined ? await getSharedRoute() : await resolveCliRoute({
+    ...routeOptions,
+    config: { ...config, cliRoutes: { ...config.cliRoutes, [name]: proxy } },
+    env: Object.fromEntries(Object.entries(env).filter(([key]) =>
+      !/^FUTUREAIDE_(?:CODEX_CLI_PROXY(?:_PORT)?|CLI_PROXY)$/i.test(key))),
+  });
+  if (!route.ok) throw Object.assign(new Error(route.error), { code: route.code });
+  const allowDirect = route.mode === 'direct' && !route.implicitDirect && config?.requireProxy !== true;
+  if (route.mode !== 'proxy' && !allowDirect) {
+    throw Object.assign(new Error(`No bound proxy was found for ${name}. Configure cliRoutes.${name} or activate its FAswitch profile before signing in.`),
+      { code: 'proxy-required' });
+  }
+
+  const boundHome = home?.codexHome ?? (home?.usePoolDefault ? resolveCodexHome({ route, env }) : undefined);
+  const childEnv = claude ? buildCliProxyEnv(env, route) : codexLaunchEnvironment({
+    workspace: config.workspace, codexHomePool: Boolean(boundHome),
+    route: boundHome ? { ...route, codexHome: boundHome } : route,
+  }, env);
+  if (home?.requestedDefault && pathKey(home.requestedDefault) !== pathKey(await loginHomePath(childEnv.CODEX_HOME))) {
+    throw invalid('--codex-home must match the default Codex Home or an enabled Codex Home in the configuration.');
+  }
+  const locate = findCli ?? (claude ? (await import('./claude-cli-locator.mjs')).findClaudeCli
+    : findCodexCli);
+  const cli = normalizeCliSpec(await locate({ explicit: claude ? config.claudeCliPath : config.codexCliPath, env }));
+  if (!cli) throw Object.assign(new Error('The ' + name + ' executable was not found.'), { code: name + '-not-found' });
+
+  const summary = publicRouteSummary(route);
+  write(name + ' route ' + (summary.proxy ?? summary.mode)
+    + '. If browser OAuth opens, complete it in the isolated browser for this account.');
+  const loginArgs = claude ? ['auth', 'login'] : ['login'];
+  const [code] = await once(spawnChild(cli.command, [...cli.prefixArgs, ...loginArgs, ...args],
+    { env: childEnv, stdio: 'inherit' }), 'exit');
+  return code ?? 1;
+}
+
+const usage = `futureaide-control <team|board|wait|proxy|auth|models|profiles|profile-create|codex-status|cleanup>
+  team run NAME --message TEXT [--target ${CLI_TARGETS.join('|')}] [--model ID] [--effort LEVEL]
+    [--workdir DIRECTORY] [--timeout low|medium|max|MINUTES] [--worktree [--base-sha SHA] | --no-worktree]
   team answer NAME --message TEXT [--question-id ID ...]
   team stop NAME
   team delete NAME [--discard-worktree]
   team merge NAME --task-key KEY
-  team <adopt|kick|reparent|resume|strays|sweep> [NAME] [--parent NAME] [--kill-tree]
+  team <adopt|resume> [NAME] [--parent NAME] [--timeout low|medium|max|MINUTES]
+  team <kick|reparent|strays|sweep> [NAME] [--parent NAME] [--kill-tree]
   board <post|read> [TEXT] [--conv ID|--owner OWNER-ID] [--author NAME] [--limit 50] [--after-seq 0]
   board post TEXT --urgent --conv ID
-  wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout 3600] [--raw] [--after CURSOR]
+  wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout SECONDS] [--raw] [--after CURSOR]
   proxy status [codex-cli|claude-cli|agy-cli|all]
   proxy bind <codex-cli|claude-cli|agy-cli|all> <port|url|faswitch|direct>
+  auth login <claude-cli|codex-cli|agy-cli> [--codex-home PATH|LABEL] [-- CLI_ARGS]  (aliases: claude, codex, agy)
+    Agy sign-in is available in Antigravity.
+  models
+  models set <codex-cli|claude-cli|agy-cli> m1,m2
+  models reset [codex-cli|claude-cli|agy-cli]
   profiles [--profile NAME]
   profile-create --profile NAME --workspace ABSOLUTE_PATH [--session-id ID] [--codex-thread-id ID]
   cleanup preview|approve|apply|archive|restore|revoke|vacuum|enable|disable|status
@@ -308,17 +427,18 @@ const usage = `futureaide-control <team|board|wait|proxy|profiles|profile-create
   --config PATH             Optional local configuration
 Writes are never automatically retried after an uncertain response.`;
 
-if (values.help || !positionals.length) {
+if (import.meta.main && (values.help || !positionals.length)) {
   console.log(usage);
-} else {
+} else if (import.meta.main) {
   try {
     const command = positionals[0];
+    if (command !== 'auth' && values['codex-home'] !== undefined) throw invalid('--codex-home applies to Codex login.');
     if (managed && (command === 'cleanup' || command.startsWith('feedback-')
-        || ['profiles', 'profile-create', 'codex-status'].includes(command))) {
+        || ['profiles', 'profile-create', 'codex-status', 'auth'].includes(command))) {
       throw deny('Host maintenance requires the owner.');
     }
     if (retiredTargetCommands.has(command)) throw retired('target-retired');
-    if ((retiredCommands.has(command) && !['profiles', 'profile-create'].includes(command))
+    if ((retiredCommands.has(command) && !['models', 'profiles', 'profile-create'].includes(command))
         || ['status', 'notify', 'await-exchange', 'await-inbox', 'desktop-config', 'desktop-host-install', 'host-install', 'host-status'].includes(command)) {
       throw retired();
     }
@@ -327,7 +447,10 @@ if (values.help || !positionals.length) {
       throw deny('Managed callers are bound to their active dispatch and workspace.');
     }
     const feedback = command.startsWith('feedback-') ? await import('./feedback-inbox.mjs') : null;
-    values.config = await maintenanceConfigPath(values.config || process.env.FUTUREAIDE_CONFIG, path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
+    values.config = await maintenanceConfigPath(values.config || process.env.FUTUREAIDE_CONFIG, path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'))
+      .catch(error => {
+        if (!['models', 'auth'].includes(command) || !error.message.startsWith('Installed runtime configuration not found.')) throw error;
+      });
     const number = name => {
       if (values[name] === undefined) return undefined;
       const value = Number(values[name]);
@@ -335,8 +458,33 @@ if (values.help || !positionals.length) {
       return value;
     };
     let result;
+    const turnTimeoutOptions = () => ({
+      ...(values.timeout !== undefined ? {
+        timeout: Object.hasOwn(DEFAULT_TIMEOUT_TIERS, values.timeout) ? values.timeout : number('timeout'),
+      } : {}),
+      ...(values['timeout-minutes'] !== undefined ? { timeoutMinutes: number('timeout-minutes') } : {}),
+    });
     const messageText = () => values['message-file'] ? readFile(values['message-file'], 'utf8') : values.message;
     switch (command) {
+      case 'models': {
+        if (managed && positionals[1] !== undefined) throw deny('Changing model settings requires the owner.');
+        const { MODEL_TARGETS, modelsCommand } = await import('./visible-models.mjs');
+        const config = await loadConfig(values.config, values.profile);
+        result = await modelsCommand(config, positionals.slice(1));
+        if (positionals.length === 1) {
+          const { readStatusModels, resolveBackend } = await import('./agent-backend.mjs');
+          const effective = await Promise.all(MODEL_TARGETS.map(async target => {
+            if (Object.hasOwn(result.models, target)) return [target, result.models[target]];
+            const catalog = await readStatusModels(async () => {
+              const backend = await resolveBackend({ target, workspace: config.workspace }, { target, config });
+              return backend.models();
+            });
+            return [target, catalog.models];
+          }));
+          result.effectiveModels = Object.fromEntries(effective);
+        }
+        break;
+      }
       case 'feedback-pending':
         result = feedback.pendingFeedback((await loadConfig(values.config)).configFile);
         break;
@@ -358,7 +506,7 @@ if (values.help || !positionals.length) {
           import('./monitor-handover.mjs'), import('./roster-store.mjs'),
         ]);
         const config = await loadConfig(values.config, values.profile);
-        const store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite'), { teamConfigPath: config.teamConfigPath });
+        const store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite'));
         try { result = await runMonitorHandover(config, store, positionals[2]); }
         finally { store.close(); }
         break;
@@ -366,6 +514,7 @@ if (values.help || !positionals.length) {
       case 'profiles': result = await listProfiles(values.config, values.profile); break;
       case 'profile-create': result = await createProfile({ profile: values.profile, workspace: values.workspace, futureaideSessionId: values['session-id'], codexThreadId: values['codex-thread-id'] }, values.config); break;
       case 'wait': {
+        lowerBackgroundProcessPriority({ cachedOnly: true });
         if (values.owner !== undefined) throw invalid('Use -c to select the wait owner.');
         if (values.conv !== undefined && values.conversation !== undefined
             && values.conv.trim() !== values.conversation.trim()) throw deny('Conflicting wait conversations.');
@@ -377,7 +526,6 @@ if (values.help || !positionals.length) {
         ]);
         const { TRUSTED_CALLER } = identities;
         const config = await loadScopedCliConfig({ wait: true });
-        const roleOptions = {};
         const names = waitSelectors(values.names, { json: true });
         const legacyKeys = values.keys !== undefined;
         const rawKeys = values.keys ?? values['task-keys'];
@@ -389,7 +537,7 @@ if (values.help || !positionals.length) {
         }
         const effectiveBarrier = values.barrier ?? ((names?.length ?? taskKeys?.length) === 1 ? 'any' : 'all');
         if (!['any', 'all'].includes(effectiveBarrier)) throw invalid('Wait barrier must be any or all.');
-        const timeoutSec = values.timeout !== undefined ? number('timeout') : (number('timeout-seconds') ?? 3600);
+        const timeoutSec = values.timeout !== undefined ? number('timeout') : number('timeout-seconds');
         const host = managed ? undefined : await readHostSelector(config, identities, values.workspace || config.workspace, convId, { wait: true });
         if (!managed && !host) {
           if (taskKeys || names) throw Object.assign(new Error('Task receipt is unavailable for this owner.'), {
@@ -398,8 +546,9 @@ if (values.help || !positionals.length) {
           result = values.raw ? { items: [], timedOut: false } : { done: true, results: [], timedOut: false };
           break;
         }
-        const scoped = createScopedAgents(config, roleOptions);
+        const scoped = createScopedAgents(config);
         const keepAlive = setInterval(() => {}, 30000);
+        let monitorSelfHeal;
         try {
           const verifiedCaller = managed ? verifyManagedCaller(scoped.store, managedBinding) : undefined;
           if (verifiedCaller && [values.conv, values.conversation]
@@ -410,9 +559,24 @@ if (values.help || !positionals.length) {
           const contract = legacyKeys ? {} : { contract: CURRENT_CONTRACT };
           const callerExtra = { ...(verifiedCaller
             ? { [TRUSTED_CALLER]: authorizeManagedTool(scoped.store, verifiedCaller,
-              legacyKeys ? 'futureaide_wait_agents' : 'futureaide_wait', { names, taskKeys }, roleOptions, contract) }
+              legacyKeys ? 'futureaide_wait_agents' : 'futureaide_wait', { names, taskKeys }, contract) }
             : host.extra), ...contract };
-          const rawWait = await scoped.wait({
+          const canSelfHealMonitor = () => {
+            if (config.antigravityColdStartMonitor === false) return false;
+            if (typeof scoped.store?.list !== 'function') return true;
+            if (scoped.store.lease?.('idle-monitor')) return true;
+            return scoped.store.list().some(record => !record.closed && (record.sleep
+              || record.target === 'codex-desktop'
+              || Boolean(scoped.store.backendState?.(record.agentId))));
+          };
+          if (!managed && timeoutSec !== 0 && canSelfHealMonitor()) {
+            await scoped.ensureIdleMonitor?.().catch(() => {});
+            monitorSelfHeal = setInterval(() => {
+              if (canSelfHealMonitor()) void scoped.ensureIdleMonitor?.().catch(() => {});
+            }, 15000);
+            monitorSelfHeal.unref?.();
+          }
+          const waitOptions = {
             ...(names?.length ? { names } : {}),
             ...(taskKeys?.length ? { taskKeys } : {}),
             ...(values.after ? { after: values.after } : {}),
@@ -422,42 +586,58 @@ if (values.help || !positionals.length) {
             legacyKeys,
             ...(values.raw ? { raw: true } : {}),
             ...(names || followChain ? { surface: CURRENT_SURFACE, followChain } : {}),
-          }, callerExtra, host?.ownerId);
+          };
+          const deadline = timeoutSec === undefined ? undefined : Date.now() + timeoutSec * 1000;
+          let rawWait;
+          while (true) {
+            rawWait = await scoped.wait(waitOptions, callerExtra, host?.ownerId);
+            const { events, items, nextCursor } = rawWait;
+            if (waitOptions.timeoutSeconds === 0 || rawWait.timedOut || rawWait.error || rawWait.settled
+                || rawWait.notListed?.length || rawWait.parentAnswers?.length || !events?.length
+                || events.some(event => event?.type !== 'report' || event.final === true || event.advance === false)
+                || !items?.some(item => waitStates.has(item.state) || item.state === 'queued')
+                || items.some(item => item.questions?.length)) break;
+            // Compact waits omit the cursor. Their acknowledged progress is consumed by the pull.
+            if (nextCursor ? nextCursor === waitOptions.after : events.some(event => event.delivery !== 'delivered')) break;
+            waitOptions.after = nextCursor ?? waitOptions.after;
+            if (deadline !== undefined) waitOptions.timeoutSeconds = Math.max(0, (deadline - Date.now()) / 1000);
+          }
           await scoped.flushSettlements();
           if (values.raw) {
             result = rawWait;
           } else {
-            const events = Array.isArray(rawWait.events) ? rawWait.events : [];
+            const events = (Array.isArray(rawWait.events) ? rawWait.events : []).map(event => event?.type === 'failed'
+              ? { name: event.name, type: event.type, taskKey: event.taskKey, error: event.error ?? taskFailureError(event.reason) }
+              : event);
+            const failedEvents = events.filter(event => event?.type === 'failed');
             const questions = [];
             const results = [];
-            const seenResultKeys = new Set();
             const pendingRelease = evt => evt?.pendingRelease === true || evt?.advance === false;
             const pendingKeys = new Set(events.filter(pendingRelease).map(evt => evt.taskKey));
+            const finalReportKeys = new Set(events.filter(evt => evt?.taskKey && (['final', 'delivered'].includes(evt.type)
+              || (evt.type === 'report' && evt.final === true))).map(evt => evt.taskKey));
             for (const evt of events) {
               if (!evt) continue;
               if (pendingRelease(evt)) {
                 results.push({
                   ...(evt.name ? { name: evt.name } : {}),
-                  ...(evt.role ? { role: evt.role } : {}),
                   ...(evt.taskKey ? { taskKey: evt.taskKey } : {}),
                   state: 'delivery_pending',
                 });
-              } else if (evt.type === 'completed' && pendingKeys.has(evt.taskKey)) {
+              } else if (evt.type === 'completed' && (pendingKeys.has(evt.taskKey) || finalReportKeys.has(evt.taskKey))) {
                 continue;
               } else if (evt.type === 'question') {
                 questions.push({
                   ...(evt.name ? { name: evt.name } : {}),
-                  ...(evt.role ? { role: evt.role } : {}),
                   ...(evt.taskKey ? { taskKey: evt.taskKey } : {}),
                   message: evt.message ?? '',
                   ...((evt.questionId ?? evt.question_id ?? evt.submissionId) ? { questionId: evt.questionId ?? evt.question_id ?? evt.submissionId } : {}),
                   ...(evt.question_id ? { question_id: evt.question_id } : {}),
                 });
-              } else if (['final', 'delivered', 'completed'].includes(evt.type) || (evt.type === 'report' && evt.final === true)) {
+              } else if (['final', 'delivered', 'completed'].includes(evt.type) || evt.type === 'report') {
                 const final = evt.final === true || ['final', 'delivered', 'completed'].includes(evt.type);
                 results.push({
                   ...(evt.name ? { name: evt.name } : {}),
-                  ...(evt.role ? { role: evt.role } : {}),
                   ...(evt.taskKey ? { taskKey: evt.taskKey } : {}),
                   type: evt.type,
                   final,
@@ -466,23 +646,18 @@ if (values.help || !positionals.length) {
                   ...(evt.submissionRef ? { submissionRef: evt.submissionRef } : {}),
                   ...(evt.reason ? { reason: evt.reason } : {}),
                 });
-                if (final || !followChain) {
-                  if (evt.taskKey) seenResultKeys.add(evt.taskKey);
-                  if (evt.name) seenResultKeys.add(`name:${evt.name}`);
-                }
-              } else if (evt.type === 'failed' || evt.type === 'cancelled') {
-                const dup = (evt.taskKey && seenResultKeys.has(evt.taskKey))
-                  || (evt.name && seenResultKeys.has(`name:${evt.name}`));
-                if (!dup) {
-                  results.push({
-                    ...(evt.name ? { name: evt.name } : {}),
-                    ...(evt.taskKey ? { taskKey: evt.taskKey } : {}),
-                    type: evt.type,
-                    final: true,
-                    ...(evt.reason ? { reason: evt.reason } : {}),
-                    ...(evt.error ?? evt.reason ? { error: evt.error ?? evt.reason } : {}),
-                  });
-                }
+              } else if (evt.type === 'failed') {
+                const { error, ...failure } = evt;
+                results.push({ ...failure, final: true, reason: error });
+              } else if (evt.type === 'cancelled') {
+                results.push({
+                  ...(evt.name ? { name: evt.name } : {}),
+                  ...(evt.taskKey ? { taskKey: evt.taskKey } : {}),
+                  type: evt.type,
+                  final: true,
+                  ...(evt.reason ? { reason: evt.reason } : {}),
+                  ...(evt.error ?? evt.reason ? { error: evt.error ?? evt.reason } : {}),
+                });
               }
             }
             if (!questions.length) {
@@ -491,7 +666,6 @@ if (values.help || !positionals.length) {
                   if (q?.message) {
                     questions.push({
                       name: item.name,
-                      ...(item.role ? { role: item.role } : {}),
                       message: q.message,
                       ...(q.id ? { questionId: q.id } : {}),
                     });
@@ -503,7 +677,6 @@ if (values.help || !positionals.length) {
               for (const item of rawWait.items ?? []) {
                 results.push({
                   name: item.name,
-                  ...(item.role ? { role: item.role } : {}),
                   state: item.state,
                   ...(item.state === 'running' && item.activity ? { activity: item.activity } : {}),
                   ...(item.stalled ? { stalled: true } : {}),
@@ -516,8 +689,8 @@ if (values.help || !positionals.length) {
             const anyStillRunning = (rawWait.items ?? []).some(item => item.state === 'running')
               && !results.some(r => r.final === true) && !events.length;
             const allResultsFinal = results.length > 0 && (rawWait.settled === true || results.every(r => r.final === true));
-            const receiptProgress = rawWait.settled === false
-              && events.some(event => event?.type === 'report')
+            const receiptProgress = rawWait.settled !== true
+              && events.some(event => event?.type === 'report' && event.final !== true)
               && !events.some(event => ['failed', 'cancelled'].includes(event?.type));
             const noTargets = !names && !taskKeys && !results.length && !events.length && !rawWait.parentAnswers?.length;
             const done = !timedOut && questions.length === 0 && !notListed && !anyStillRunning && pendingKeys.size === 0
@@ -535,13 +708,27 @@ if (values.help || !positionals.length) {
               ...(legacyVerboseFlags ? {
                 reason: rawWait.reason,
                 events,
-              } : {}),
+              } : failedEvents.length ? { events: failedEvents } : {}),
             };
           }
         } finally {
+          clearInterval(monitorSelfHeal);
           clearInterval(keepAlive);
           scoped.close();
         }
+        break;
+      }
+      case 'auth': {
+        const separator = process.argv.indexOf('--', 2);
+        const args = separator < 0 ? [] : process.argv.slice(separator + 1);
+        const [action, target] = positionals.slice(1, positionals.length - args.length);
+        if (action !== 'login' || !target || positionals.length !== 3 + args.length) {
+          throw invalid('Usage: futureaide auth login <claude-cli|codex-cli|agy-cli> [-- CLI_ARGS]');
+        }
+        process.exitCode = await loginWithCliRoute({
+          target, args, configFile: values.config, profile: values.profile, codexHome: values['codex-home'],
+        });
+        result = { ok: process.exitCode === 0 };
         break;
       }
       case 'proxy': {
@@ -555,7 +742,7 @@ if (values.help || !positionals.length) {
           if (!target || positionals.length > 4) throw invalid('Use proxy status [target] or proxy bind <target> <value>.');
           const args = parseInput(proxySchema, { action, target, ...(proxy === undefined ? {} : { proxy }) });
           if (managed) authorizeManagedTool(scoped.store, verifyManagedCaller(scoped.store, managedBinding), 'futureaide_cli_proxy',
-            args, {});
+            args);
           if (action === 'bind') scoped.store.assertIntakeOpen?.();
           result = await scoped.manageCliProxy(args);
         } finally {
@@ -573,7 +760,6 @@ if (values.help || !positionals.length) {
         ]);
         const { TRUSTED_CALLER } = identities;
         const config = await loadScopedCliConfig();
-        const roleOptions = {};
         const ws = path.resolve(values.workspace || config.workspace || process.cwd());
         const selector = selectors?.owner || selectors?.conversation;
         const urgent = !managed && command !== 'team' && values.urgent === true;
@@ -583,7 +769,7 @@ if (values.help || !positionals.length) {
         const host = selector ? await readHostSelector(config, identities, ws, selector, {
           antigravityOnly: Boolean(selectors.owner), requireNative: urgent,
         }) : undefined;
-        const scoped = createScopedAgents(config, roleOptions);
+        const scoped = createScopedAgents(config);
         const keepAlive = setInterval(() => {}, 30000);
         try {
           const normWs = process.platform === 'win32' ? ws.toLowerCase() : ws;
@@ -621,7 +807,7 @@ if (values.help || !positionals.length) {
           const managedCaller = managed ? verifyManagedCaller(scoped.store, managedBinding) : undefined;
           const callerExtra = managedCaller ? { [TRUSTED_CALLER]: managedCaller } : host?.extra ?? resolveCanvasCallerExtra();
           const forTool = (tool, args) => managedCaller
-            ? { [TRUSTED_CALLER]: authorizeManagedTool(scoped.store, managedCaller, tool, args, roleOptions) } : callerExtra;
+            ? { [TRUSTED_CALLER]: authorizeManagedTool(scoped.store, managedCaller, tool, args, callerExtra) } : callerExtra;
           if (command === 'team') {
             const subAction = positionals[1];
             if (!subAction) {
@@ -643,16 +829,17 @@ if (values.help || !positionals.length) {
               const questionIds = normalizeQuestionIds({ questionIds: values['question-id'] });
               const args = { name: effectiveTarget, message: msg, ...(questionIds ? { questionIds } : {}) };
               result = { ok: true, action: 'answer', ...(await scoped.answer(args, forTool('futureaide_answer_agent', args))) };
-            } else if (subAction === 'run' || subAction === 'create') {
-              const args = {
-                name: values.name ?? positionalTarget, role: values.role, target: values.target,
-                lifetime: values.lifetime ?? (subAction === 'create' ? 'once' : undefined),
-                ...(subAction === 'run' && msg !== undefined ? { message: msg } : {}),
-                ...(values.worktree !== undefined ? { worktree: values.worktree } : {}),
-                ...(values['base-sha'] !== undefined ? { baseSha: values['base-sha'] } : {}),
-              };
+            } else if (subAction === 'run') {
+              const { timeout, timeoutMinutes } = turnTimeoutOptions();
+              const { timeout_minutes, ...dispatch } = parseInput(runSchema, {
+                name: values.name ?? positionalTarget, target: values.target,
+                lifetime: values.lifetime, message: msg, model: values.model, effort: values.effort,
+                workdir: values.workdir, worktree: values['no-worktree'] ? false : values.worktree, baseSha: values['base-sha'],
+                timeout, timeout_minutes: timeoutMinutes,
+              });
+              const args = { ...dispatch, ...(timeout_minutes !== undefined ? { timeoutMinutes: timeout_minutes } : {}) };
               scoped.store.assertIntakeOpen?.();
-              result = await scoped[subAction](args, forTool('futureaide_' + subAction + '_agent', args));
+              result = await scoped.run(args, forTool('futureaide_run', args), { surface: CURRENT_SURFACE });
             } else if (subAction === 'delete') {
               const args = { name: effectiveTarget, discardWorktree: values['discard-worktree'] };
               scoped.store.assertIntakeOpen?.();
@@ -664,6 +851,7 @@ if (values.help || !positionals.length) {
             } else {
               const args = {
                 action: subAction,
+                ...(['adopt', 'resume'].includes(subAction.trim().toLowerCase()) ? turnTimeoutOptions() : {}),
                 ...(effectiveTarget !== undefined ? { target: effectiveTarget } : {}),
                 ...(parsedParent !== undefined ? { parent: parsedParent } : {}),
                 ...(keepChildren !== undefined ? { keepChildren } : {}),

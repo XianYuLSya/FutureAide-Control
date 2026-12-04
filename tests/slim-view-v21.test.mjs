@@ -20,7 +20,7 @@ import {
 test('v2.5.2 compact wait maps a stored report pointer into both report tool calls', async () => {
   const body = { tool: 'futureaide_read_report', taskKey: 'original-task', submissionId: 'original-report', characters: 8001, pages: 2 };
   const result = compactCurrentWait({ events: [{ id: 'report-event', taskKey: body.taskKey, type: 'final', body }] });
-  assert.equal(result.events[0].submission_ref, body.submissionId);
+  assert.equal(result.events[0].submission_ref, 'submission:' + body.submissionId);
   const calls = [];
   const expected = { text: 'page two', offset: 8000, nextOffset: null };
   const { client, close } = await connectMcp({ readReport(args) { calls.push(args); return expected; } });
@@ -82,7 +82,6 @@ test('compactRun slims single and batch receipts down to golden fields while pre
   const single = compactRun(rawSingle);
   assert.deepEqual(single, {
     name: '后端1',
-    role: '后端',
     spec: 'codex-cli · gpt-6.1-terra (high)',
     taskKey: 'tk-be-1',
     wakeCmd: 'futureaide-wait --conv c1 --keys tk-be-1',
@@ -92,6 +91,7 @@ test('compactRun slims single and batch receipts down to golden fields while pre
     'accepted', 'queued', 'requestId', 'mode', 'delivery',
     'requestedEffort', 'effortSource', 'selectedEffort', 'actualEffortSource',
     'lifetime', 'created', 'state', 'actualModel', 'actualEffort', 'target',
+    'role',
   ]) {
     assert.equal(dropped in single, false, `${dropped} must be stripped from compactRun`);
   }
@@ -114,14 +114,12 @@ test('compactRun slims single and batch receipts down to golden fields while pre
     agents: [
       {
         name: '后端1',
-        role: '后端',
         spec: 'codex-cli · gpt-6.1-terra (high)',
         taskKey: 'tk-be-1',
         worktreePath: 'D:\\Repo\\.work\\worktrees\\后端1-abcd1234',
       },
       {
         name: '后端2',
-        role: '后端',
         spec: 'codex-cli · gpt-6.1-terra (high)',
         taskKey: 'tk-be-2',
       },
@@ -151,7 +149,6 @@ test('compactSend, compactAnswer, and compactBoardPost keep only core confirmati
     wakeCmd: 'futureaide-wait --keys tk-2',
   }), {
     name: '后端1',
-    role: '后端',
     spec: 'codex-cli · gpt-6.1-terra (high)',
     state: 'running',
     delivery: 'after-current',
@@ -161,6 +158,7 @@ test('compactSend, compactAnswer, and compactBoardPost keep only core confirmati
 
   assert.deepEqual(compactAnswer({
     name: '后端1',
+    role: '后端',
     answered: true,
     delivered: true,
     state: 'running',
@@ -228,7 +226,6 @@ test('compactWait slims streaming events and omits settled items/empty notListed
     events: [
       {
         name: '后端1',
-        role: '后端',
         type: 'final',
         message: '结论：通过\n验证：全绿',
       },
@@ -261,6 +258,7 @@ test('compactWait slims streaming events and omits settled items/empty notListed
 test('compactList strips inputDelivery and meaningless "running" activity while surfacing real steps and stalled', () => {
   const list = compactList({
     scope: 'team',
+    role: '后端',
     items: [
       {
         name: '团队长1',
@@ -288,14 +286,16 @@ test('compactList strips inputDelivery and meaningless "running" activity while 
         stalled: true,
       },
     ],
-  });
+  }, { role: '后端' });
 
   const [lead, researcher] = list.items;
+  assert.equal(list.total, 2);
+  assert.doesNotMatch(JSON.stringify(list), /"role":/);
   assert.equal('inputDelivery' in lead, false);
   assert.equal('activity' in lead, false, 'tautological activity:"running" must be stripped');
   assert.deepEqual(lead.team, [
-    { path: '后端1', role: '后端', state: 'running', stalled: true },
-    { path: '后端2', role: '后端', state: 'running', activity: '12s前 · shell:npm test' },
+    { path: '后端1', state: 'running', stalled: true },
+    { path: '后端2', state: 'running', activity: '12s前 · shell:npm test' },
   ]);
 
   assert.equal('inputDelivery' in researcher, false);
@@ -329,7 +329,7 @@ test('MCP server supports batch tasks, worktree boolean, slim views with detail:
       }
       return {
         name: args.name ?? '后端1',
-        role: args.role,
+        role: '后端',
         target: 'codex-cli',
         actualModel: 'gpt-6.1-terra',
         selectedEffort: 'high',
@@ -389,21 +389,21 @@ test('MCP server supports batch tasks, worktree boolean, slim views with detail:
     }
   }
 
-  // Batch tasks dispatch without top-level message/name/role
+  // Each batch item supplies its own name and message.
   const batchRes = await mcp.client.callTool({
     name: 'futureaide_run_agent',
     arguments: {
       tasks: [
-        { role: '后端', message: '实现模块 A' },
-        { role: '后端', message: '实现模块 B', worktree: true },
+        { name: '后端1', role: '后端', message: '实现模块 A' },
+        { name: '后端2', role: '后端', message: '实现模块 B', worktree: true },
       ],
     },
   });
   assert.notEqual(batchRes.isError, true);
   assert.deepEqual(JSON.parse(batchRes.content[0].text), {
     agents: [
-      { name: '后端1', role: '后端', spec: 'codex-cli · gpt-6.1-terra (high)', taskKey: 'tk-1' },
-      { name: '后端2', role: '后端', spec: 'codex-cli · gpt-6.1-terra (high)', taskKey: 'tk-2', worktreePath: 'D:\\wt\\2' },
+      { name: '后端1', spec: 'codex-cli · gpt-6.1-terra (high)', taskKey: 'tk-1' },
+      { name: '后端2', spec: 'codex-cli · gpt-6.1-terra (high)', taskKey: 'tk-2', worktreePath: 'D:\\wt\\2' },
     ],
     wakeCmd: 'futureaide-wait --keys tk-1,tk-2 --barrier all',
   });
@@ -413,9 +413,10 @@ test('MCP server supports batch tasks, worktree boolean, slim views with detail:
   // Single run with detail: true returns raw receipt
   const detailRun = JSON.parse((await mcp.client.callTool({
     name: 'futureaide_run_agent',
-    arguments: { role: '后端', message: '查日志', worktree: true, detail: true },
+    arguments: { name: '后端1', message: '查日志', worktree: true, detail: true },
   })).content[0].text);
   assert.equal(detailRun.requestId, 'req-single');
+  assert.equal('role' in detailRun, false);
 
   // Slim send, answer, and board_post views
   const sent = JSON.parse((await mcp.client.callTool({
@@ -461,7 +462,7 @@ test('futureaide_team MCP tool, compactTeamManage view, and 160-char cross-level
     action: 'strays',
     ok: true,
     strays: [
-      { name: '后端9', role: '后端', state: 'awaiting_input', reason: 'parent-closed', task: '迁移索引' },
+      { name: '后端9', state: 'awaiting_input', reason: 'parent-closed', task: '迁移索引' },
     ],
   });
 
@@ -512,7 +513,7 @@ test('futureaide_team MCP tool, compactTeamManage view, and 160-char cross-level
     name: 'futureaide_team',
     arguments: { action: 'kick', target: '团队长1', keep_children: true, detail: true },
   })).content[0].text);
-  assert.deepEqual(kickDetail.debugRaw, { pid: 9999 });
+  assert.equal(kickDetail.debugRaw, undefined);
 
   const reparentRes = JSON.parse((await mcp.client.callTool({
     name: 'futureaide_team',

@@ -21,13 +21,13 @@
 // Why file descriptors instead of pipes: the CLI's stdout is appended straight to
 // stdout.stream.jsonl by the CLI itself, so the raw transcript survives a worker crash and
 // nothing here needs a pipe that a confined sandbox could refuse to open.
+import { compactSwitchLaunchRefusal, compactSwitchRefusal } from './compact-switch-managed.mjs';
 import { spawn } from 'node:child_process';
 import { appendFile, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildCliProxyEnv, checkProxyReachable, redactProxyCredentials } from './cli-proxy.mjs';
-import { managedCliEnv } from './managed-cli-policy.mjs';
 import { attachCurrentProcessToJobCage, killProcessCage } from './process-cage.mjs';
 import { createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
 import {
@@ -76,7 +76,7 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
   const turn = JSON.parse(await readFile(path.join(directory, CLAUDE_TURN_FILES.turn), 'utf8'));
   const state = await readState(directory, turn);
   const timeoutMs = resolveTurnTimeoutMs({
-    timeoutMs: overrideTimeoutMs ?? turn.timeoutMs,
+    timeoutMs: overrideTimeoutMs ?? (overrideTimeoutMinutes === undefined ? turn.timeoutMs : undefined),
     timeoutMinutes: overrideTimeoutMinutes ?? turn.timeoutMinutes,
   });
   let child;
@@ -125,7 +125,7 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
   const drain = createWorkerStdoutReader(fileName(CLAUDE_TURN_FILES.stdout), {
     state, exitGrace, applyLine: applyClaudeLine,
     isSuccessfulResult: (kind, candidate) => kind === 'result'
-      && (!turn.stagedControl || candidate.businessSubmitted === true)
+      && (!turn.stagedControl || candidate.businessResultSeen === true)
       && claudeTurnOutcome({ state: candidate, exitCode: 0 }).state === 'ended',
     onLine(line, kind) {
       if (turn.stagedControl && kind === 'other') {
@@ -135,19 +135,17 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
   });
   const closeAll = () => Promise.allSettled([stdin.close(), stdout.close(), stderr.close(), drain.close()]);
 
-  const childEnv = buildCliProxyEnv(managedCliEnv(env), route);
-  for (const extraEnv of [turn.reportConfig?.callerEnv, turn.callerEnv, turn.reportConfig?.env]) {
-    if (extraEnv && typeof extraEnv === 'object' && !Array.isArray(extraEnv)) {
-      for (const [key, val] of Object.entries(managedCliEnv(extraEnv))) {
-        if (val !== undefined && val !== null) childEnv[key] = String(val);
-      }
-    }
-  }
+  const childEnv = buildCliProxyEnv(env, route, turn.reportConfig?.callerEnv, turn.callerEnv, turn.reportConfig?.env);
   childEnv.FUTUREAIDE_TURN_DIR = directory;
   childEnv.FUTUREAIDE_RUN_ID = String(turn.requestId || turn.taskId || '');
 
   let settled;
   const finished = new Promise(resolve => { settled = resolve; });
+  const blocked = await compactSwitchLaunchRefusal(turn, 'claude-cli');
+  if (blocked) {
+    await closeAll();
+    return finish({ exitCode: null, cancelled: false, stopError: compactSwitchRefusal(blocked) });
+  }
   try {
     // The prompt arrives on stdin: `-p` with no positional prompt reads it from there.
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...(turn.args ?? []),
@@ -168,6 +166,8 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
   if (turn.stagedControl) child.stdin.on('error', () => {});
 
   const turnStartedMs = Date.now();
+  const turnDeadline = timeoutMs === 0 ? Infinity : turnStartedMs + timeoutMs;
+  state.executionStartedAt = new Date(turnStartedMs).toISOString();
   state.pid = Number.isSafeInteger(child.pid) ? child.pid : null;
   state.phase = 'running';
   state.heartbeatAt = new Date().toISOString();
@@ -193,7 +193,7 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
     const request = async subtype => {
       const id = `stage-${++seq}`;
       child.stdin.write(JSON.stringify({ type: 'control_request', request_id: id, request: { subtype } }) + '\n');
-      const until = Math.min(Date.now() + 30000, turnStartedMs + timeoutMs);
+      const until = Math.min(Date.now() + 30000, turnDeadline);
       while (Date.now() < until) {
         await drain();
         const response = responses.get(id);
@@ -201,11 +201,11 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
           if (response.subtype !== 'success') throw new Error(`${subtype}: ${response.error ?? 'refused'}`);
           return response.response ?? {};
         }
-        const stepWait = Math.min(pollMs, Math.max(1, until - Date.now()));
+        const stepWait = Math.min(pollMs, 2 ** 31 - 1, Math.max(1, until - Date.now()));
         const exited = await Promise.race([finished, sleep(stepWait).then(() => null)]);
         if (exited) { result = exited; throw new Error(`${subtype}: CLI exited`); }
       }
-      if (Date.now() - turnStartedMs >= timeoutMs) {
+      if (Date.now() >= turnDeadline) {
         timedOut = true;
         throw Object.assign(new Error(`${subtype}: turn timeout`), { isTurnTimeout: true });
       }
@@ -234,7 +234,8 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
       state.inputUuid = turn.inputUuid;
       await writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
       const prompt = await readFile(fileName(CLAUDE_TURN_FILES.prompt), 'utf8');
-      child.stdin.end(JSON.stringify({ type: 'user', uuid: turn.inputUuid, message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: turn.sessionId }) + '\n');
+      child.stdin.end(JSON.stringify({ type: 'user', uuid: turn.inputUuid, message: { role: 'user', content: prompt },
+        parent_tool_use_id: null, session_id: state.cliSessionId ?? turn.sessionId }) + '\n');
       state.businessSubmitted = true;
     } catch (error) {
       if (!error?.isTurnTimeout) {
@@ -253,9 +254,12 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
     if (!exitGrace.completed && state.sessionStarted) initError = claudeInitError(state);
     if (initError) break;
     const now = Date.now();
-    const remainingMs = exitGrace.completed ? exitGrace.remainingMs : timeoutMs - (now - turnStartedMs);
+    const remainingMs = exitGrace.completed ? exitGrace.remainingMs : turnDeadline - now;
     if (remainingMs <= 0) {
       if (!exitGrace.completed) {
+        try { if (await drain({ force: true })) pendingState = true; }
+        catch (error) { addWarning(state, 'claude-stream-read-failed', error); }
+        if (exitGrace.completed) continue;
         timedOut = true;
         break;
       }
@@ -272,8 +276,8 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
       pendingState = true;
     }
     if (pendingState) pendingState = !await saveRunningState();
-    const stepWait = Math.min(pollMs, Math.max(1,
-      exitGrace.completed ? exitGrace.remainingMs : timeoutMs - (Date.now() - turnStartedMs)));
+    const stepWait = Math.min(pollMs, 2 ** 31 - 1, Math.max(1,
+      exitGrace.completed ? exitGrace.remainingMs : turnDeadline - Date.now()));
     result = await Promise.race([finished, sleep(stepWait).then(() => null)]);
     if (result) break;
   }
@@ -357,7 +361,8 @@ async function finalize(directory, state, { exitCode, cancelled, stderrTail = ''
     }
   }
   Object.assign(state, {
-    state: outcome.state, phase: 'exited', exitCode, updatedAt: now, heartbeatAt: now,
+    state: outcome.state, phase: 'exited', waitingInFlight: false, inFlightWaits: [],
+    exitCode, updatedAt: now, heartbeatAt: now,
     endedAt: state.endedAt ?? now, error: outcome.error ?? null,
   });
   try {

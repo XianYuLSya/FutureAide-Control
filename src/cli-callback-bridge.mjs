@@ -1,10 +1,10 @@
-// MCP callback bridge for the four headless CLI backends.
+// MCP callback bridge for the three headless CLI backends.
 // The roster controls which tools are available for this dispatch. The bridge
 // forwards authorized management calls to the matching loopback listener.
 // Never imports `scoped-agents`, `peers`, `codex-ipc`, or `dsh`.
-// Pushes `ask_parent` / `report_parent` straight to `POST /futureaide/cli-callback`
-// on 127.0.0.1 (<10ms zero-polling wakeup), and falls back seamlessly to local
-// `RosterStore.submitParentMessage(...)` when no HTTP listener is up.
+// For `ask_parent` / `report_parent`, verify the loopback roster before sending
+// `POST /futureaide/cli-callback` for zero-polling wakeup, with a local
+// `RosterStore.submitParentMessage(...)` fallback.
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -14,24 +14,22 @@ import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { z } from 'zod';
-import { CODEX_ASK_PARENT_INSTRUCTION, FINAL_REPORT_CONTRACT, QUESTION_CONTRACT } from './report-contract.mjs';
 import { loadManagedRosterConfig } from './config.mjs';
+import { ANTIGRAVITY_CALLER_TOKEN_FILENAME } from './claude-report-server.mjs';
 import { activeManagedRequestId, isCancelledRound, RosterStore } from './roster-store.mjs';
 import { readReportStatus, retryLoopbackRead } from './report-endpoint.mjs';
 import { authorizeManagedTool, managedBoardRoutes, managedTokenFile, MANAGED_CLI_TARGETS, MANAGED_TOKEN_FILENAME,
-  callableNames, discoverable, verifyManagedCaller, managedBindingFromEnv } from './managed-cli-policy.mjs';
+  verifyManagedCaller, managedBindingFromEnv, restrictManagedBoard } from './managed-cli-policy.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
-import { CURRENT_CONTRACT, CURRENT_SURFACE, currentContractHeaders, PUBLIC_TOOLS, LEGACY_ALIASES,
-  boardSchema, feedbackShape, currentInspectSchema, currentAnswerSchema, currentTeamSchema,
-  isBoardPost, isBoardRead, isWaitTool, listSchema, forwardCall, parseInput, requiresContractDiscovery,
-  publicTool, readOnlyCall, runSchema, text, validateCurrentToolArgs, waitSchema } from './tool-contract.mjs';
-import { compactCurrentList } from './tool-view.mjs';
+import { CURRENT_CONTRACT, CURRENT_SURFACE, SERVER_VERSION, MCP_WAIT_SECONDS, currentContractHeaders, PUBLIC_TOOLS,
+  MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS, MCP_WAIT_TRANSPORT_MS, askParentSchema, reportParentSchema, managedFeedbackSchema,
+  isBoardPost, isBoardRead, isWaitTool, forwardCall, normalizeForwardedAliases, parseInput, requiresContractDiscovery,
+  readOnlyCall, validateManagedToolArgs } from './tool-contract.mjs';
+import { compactBoardPost, compactBoardRead, compactCurrentList } from './tool-view.mjs';
 
 export const CLI_CALLBACK_PATH = '/futureaide/cli-callback';
 export const MCP_HTTP_PATH = '/mcp';
 export const DEFAULT_REPORT_PORT = 17654;
-const currentBoard = publicTool('futureaide_board', 'Read the team board or post a message. Authorized @mentions can wake team members.', boardSchema);
 
 export class ReleasingStdioServerTransport extends StdioServerTransport {
   processReadBuffer() {
@@ -213,7 +211,9 @@ function postManagedMcpRpc({
     if (method === 'tools/list') timer = setTimeout(expire, timeoutMs);
     else if (timeoutMs > 0) req.once('timeout', expire);
     const onRequestError = error => {
-      if (transientRpcErrors.has(error.code)) disconnect();
+      if (error.code === 'ECONNREFUSED' && error.syscall === 'connect' && method !== 'tools/list') {
+        finish({ code: 'report-service-connect-failed', notSent: true });
+      } else if (transientRpcErrors.has(error.code)) disconnect();
       else finish(httpError() ?? { code: 'report-service-invalid-rpc', statusCode, uncertain: true });
     };
     req.once('error', onRequestError);
@@ -225,88 +225,6 @@ function postManagedMcpRpc({
   });
 }
 
-const PARENT_MESSAGE_DESCRIPTION = 'Message for the managed parent of this chat. Pass it directly; never a chat id, path, or internal number.';
-
-const TOOLS = [
-  {
-    name: 'ask_parent',
-    description: 'Ask the parent of this managed subagent a question. The caller is identified by the managed connection, so no chat or agent id is accepted. The question joins the subagent’s current task and is delivered to its parent; the task keeps waiting for the answer. You may go on with whatever does not depend on it: the answer arrives in this conversation as a message beginning "Parent answer:", and a final report is not accepted before then. '
-      + QUESTION_CONTRACT + ' ' + CODEX_ASK_PARENT_INSTRUCTION,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', minLength: 1, maxLength: 100000, description: PARENT_MESSAGE_DESCRIPTION },
-      },
-      required: ['message'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'report_parent',
-    description: 'Submit an explicit report from this managed subagent to its parent. The caller is identified by the managed connection. Ordinary final text from a native turn never completes a task; only this tool does, and only with final:true. '
-      + FINAL_REPORT_CONTRACT,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', minLength: 1, maxLength: 100000, description: PARENT_MESSAGE_DESCRIPTION },
-        final: {
-          type: 'boolean',
-          description: 'Submit as the final report. Omitting it submits a progress report and keeps the task open.',
-        },
-      },
-      required: ['message'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'feedback',
-    description: 'Record a plugin problem or friction in the local feedback inbox.',
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['problem', 'friction'] },
-        message: { type: 'string', minLength: 1, maxLength: 1200 },
-        severity: { type: 'string', enum: ['low', 'medium', 'high'] },
-      },
-      required: ['kind', 'message'],
-      additionalProperties: false,
-    },
-  },
-];
-
-const BASE_TOOLS = [...TOOLS, currentBoard];
-const LOCAL_TOOLS = new Map(BASE_TOOLS.map(tool => [tool.name, tool]));
-const OFFLINE_TOOLS = new Map([
-  ...BASE_TOOLS,
-  publicTool('futureaide_run', 'Reserve or dispatch by role or name. Send a message or up to 20 tasks. Use wakeCmd to follow the task.', runSchema),
-  publicTool('futureaide_wait', 'Wait for questions, reports or completion. Names follow the task chain; set followChain to bind a chain by its original key.', waitSchema, { readOnly: true }),
-  publicTool('futureaide_answer', 'Answer a pending question by member name or task key. Omit the question selector to answer the earliest pending question.', currentAnswerSchema),
-  publicTool('futureaide_list', 'List team members and activity. Choose scope "agent" for one member or "all" for all accessible teams.', listSchema, { readOnly: true }),
-  publicTool('futureaide_team', 'Stop, merge, or govern team members. Select the original task key when a member has multiple worktrees.', currentTeamSchema),
-  publicTool('futureaide_inspect', 'Inspect a member summary, conversation messages, task changes, or a saved report by member or reference.', currentInspectSchema, { readOnly: true }),
-].map(tool => [tool.name, tool]));
-
-function directoryFromRemote(allowed, remote, surface) {
-  const advertised = new Map(remote.map(tool => [tool.name, tool]));
-  return allowed.flatMap(name => {
-    if (name !== currentBoard.name && LOCAL_TOOLS.has(name)) return [LOCAL_TOOLS.get(name)];
-    const direct = advertised.get(name);
-    if (direct) {
-      if (name === 'futureaide_team' && surface !== CURRENT_SURFACE && !advertised.has('futureaide_run')) {
-        return [OFFLINE_TOOLS.get(name)];
-      }
-      return [LOCAL_TOOLS.get(name) ?? direct];
-    }
-    const legacy = LEGACY_ALIASES.find(([alias, canonical]) => canonical === name && advertised.has(alias));
-    if (!legacy) return [];
-    return [LOCAL_TOOLS.get(name) ?? (['futureaide_team', 'futureaide_inspect'].includes(name)
-      ? OFFLINE_TOOLS.get(name) : { ...advertised.get(legacy[0]), name })];
-  });
-}
-
 export function rosterIdentityFromPath(filename) {
   if (!filename || filename === ':memory:') return ':memory:';
   const resolved = path.resolve(filename);
@@ -314,7 +232,7 @@ export function rosterIdentityFromPath(filename) {
   return createHash('sha256').update(normalized).digest('hex');
 }
 
-async function readCallerTokenInfo(roster, explicitTokenFile, env = process.env, { rejectForeign = false } = {}) {
+async function readCallerTokenInfo(roster, explicitTokenFile, env = process.env) {
   const rosterDir = roster && roster !== ':memory:' ? path.dirname(path.resolve(roster)) : null;
   const candidates = [
     env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE,
@@ -324,22 +242,46 @@ async function readCallerTokenInfo(roster, explicitTokenFile, env = process.env,
       && path.join(path.dirname(rosterDir), MANAGED_TOKEN_FILENAME),
   ];
   const expectedRoster = rosterIdentityFromPath(roster);
-  let foreign = false;
   for (const candidate of new Set(candidates.filter(Boolean))) {
-    try {
-      const value = JSON.parse(await readFile(candidate, 'utf8'));
-      if (typeof value?.token !== 'string' || !value.token) continue;
-      if (value.roster === expectedRoster) return value;
-      foreign = true;
-    } catch { /* A new listener can publish the file on its next attempt. */ }
+    const value = await readLoopbackCandidate(candidate);
+    if (typeof value?.token === 'string' && value.token && value.roster === expectedRoster) return value;
   }
-  if (rejectForeign && foreign) return { foreign: true };
   return null;
 }
 
 function resolveCallbackPort(explicitPort, tokenInfo, env = process.env) {
   return [explicitPort, tokenInfo?.port, Number(env.FUTUREAIDE_REPORT_PORT), DEFAULT_REPORT_PORT]
-    .find(port => Number.isInteger(port) && port > 0 && port <= 65535);
+    .find(validLoopbackPort);
+}
+
+async function readLoopbackCandidate(file) {
+  try { return JSON.parse(await readFile(file, 'utf8')); }
+  catch { return undefined; }
+}
+
+function validLoopbackPort(port) {
+  return Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+const replayableLoopbackRead = (name, args) => !isWaitTool(name) && readOnlyCall(name, args);
+
+function loopbackFailureMessage(code, statusCode) {
+  if (code === 'write-outcome-unknown') {
+    return 'The service did not confirm the write. Check futureaide_list or futureaide_inspect for its outcome before retrying.';
+  }
+  if (code === 'report-service-foreign-roster') {
+    return 'The loopback endpoint belongs to another roster. Restore the token files published by this dispatch’s monitor.';
+  }
+  if (code === 'managed-cli-token-rejected' || code === 'permission-denied' || [401, 403].includes(statusCode)) {
+    return 'The loopback service denied access. Verify the dispatch is still active and use the monitor’s current managed CLI token.';
+  }
+  if (code === 'managed-cli-token-unavailable') {
+    return 'The managed CLI token is missing. Start this roster’s monitor to publish its caller token files.';
+  }
+  if (code === 'report-service-connect-failed') {
+    return 'The loopback service could not be reached. Start this roster’s monitor and check futureaide_status.';
+  }
+  return 'The loopback service could not complete the call. Check this roster’s monitor and futureaide_status.';
 }
 
 const AUTHORITATIVE_REJECTION_CODES = new Set([
@@ -507,8 +449,8 @@ export function postCliCallback({
 }
 
 /**
- * Submit `ask` or `report` via HTTP fast-path first, falling back seamlessly to
- * local `RosterStore.submitParentMessage` when the HTTP service is not listening.
+ * Submit `ask` or `report` through the matching loopback report listener, with
+ * a local `RosterStore.submitParentMessage` fallback.
  */
 export async function submitCliCallback({
   roster,
@@ -538,24 +480,28 @@ export async function submitCliCallback({
     const tokenInfo = token ? { token } : await readCallerTokenInfo(roster, tokenFile, env);
     const targetPort = resolveCallbackPort(port, tokenInfo, env);
     const rosterId = rosterIdentityFromPath(roster);
-    const payload = { agentId, taskId, requestId, target, kind, message, final: final === true };
-    const pushed = await postCliCallback({
-      port: targetPort,
-      token: token ?? tokenInfo?.token,
-      rosterId,
-      signal,
-      payload,
-    }).catch(error => {
-      signal?.throwIfAborted();
-      if (error?.code === 'write-outcome-unknown' && error.truncatedSuccess && kind === 'ask' && !payload.final) {
-        let receipt;
-        try { receipt = readConfirmedQuestionReceipt(roster, payload); }
-        catch (cause) { error.cause = cause; }
-        if (receipt) return { receipt };
-      }
-      throw error;
-    });
-    if (pushed?.receipt) return pushed.receipt;
+    // A token file can outlive the listener and its port can be reused.
+    const status = await readReportStatus({ port: targetPort, expectedRoster: rosterId, signal, fetchImpl: fetchHealth });
+    if (status.ready) {
+      const payload = { agentId, taskId, requestId, target, kind, message, final: final === true };
+      const pushed = await postCliCallback({
+        port: targetPort,
+        token: token ?? tokenInfo?.token,
+        rosterId,
+        signal,
+        payload,
+      }).catch(error => {
+        signal?.throwIfAborted();
+        if (error?.code === 'write-outcome-unknown' && error.truncatedSuccess && kind === 'ask' && !payload.final) {
+          let receipt;
+          try { receipt = readConfirmedQuestionReceipt(roster, payload); }
+          catch (cause) { error.cause = cause; }
+          if (receipt) return { receipt };
+        }
+        throw error;
+      });
+      if (pushed?.receipt) return pushed.receipt;
+    }
   }
 
   signal?.throwIfAborted();
@@ -603,13 +549,12 @@ export function createCliCallbackServer({
   };
 
   const server = new Server(
-    { name: 'futureaide', version: '1.0.0' },
+    { name: 'futureaide', version: SERVER_VERSION },
     { capabilities: { tools: {} }, instructions: 'Use ask_parent for questions and report_parent with final: true for the completed task.' },
   );
 
   const managedEnabled = env?.FUTUREAIDE_MANAGED_CLI === '1';
   const configReady = managedEnabled && configFile ? loadManagedRosterConfig(configFile, roster).catch(() => undefined) : undefined;
-  const roleOptionsForCall = async () => ({});
   const binding = { ...managedBindingFromEnv(env, target), agentId, taskId, requestId, target };
   const rosterId = rosterIdentityFromPath(roster);
   const configuredRoster = configReady?.then(config => config && path.join(config.stateDirectory, 'roster.sqlite'));
@@ -621,21 +566,74 @@ export function createCliCallbackServer({
       throw Object.assign(new Error('The managed roster does not match the dispatch.'), { code: 'permission-denied' });
     }
   };
-  const resolveLoopbackAuth = async (signal, probeHealth, previous) => {
-    signal?.throwIfAborted();
-    let tokenInfo = await readCallerTokenInfo(roster, tokenFile, env, { rejectForeign: true });
-    if (!tokenInfo?.token && !tokenFile && configReady) {
-      const config = await configReady;
-      if (config?.antigravityCallerTokenFile) {
-        tokenInfo = (await readCallerTokenInfo(roster, config.antigravityCallerTokenFile, env, { rejectForeign: true })) ?? tokenInfo;
+  const credentialKey = (portNumber, callerToken) => JSON.stringify([portNumber, callerToken]);
+  const resolveLoopbackAuth = async (signal, probeHealth, rejected) => {
+    const configuredDesktop = (await configReady)?.antigravityCallerTokenFile;
+    const rosterDir = path.dirname(path.resolve(roster));
+    const preferred = [env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE, tokenFile];
+    const desktop = [configuredDesktop, env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE,
+      ...preferred.filter(Boolean).map(file => path.join(path.dirname(file), ANTIGRAVITY_CALLER_TOKEN_FILENAME)),
+      path.join(rosterDir, ANTIGRAVITY_CALLER_TOKEN_FILENAME)];
+    const managed = [
+      ...preferred, ...preferred.map(managedTokenFile),
+      ...desktop.map(managedTokenFile),
+      path.basename(rosterDir).toLowerCase() === 'scoped' && path.join(path.dirname(rosterDir), MANAGED_TOKEN_FILENAME),
+    ];
+    const desktopPaths = new Set(desktop.filter(Boolean).map(file => path.resolve(file)));
+    const candidates = new Set();
+    let failure;
+    let foreign = false;
+    const credentials = new Set(token ? [token] : []);
+    const probe = async (portNumber, callerToken) => {
+      signal?.throwIfAborted();
+      const key = credentialKey(portNumber, callerToken);
+      if (rejected.has(key) || candidates.has(key)) return;
+      candidates.add(key);
+      const result = await probeHealth(portNumber, callerToken);
+      if (result.token) return { ...result, candidateLimit };
+      if (!failure || (failure.transient && !result.transient)) failure = result;
+    };
+    const managedPaths = new Set(managed.filter(Boolean).map(file => path.resolve(file)));
+    // Bound each call even when credential files change between attempts.
+    const candidateLimit = 1 + 2 * managedPaths.size + (desktopPaths.size + 1) * (managedPaths.size + 1);
+    if (token && port) {
+      const result = await probe(resolveCallbackPort(port, undefined, env), token);
+      if (result) return result;
+    }
+    for (const file of managedPaths) {
+      signal?.throwIfAborted();
+      if (desktopPaths.has(file)) continue;
+      const entry = await readLoopbackCandidate(file);
+      if (typeof entry?.token !== 'string' || !entry.token) continue;
+      if (entry.roster !== rosterId) {
+        foreign = true;
+        continue;
+      }
+      credentials.add(entry.token);
+      const entryPort = validLoopbackPort(entry.port) ? entry.port : resolveCallbackPort(port, entry, env);
+      const callerToken = token && !rejected.has(credentialKey(entryPort, token)) ? token : entry.token;
+      const result = await probe(entryPort, callerToken);
+      if (result) return result;
+    }
+    // The desktop file locates the listener. Its bearer is scoped to the desktop caller.
+    for (const file of desktopPaths) {
+      if (!credentials.size) break;
+      signal?.throwIfAborted();
+      const entry = await readLoopbackCandidate(file);
+      if (!validLoopbackPort(entry?.port) || (entry.roster !== undefined && entry.roster !== rosterId)) continue;
+      for (const callerToken of credentials) {
+        const result = await probe(entry.port, callerToken);
+        if (result) return result;
       }
     }
-    if (!token && tokenInfo?.foreign) return { code: 'report-service-foreign-roster' };
-    if (!token && !tokenInfo?.token) return { code: 'managed-cli-token-unavailable' };
-    const portNumber = resolveCallbackPort(port, tokenInfo, env);
-    const callerToken = token ?? tokenInfo.token;
-    if (previous?.token === callerToken && previous.port === portNumber) return {};
-    return probeHealth(portNumber, callerToken, previous);
+    const fallbackPort = [port, Number(env.FUTUREAIDE_REPORT_PORT)].find(validLoopbackPort);
+    if (fallbackPort || (token && !candidates.size)) {
+      for (const callerToken of credentials) {
+        const result = await probe(fallbackPort ?? DEFAULT_REPORT_PORT, callerToken);
+        if (result) return result;
+      }
+    }
+    return failure ?? { code: foreign ? 'report-service-foreign-roster' : 'managed-cli-token-unavailable' };
   };
   const diagnose = (code, status) => {
     const diagnostic = code + (status ? ' (HTTP ' + status + ')' : '');
@@ -644,72 +642,70 @@ export function createCliCallbackServer({
   };
   const postRpc = (auth, method, params, extra) => postManagedMcpRpc({ ...auth, binding, rosterId, method, params,
     signal: extra?.signal, onProgress: extra?.onProgress,
-    timeoutMs: isWaitTool(params.name) ? 0 : method === 'tools/list' ? 3000 : 60000,
+    timeoutMs: isWaitTool(params.name) ? MCP_WAIT_TRANSPORT_MS : method === 'tools/list' ? 3000 : 60000,
   });
-  const throughLoopback = async (method, params, extra, verified, roleOptions) => {
-    const reading = method === 'tools/list' || readOnlyCall(params.name, params.arguments);
+  const throughLoopback = async (method, params, extra, verified) => {
+    const reading = method === 'tools/list' || replayableLoopbackRead(params.name, params.arguments);
     const signal = extra?.signal;
-    let healthAttempts = 0;
-    const probeHealth = async (port, token, previous) => {
-      if (healthAttempts >= 2) return previous?.port === port ? { ...previous, token } : {};
-      const once = async () => {
-        healthAttempts++;
+    const healthAttempts = new Map();
+    const rejected = new Set();
+    const resolve = reuseHealth => {
+      const healthByPort = new Map();
+      return resolveLoopbackAuth(signal, async (port, token) => {
+        if (healthByPort.has(port)) {
+          const health = healthByPort.get(port);
+          return health.port ? { ...health, token } : health;
+        }
+        const attempts = healthAttempts.get(port) ?? 0;
+        // Directory discovery checks the new token itself and keeps its two-probe budget.
+        if (attempts >= 2 && reuseHealth?.port === port) return { ...reuseHealth, token };
+        healthAttempts.set(port, attempts + 1);
         const status = await readReportStatus({ port, expectedRoster: rosterId, requireManagement: true, signal,
           fetchImpl: fetchHealth });
-        if (status.ready) return { port, token, surface: status.health?.surface };
-        const { code, status: statusCode } = status.reason;
-        return { code, statusCode,
-          transient: ['report-service-connect-failed', 'report-service-health-timeout'].includes(code) };
-      };
-      return previous ? once() : retryLoopbackRead(once, isTransientRead, signal);
+        const health = status.ready ? { port, surface: status.health?.surface, version: status.health?.version }
+          : { code: status.reason.code, statusCode: status.reason.status,
+            transient: ['report-service-connect-failed', 'report-service-health-timeout'].includes(status.reason.code) };
+        healthByPort.set(port, health);
+        return status.ready ? { ...health, token } : health;
+      }, rejected);
     };
-    let auth = await resolveLoopbackAuth(signal, probeHealth);
+    let auth = await retryLoopbackRead(() => resolve(), isTransientRead, signal);
     signal?.throwIfAborted();
     if (!auth.token) return auth;
-    let discoveryAttempts = 0;
-    let legacyRoute;
-    const discover = async () => {
-      const once = async () => {
-        try {
-          await verifyBinding();
-          signal?.throwIfAborted();
-          withStore(store => verifyManagedCaller(store, binding));
-        } catch { return { code: 'permission-denied' }; }
-        discoveryAttempts++;
-        const response = await postRpc(auth, 'tools/list', {}, extra);
+    const discover = candidate => retryLoopbackRead(async () => {
+      try {
+        await verifyBinding();
         signal?.throwIfAborted();
-        if (response.code) return { ...response, uncertain: false };
-        if (response.body.error) {
-          return { ...response, code: response.body.error.data?.code ?? 'mcp-error' };
-        }
-        if (!ListToolsResultSchema.safeParse(response.body.result).success) {
-          return { code: 'report-service-invalid-rpc', statusCode: response.statusCode };
-        }
-        return { tools: response.body.result.tools, surface: auth.surface };
-      };
-      if (discoveryAttempts === 0) return retryLoopbackRead(once, isTransientRead, signal);
-      if (discoveryAttempts === 1) return once();
-      return { code: 'report-service-unavailable' };
-    };
+        withStore(store => verifyManagedCaller(store, binding));
+      } catch { return { code: 'permission-denied' }; }
+      const response = await postRpc(candidate, 'tools/list', {}, extra);
+      signal?.throwIfAborted();
+      if (response.code) return { ...response, uncertain: false };
+      if (response.body.error) {
+        return { ...response, code: response.body.error.data?.code ?? 'mcp-error' };
+      }
+      if (!ListToolsResultSchema.safeParse(response.body.result).success) {
+        return { code: 'report-service-invalid-rpc', statusCode: response.statusCode };
+      }
+      return { tools: response.body.result.tools, surface: candidate.surface };
+    }, isTransientRead, signal);
     const invoke = async () => {
-      if (method === 'tools/list') return discover();
-      let routed = params;
+      if (method === 'tools/list') return discover(auth);
+      let routed = { ...params, arguments: normalizeForwardedAliases(params.name, params.arguments) };
+      if (isWaitTool(params.name) && auth.version !== SERVER_VERSION) {
+        routed.arguments = { timeout_seconds: MCP_WAIT_SECONDS, ...routed.arguments };
+      }
       const checkCapability = requiresContractDiscovery(params.name, params.arguments);
-      if (checkCapability || (PUBLIC_TOOLS.includes(params.name) && auth.surface !== CURRENT_SURFACE)) {
-        if (legacyRoute?.port === auth.port && legacyRoute.surface === auth.surface) {
-          routed = legacyRoute.params;
-        } else {
-          const discovery = await discover();
-          if (discovery.code) return discovery;
-          routed = { ...forwardCall(params.name, params.arguments, discovery.tools),
-            ...(params._meta ? { _meta: params._meta } : {}) };
-          legacyRoute = { port: auth.port, surface: auth.surface, params: routed };
-        }
+      if (auth.version !== SERVER_VERSION && (checkCapability || (PUBLIC_TOOLS.includes(params.name) && auth.surface !== CURRENT_SURFACE))) {
+        const discovery = await discover(auth);
+        if (discovery.code) return discovery;
+        routed = { ...forwardCall(params.name, params.arguments, discovery.tools),
+          ...(params._meta ? { _meta: params._meta } : {}) };
       }
       await verifyBinding();
       signal?.throwIfAborted();
       if (verified) withStore(store =>
-        authorizeManagedTool(store, verified, params.name, params.arguments, roleOptions, { contract: CURRENT_CONTRACT }));
+        authorizeManagedTool(store, verified, params.name, params.arguments, { contract: CURRENT_CONTRACT }));
       const rpc = await postRpc(auth, method, routed, extra);
       if (rpc?.body?.result && routed.name === 'futureaide_list_agents' && params.name === 'futureaide_list') {
         const result = rpc.body.result;
@@ -723,13 +719,19 @@ export function createCliCallbackServer({
       return rpc;
     };
     let rpc = await invoke();
-    if (rpc.statusCode === 401 && reading && (discoveryAttempts < 2 || legacyRoute)) {
-      const current = await resolveLoopbackAuth(signal, probeHealth, auth);
-      if (current.token && (discoveryAttempts < 2 || current.surface === CURRENT_SURFACE
-          || (legacyRoute?.port === current.port && legacyRoute.surface === current.surface))) {
-        auth = current;
-        rpc = await invoke();
-      }
+    const { candidateLimit } = auth;
+    for (let attempt = 1; attempt < candidateLimit; attempt++) {
+      if (rpc.uncertain && !reading) break;
+      const deniedToken = rpc.statusCode === 401 && (reading
+        || (rpc.body?.id === null && rpc.body?.error?.data?.code === 'managed-cli-auth-required'));
+      const foreign = rpc.statusCode === 403 && rpc.body?.id === null
+        && rpc.body?.error?.data?.code === 'report-service-foreign-roster';
+      if (!(rpc.notSent || deniedToken || foreign || rpc.uncertain)) break;
+      rejected.add(credentialKey(auth.port, auth.token));
+      const current = await resolve(method === 'tools/list' && deniedToken ? auth : undefined);
+      if (!current.token) break;
+      auth = current;
+      rpc = await invoke();
     }
     signal?.throwIfAborted();
     return rpc;
@@ -738,28 +740,25 @@ export function createCliCallbackServer({
   const listTools = async ({ signal: callerSignal } = {}) => {
     const signal = requestSignal(callerSignal);
     signal.throwIfAborted();
-    if (!managedEnabled) return TOOLS;
+    if (!managedEnabled) return PARENT_TOOL_DEFINITIONS;
     const allowedNow = async () => {
-      const roleOptions = await roleOptionsForCall();
       try {
         await verifyBinding();
         signal.throwIfAborted();
-        return withStore(store => discoverable(verifyManagedCaller(store, binding), roleOptions));
-      } catch { return []; }
+        withStore(store => verifyManagedCaller(store, binding));
+        return true;
+      } catch { return false; }
     };
-    const initial = await allowedNow();
-    signal.throwIfAborted();
-    if (!initial.length) return [];
+    if (!(await allowedNow())) {
+      signal.throwIfAborted();
+      return [];
+    }
     const result = await throughLoopback('tools/list', {}, { signal });
     const allowed = await allowedNow();
     signal.throwIfAborted();
-    if (result.tools) {
-      lastDiagnostic = undefined;
-      return directoryFromRemote(allowed, result.tools, result.surface);
-    }
-    diagnose(result.code, result.statusCode);
-    if (isTransientRead(result)) return allowed.map(name => OFFLINE_TOOLS.get(name));
-    return BASE_TOOLS.filter(tool => allowed.includes(tool.name));
+    if (result.code) diagnose(result.code, result.statusCode);
+    else lastDiagnostic = undefined;
+    return allowed ? MANAGED_TOOL_DEFINITIONS : [];
   };
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => ({ tools: await listTools(extra) }));
 
@@ -767,20 +766,15 @@ export function createCliCallbackServer({
     try {
       const signal = requestSignal(extra.signal);
       signal.throwIfAborted();
-      const roleOptions = await roleOptionsForCall();
       if (managedEnabled) await verifyBinding();
       signal.throwIfAborted();
       const caller = managedEnabled ? withStore(store => {
         const who = verifyManagedCaller(store, binding, { allowFinal: toolName === 'report_parent' && args.final === true });
-        if (!callableNames(who, roleOptions).includes(toolName)) {
-          throw Object.assign(new Error('This tool is outside the caller’s managed role.'), { code: 'permission-denied' });
-        }
-        if (['ask_parent', 'report_parent', 'feedback'].includes(toolName)) return who;
-        args = validateCurrentToolArgs(toolName, args);
-        return authorizeManagedTool(store, who, toolName, args, roleOptions, { contract: CURRENT_CONTRACT });
+        args = validateManagedToolArgs(toolName, args);
+        return authorizeManagedTool(store, who, toolName, args, { contract: CURRENT_CONTRACT });
       }) : undefined;
       if (toolName === 'ask_parent') {
-        parseInput(z.strictObject({ message: text() }), args);
+        parseInput(askParentSchema, args);
         const receipt = await submitCliCallback({
           roster, agentId, taskId, requestId, target,
           kind: 'ask', message: args.message, final: false,
@@ -789,7 +783,7 @@ export function createCliCallbackServer({
         return { content: [{ type: 'text', text: JSON.stringify(receipt) }] };
       }
       if (toolName === 'report_parent') {
-        parseInput(z.strictObject({ message: text(), final: z.boolean().optional() }), args);
+        parseInput(reportParentSchema, args);
         const receipt = await submitCliCallback({
           roster, agentId, taskId, requestId, target,
           kind: 'report', message: args.message, final: args.final === true,
@@ -803,48 +797,43 @@ export function createCliCallbackServer({
         const result = await throughLoopback('tools/call', { name: toolName, arguments: args,
           ...(progressToken !== undefined ? { _meta: { progressToken } } : {}) }, {
           signal, onProgress: params => extra.sendNotification?.({ method: 'notifications/progress', params }).catch(() => {}),
-        }, caller, roleOptions);
+        }, caller);
         if (result.body?.result) return result.body.result;
         if (result.body?.error) {
-          throw Object.assign(new Error('The loopback service rejected this call.'), {
-            code: result.code === 'managed-cli-token-rejected' ? result.code
-              : result.body.error.data?.code ?? 'mcp-error',
-          });
+          const code = result.code === 'managed-cli-token-rejected' ? result.code
+            : result.body.error.data?.code ?? 'mcp-error';
+          throw Object.assign(new Error(loopbackFailureMessage(code, result.statusCode)), { code });
         }
         signal.throwIfAborted();
         const offline = ['managed-cli-token-unavailable', 'report-service-connect-failed', 'report-service-callback-only'].includes(result.code);
         if (offline && (boardPost || isBoardRead(toolName, args))) return withStore(store => {
           if (!boardPost) {
-            const current = authorizeManagedTool(store, caller, toolName, args, roleOptions);
+            const current = authorizeManagedTool(store, caller, toolName, args);
             const board = store.listBoardMessages(current.rootOwnerId, { limit: args.limit, afterSeq: args.after_seq });
-            return { content: [{ type: 'text', text: JSON.stringify({ rootOwnerId: current.rootOwnerId, ...board }) }] };
+            return { content: [{ type: 'text', text: JSON.stringify(compactBoardRead(restrictManagedBoard(store, current, board))) }] };
           }
           if (typeof store.postManagedBoardMessage !== 'function') {
             throw Object.assign(new Error('This roster cannot authorize an offline board write.'), { code: 'report-service-unavailable' });
           }
           const saved = store.postManagedBoardMessage(() => {
-            const current = authorizeManagedTool(store, caller, toolName, args, roleOptions);
-            const { mentions, routed } = managedBoardRoutes(store, current, args, roleOptions);
+            const current = authorizeManagedTool(store, caller, toolName, args);
+            const { mentions, routed } = managedBoardRoutes(store, current, args);
             return {
-              rootOwnerId: current.rootOwnerId, author: current.callerName,
-              authorRole: current.callerRole, authorAgentId: current.callerAgentId,
+              rootOwnerId: current.rootOwnerId, author: current.callerPath,
+              authorAgentId: current.callerAgentId,
               authorTaskId: current.callerTaskId, authorRequestId: current.callerRequestId,
               text: args.message, mentions, routed, urgent: args.urgent === true,
             };
           });
-          return { content: [{ type: 'text', text: JSON.stringify({
-            posted: true, seq: saved.seq, mentions: saved.mentions, woken: [],
-            deferred: saved.routed.filter(route => route.action === 'deferred'), routed: saved.routed,
-          }) }] };
+          return { content: [{ type: 'text', text: JSON.stringify(compactBoardPost({ ...saved, posted: true })) }] };
         });
         diagnose(result.code, result.statusCode);
-        throw Object.assign(new Error('FutureAide loopback management service is not reachable.'), {
-          code: result.uncertain && !readOnlyCall(toolName, args)
-            ? 'write-outcome-unknown' : result.code ?? 'report-service-unavailable',
-        });
+        const code = result.uncertain && !replayableLoopbackRead(toolName, args)
+          ? 'write-outcome-unknown' : result.code ?? 'report-service-unavailable';
+        throw Object.assign(new Error(loopbackFailureMessage(code, result.statusCode)), { code });
       }
       if (toolName === 'feedback') {
-        parseInput(z.strictObject(feedbackShape), args);
+        parseInput(managedFeedbackSchema, args);
         const deadline = Date.now() + 2000;
         const { record, source } = withStore(store => {
           verifyManagedCaller(store, binding);

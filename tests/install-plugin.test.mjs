@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findClaudeCli, installPlugin, runClaudeCommand, upsertTomlTable } from '../scripts/install-plugin.mjs';
@@ -8,10 +9,7 @@ import { loadConfig } from '../src/config.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 async function fixture() {
-  const directory = path.join(root, '.runtime', 'tests');
-  await mkdir(directory, { recursive: true });
-  // Retain fixtures here; this project forbids destructive test cleanup.
-  return mkdtemp(path.join(directory, 'install-'));
+  return mkdtemp(path.join(tmpdir(), 'fa-install-'));
 }
 async function json(filename, value) {
   await mkdir(path.dirname(filename), { recursive: true });
@@ -49,6 +47,7 @@ test('installation binds an absolute runtime and preserves unrelated Codex confi
   const cacheMcp = JSON.parse(await readFile(path.join(first.codex.cacheRoot, '.mcp.json'), 'utf8'));
   assert.equal(cacheMcp.mcpServers.futureaide.args[0], path.join(sourceRoot, 'src', 'mcp-server.mjs'));
   assert.deepEqual(cacheMcp.mcpServers.futureaide.env, { FUTUREAIDE_CONFIG: first.configFile });
+  assert.equal(cacheMcp.mcpServers.futureaide.tool_timeout_sec, 300);
   const loaded = await loadConfig(first.configFile);
   for (const field of ['target', 'dataRoot', 'launchUrl', 'preferredInstanceFile']) assert.equal(loaded[field], undefined, field);
   const again = await installPlugin(options);

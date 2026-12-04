@@ -145,7 +145,7 @@ export async function readReportStatus({ port = reportPort(), expectedRoster, fe
  * @returns {{port:number,url:string,ready:boolean,started?:boolean,reason?:object}}
  */
 export async function ensureReportService({ store, port = reportPort(), timeoutMs = 1500, fetchImpl, management, board,
-  onCliSubmission, runtimeDir, antigravityCallerTokenFile, managedCliTokenFile, teamConfigPath, reuseCallerTokens = false,
+  onCliSubmission, runtimeDir, antigravityCallerTokenFile, managedCliTokenFile, reuseCallerTokens = false,
   canStart = () => true, log = () => {} } = {}) {
   const deadline = Date.now() + timeoutMs;
   const expectedRoster = rosterIdentity(store);
@@ -167,7 +167,7 @@ export async function ensureReportService({ store, port = reportPort(), timeoutM
       // management mounts the shared management tools on the same MCP server; the
       // report surface owns that hook and adds no service or database of its own.
       const holder = { onCliSubmission };
-      const service = await startReportService({ store, port, log, teamConfigPath, reuseCallerTokens,
+      const service = await startReportService({ store, port, log, reuseCallerTokens,
         onCliSubmission: payload => holder.onCliSubmission?.(payload),
         ...(runtimeDir ? { runtimeDir } : {}),
         ...(antigravityCallerTokenFile ? { antigravityCallerTokenFile } : {}),

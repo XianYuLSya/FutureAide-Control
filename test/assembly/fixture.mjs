@@ -158,7 +158,7 @@ export async function startWorker({ configPath, env, label = 'claude-dsh' }) {
   const store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite'));
   let child;
   const spawnProcess = (command, args, options) => {
-    child = spawn(command, args, { ...options, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(command, args, { windowsHide: true, ...options, env, stdio: ['ignore', 'pipe', 'pipe'] });
     return child;
   };
   await ensureSharedMonitor(config, store, { spawnProcess });

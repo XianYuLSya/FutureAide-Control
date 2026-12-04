@@ -7,13 +7,12 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyManagedRole, normalizeRoleKey, resolveRoleDefaults } from './team-config-defaults.mjs';
 
 export const BOARD_PATH = '/board';
 export const BOARD_DATA_PATH = '/board/data';
 // A name nobody touched for this long is history, not a live seat on the board.
 const WINDOW_MS = 36 * 3600 * 1000;
-const ROLE_TEXT_CHARS = 400, ACTIVITY_CHARS = 80, TASK_CHARS = 90, SUMMARY_CHARS = 140;
+const ACTIVITY_CHARS = 80, TASK_CHARS = 90, SUMMARY_CHARS = 140;
 
 const first = (text, limit) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
 
@@ -24,21 +23,6 @@ function localTime(iso) {
     { timeZone: 'America/New_York', hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
-function roleOf(row, roleOptions) {
-  const task = String(row.firstTaskMessage ?? row.task ?? '').slice(0, ROLE_TEXT_CHARS);
-  const stated = row.role ?? /^(?:\s*角色[:：]\s*|\s*你是\s*)([^，。,:：\n]+)/u.exec(task)?.[1]?.trim();
-  const candidate = normalizeRoleKey(stated ?? row.name);
-  if (candidate) {
-    try {
-      const preset = resolveRoleDefaults(candidate, roleOptions);
-      if (preset.matched) return preset.roleKey;
-    } catch { /* An unreadable external role table does not prevent viewing the roster. */ }
-    if (stated || classifyManagedRole(candidate, roleOptions) !== 'base') return candidate;
-  }
-  return '未标注';
-}
-
-/** The folder a project path ends in: the page shows it when a chat has no title. */
 export function projectName(project) {
   const value = typeof project === 'string' ? project.replace(/[\\/]+$/, '') : '';
   return value ? path.basename(value) : null;
@@ -63,11 +47,10 @@ export function claudeTitles({ root = process.env.CLAUDE_CONFIG_DIR || path.join
 }
 
 /** One name as the board shows it, from the snapshot row the store already projected. */
-export function boardName(row, roleOptions) {
+export function boardName(row) {
   return {
     id: row.id,
     name: row.name,
-    role: roleOf(row, roleOptions),
     target: row.target ?? 'dsh',
     model: row.taskModel ?? row.selectionModel ?? null,
     effort: row.taskEffort ?? row.selectionEffort ?? null,
@@ -90,11 +73,11 @@ export function boardName(row, roleOptions) {
  * `store.boardSnapshot()` (a projection the roster already caches), and the 36-hour
  * window is applied here so that an old row never forces the projection to rebuild.
  */
-export function boardData(store, { titles = claudeTitles(), now = Date.now(), teamConfigPath } = {}) {
+export function boardData(store, { titles = claudeTitles(), now = Date.now() } = {}) {
   const snapshot = store.boardSnapshot();
   const since = new Date(now - WINDOW_MS).toISOString();
   const rows = snapshot.filter(row => typeof row.updatedAt === 'string' && row.updatedAt > since);
-  const names = rows.map(row => boardName(row, { teamConfigPath }));
+  const names = rows.map(row => boardName(row));
   const mine = new Map();
   rows.forEach((row, index) => {
     if (!mine.has(row.owner)) mine.set(row.owner, []);
@@ -161,13 +144,13 @@ export function boardPageFile({ here = path.dirname(fileURLToPath(import.meta.ur
  * The two read-only routes, as one object the HTTP listener can mount. The page is
  * returned byte for byte; the data never carries the export script's `machine` block.
  */
-export function boardRoutes(store, { titles = claudeTitles, now = Date.now, pageFile = boardPageFile, teamConfigPath } = {}) {
+export function boardRoutes(store, { titles = claudeTitles, now = Date.now, pageFile = boardPageFile } = {}) {
   return {
     page() {
       const file = pageFile();
       if (!file) return undefined;
       return { body: readFileSync(file), type: 'text/html; charset=utf-8' };
     },
-    data() { return boardData(store, { titles: titles(), now: now(), teamConfigPath }); },
+    data() { return boardData(store, { titles: titles(), now: now() }); },
   };
 }

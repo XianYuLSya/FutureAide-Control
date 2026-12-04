@@ -46,9 +46,8 @@ function fixtureCodex(observe = () => ({ running: false, tree: { settled: true, 
 
 async function fixture(t, options) {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'fa-members-')));
-  const teamConfigPath = path.join(directory, 'roles.md');
-  const config = { stateDirectory: directory, workspace: directory, teamConfigPath, idleSessionCleanup: false };
-  const store = new RosterStore(path.join(directory, 'roster.sqlite'), { teamConfigPath });
+  const config = { stateDirectory: directory, workspace: directory, idleSessionCleanup: false };
+  const store = new RosterStore(path.join(directory, 'roster.sqlite'));
   const conversationId = 'members-owner';
   const ownerId = ownerIdForSource('antigravity', conversationId);
   const extra = { ...contract, [TRUSTED_CALLER]: { source: 'antigravity', conversationId, workspace: directory } };
@@ -81,7 +80,7 @@ async function fixture(t, options) {
   };
   const managed = ({ row }) => verifyManagedCaller(store, { agentId: row.agentId,
     taskId: row.task.taskId, requestId: row.task.requestId, target: row.target });
-  return { store, service, extra, ownerId, add, managed, directory, roles: { teamConfigPath }, cleanup };
+  return { store, service, extra, ownerId, add, managed, directory, cleanup };
 }
 
 async function mcpFixture(t, options) {
@@ -92,7 +91,7 @@ async function mcpFixture(t, options) {
   const f = await fixture(t, options);
   let caller = f.extra[TRUSTED_CALLER];
   const server = new McpServer({ name: 'members-test', version: '1.0.0' });
-  registerScopedTools(server, { ...contract, service: f.service, roleOptions: f.roles,
+  registerScopedTools(server, { ...contract, service: f.service,
     extraFor: () => ({ [TRUSTED_CALLER]: caller }) });
   const client = new Client({ name: 'members-client', version: '1.0.0' });
   const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
@@ -157,20 +156,22 @@ test('A2 writes reject a prior round before changing the member', async t => {
 });
 
 test('A1 managed current wait may omit a selector after binding verification', async t => {
-  const { add, store, managed, roles } = await fixture(t);
+  const { add, store, managed } = await fixture(t);
   const lead = add('lead', { roleTier: 'lead' });
   const review = add('review', { roleTier: 'review' });
   const scout = add('scout', { parentAgentId: review.row.agentId, roleTier: 'scout', readOnlyScout: true });
   const peer = add('peer', { parentAgentId: review.row.agentId });
+  const outside = add('outside', { parentAgentId: lead.row.agentId });
   const authorize = (caller, tool = 'futureaide_wait', args = {}) =>
-    authorizeManagedTool(store, caller, tool, args, roles, contract);
+    authorizeManagedTool(store, caller, tool, args, contract);
   assert.equal(authorize(managed(lead)).callerAgentId, lead.row.agentId);
   assert.equal(authorize(managed(review)).callerAgentId, review.row.agentId);
   assert.equal(authorize(managed(review), 'futureaide_wait', { taskKeys: [scout.key] }).callerAgentId, review.row.agentId);
-  assert.throws(() => authorize(managed(review), 'futureaide_wait', { taskKeys: [peer.key] }), { code: 'permission-denied' });
-  assert.throws(() => authorize(managed(lead), 'futureaide_wait_agents'), { code: 'permission-denied' });
+  assert.equal(authorize(managed(review), 'futureaide_wait', { taskKeys: [peer.key] }).callerAgentId, review.row.agentId);
+  assert.throws(() => authorize(managed(review), 'futureaide_wait', { taskKeys: [outside.key] }), { code: 'permission-denied' });
+  assert.equal(authorize(managed(lead), 'futureaide_wait_agents').callerAgentId, lead.row.agentId);
   assert.equal(authorize(managed(lead), 'futureaide_wait', { raw: true }).callerAgentId, lead.row.agentId);
-  assert.throws(() => authorizeManagedTool(store, managed(lead), 'futureaide_wait', {}, roles), { code: 'permission-denied' });
+  assert.equal(authorizeManagedTool(store, managed(lead), 'futureaide_wait', {}).callerAgentId, lead.row.agentId);
   assert.throws(() => authorize({ ...managed(lead), callerRequestId: 'other' }), { code: 'permission-denied' });
   assert.throws(() => authorize({ ...managed(lead), workspace: undefined }), { code: 'permission-denied' });
 });
@@ -199,8 +200,8 @@ test('A2 reparent checks the new parent and rechecks the original turn under loc
   const { row: lead } = add('lead', { roleTier: 'lead' });
   const { row: scout } = add('scout', { roleTier: 'scout' });
   const { row, key } = add('worker');
-  await assert.rejects(service.manageTeam({ action: 'reparent', task_key: key, parent: scout.agentId }, extra),
-    { code: 'permission-denied' });
+  const movedToScout = await service.manageTeam({ action: 'reparent', task_key: key, parent: scout.agentId }, extra);
+  assert.equal(movedToScout.agentPath, 'scout/worker');
   const moved = await service.manageTeam({ action: 'reparent', taskKey: key, parent: lead.agentId }, extra);
   assert.equal(moved.agentPath, 'lead/worker');
   const original = store.get(row.agentId);
@@ -275,7 +276,7 @@ test('A2 public merge counts registered rounds that can merge and applies the un
   const { row: right } = add('right', { roleTier: 'lead', workspace: repo, parentAgentId: lead.row.agentId });
   f.actAs(lead);
   const merge = args => call('team', { action: 'merge', ...args });
-  assert.equal((await merge({ name: 'worker' })).error?.code, 'worktree-not-found');
+  assert.equal((await merge({ name: 'worker' })).error?.code, 'permission-denied');
   const addTree = async (id, parent) => add(id, {
     name: 'worker', state: 'completed', lifetime: 'persistent', parentAgentId: parent.agentId,
     ownerId: ownerIdForSource('managed-cli', parent.agentId),
@@ -402,7 +403,7 @@ test('A2 public historical inspect reports the old round without the current rou
 });
 
 test('A2 archived paths require the saved parent chain for managed readers', async t => {
-  const { add, service, store, managed, ownerId, extra, roles } = await fixture(t);
+  const { add, service, store, managed, ownerId, extra } = await fixture(t);
   if (!store.archivedReportMembers) return t.skip('Requires the delivery package archive APIs.');
   const left = add('left', { roleTier: 'lead' });
   const right = add('right', { roleTier: 'lead' });
@@ -417,7 +418,7 @@ test('A2 archived paths require the saved parent chain for managed readers', asy
   store.remove(current, { deliveredReceipt: true });
   const leftExtra = { ...contract, [TRUSTED_CALLER]: managed(left) };
   const rightExtra = { ...contract, [TRUSTED_CALLER]: managed(right) };
-  assert.equal(authorizeManagedTool(store, managed(left), 'futureaide_inspect', { name: 'left/worker' }, roles, contract).callerAgentId,
+  assert.equal(authorizeManagedTool(store, managed(left), 'futureaide_inspect', { name: 'left/worker' }, contract).callerAgentId,
     left.row.agentId);
   assert.equal((await service.inspect({ target: 'left/worker' }, leftExtra)).text, 'archived report');
   await assert.rejects(service.readReport({ taskKey: child.key }, rightExtra), { code: 'permission-denied' });

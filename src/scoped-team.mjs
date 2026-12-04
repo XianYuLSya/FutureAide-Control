@@ -1,29 +1,29 @@
-import { isDescendant, boardPrompt, extractBoardMentions, resolveBoardMention } from './board-routing.mjs';
-import { canCreateManagedChild, managedRoleTier } from './team-config-defaults.mjs';
+import { isDescendant, boardPrompt, extractBoardMentions, resolveBoardMention, ownerDisplayName } from './board-routing.mjs';
 import {
-  inferRoleFromName, targetOf, isHeadlessCli, compactText, assertMemberPath, assertName,
+  ACTIVE, targetOf, isHeadlessCli, compactText, assertMemberPath, assertName,
   requireWritableTarget, safeError, uid, CODEX_CLEANUP_READ_RETRIES, terminalRound, now, readOnlyTarget,
   textMessage, effectiveTrustedCaller, pathKey, attributedChanges, publicResult, treeCoverage, publicTree,
-  sumTwoUsages,
+  sumTwoUsages, bareReportId, terminalNotice, awaitingNoticeReceipt,
 } from './scoped-projections.mjs';
 import {
   referencesWorktree, otherProfilesReference, worktreeError, gitRoot, plainDirectoryPath,
   workspaceEvidence, withWorktreeLock, worktreeIdentity,
   assertWorktreeRemoved, hasWorktreeEvidence, inspectWorktree, verifyRunDirectory,
 } from './worktree-guard.mjs';
-import { actualModelName } from './model-selection.mjs';
+import { actualModelName, storedModelPin } from './model-selection.mjs';
+import { hasTurnTimeout, turnTimeoutFields } from './turn-timeout.mjs';
 import path from 'node:path';
 import { rm, mkdir, rename, cp, stat, realpath } from 'node:fs/promises';
 import { isCodexTransientTimeout } from './agent-backend.mjs';
-import { activeManagedRequestId } from './roster-store.mjs';
+import { activeManagedRequestId, submissionNoticeId } from './roster-store.mjs';
 import { callingThread } from './calling-context.mjs';
 import { killProcessCage } from './process-cage.mjs';
-import { authorizeManagedTool } from './managed-cli-policy.mjs';
+import { authorizeManagedTool, restrictManagedBoard, upwardBoardError } from './managed-cli-policy.mjs';
 import { CURRENT_SURFACE, LEGACY_SURFACE, priorities } from './tool-contract.mjs';
 import { expectedMemberTurn } from './scoped-context.mjs';
 
 export function createScopedTeam({
-  store, teamConfigPath, config, canAccessMember, owesWork, queryContext, resolveTeamRootOwnerId, named,
+  store, config, canAccessMember, owesWork, queryContext, resolveTeamRootOwnerId, named,
   managedPath, observeOwn, mergeScopedWorktree, forgetBackend, wakeWaiters, keepChildSnapshot,
   rootOwnerIdForRecord, checkHost, baselineWrites, removeScopedDirectory, agentDirectory, deferRetry,
   invalidateRelease, beginTask, negotiateTree, backendFor, sendDispatch, targetCallerExtraForOwner,
@@ -32,13 +32,15 @@ export function createScopedTeam({
   callManageTeam, callPoll, resolveRequestedPin,
   resolveMember, memberChain, recheckMember,
 }) {
-  function canUrgentlyRoute(actor, member) {
-    if (!actor) return true;
-    if (!isDescendant(store, member, actor.agentId)) return false;
-    const tier = managedRoleTier({ ...actor, role: actor.role ?? inferRoleFromName(actor.name) }, { teamConfigPath });
-    return tier === 'lead' || (tier === 'review' && member.readOnlyScout === true
-      && targetOf(member) === 'codex-cli' && member.lifetime === 'once' && !member.worktreePath);
-  }
+  const isActiveSameParentSibling = (actor, member) => Boolean(
+    actor && !actor.closed && member && !member.closed && typeof member.closedAt !== 'string'
+    && member.agentId !== actor.agentId
+    && rootOwnerIdForRecord(member) === rootOwnerIdForRecord(actor)
+    && (member.parentAgentId ?? null) === (actor.parentAgentId ?? null),
+  );
+  const canRouteMember = (actor, member, { urgent = false } = {}) => !actor
+    || isDescendant(store, member, actor.agentId)
+    || (!urgent && isActiveSameParentSibling(actor, member));
 
   /**
    * Close one name and everything created beneath it. Children go first: a child that
@@ -101,12 +103,12 @@ export function createScopedTeam({
       : native?.started ? (target === 'agy-cli' ? native.conversationId : native.sessionId) ?? null : null;
     return {
       agentId: record.agentId, rootOwnerId, ownerId: record.ownerId, name: record.name,
-      role: record.role ?? inferRoleFromName(record.name) ?? null, agentPath,
-      ...(record.roleTier !== undefined ? { roleTier: record.roleTier } : {}),
+      agentPath,
       parentAgentId: record.parentAgentId ?? null, target,
       workspace: record.callerWorkspace ?? record.rootWorkspace ?? record.workspace ?? null,
       resumeSessionId, model: actualModelName(record.model) ?? actualModelName(record.modelPin) ?? null,
-      readOnlyScout: record.readOnlyScout === true,
+      modelPin: storedModelPin(record),
+      ...turnTimeoutFields(record, {}, config),
       lastTaskSummary: record.task?.message ? compactText(record.task.message, 120) : null,
     };
   }
@@ -317,7 +319,7 @@ export function createScopedTeam({
         return result;
       };
       return diskMerge({ record, target: callerWorkspace,
-        options: worktreeOptions(record), closeRequired, journal, recheck: async () => {
+        options: worktreeOptions(record), closeRequired, journal, signal: extra?.signal, recheck: async () => {
           await checkCallerWorkspace();
           return recheck();
         }, atomicClose });
@@ -380,7 +382,7 @@ export function createScopedTeam({
           throw worktreeError('worktree-retained', 'The pending merge has a different destination.');
         }
         if (!phase?.applied && !phase?.discarded && !phase?.worktreeRemoved) {
-          const identity = await worktreeIdentity(record, options);
+          const identity = await worktreeIdentity(record, { ...options, requireIdentity: true });
           const evidence = phase && await workspaceEvidence(root, phase.files);
           if (phase && evidence === phase.after && evidence !== phase.before) {
             await journal({ ...phase, stage: 'applied', applied: true });
@@ -415,6 +417,7 @@ export function createScopedTeam({
         const update = { ...record, workspace: record.callerWorkspace ?? record.rootWorkspace, workspaceMode: "inherit" };
         delete update.worktreePath;
         delete update.worktreeBaseHead;
+        delete update.worktreeRegistration;
         delete update.worktreeArtifacts;
         delete update.unmergedWorktree;
         delete update.worktreeMerge;
@@ -437,11 +440,9 @@ export function createScopedTeam({
     const closing = new Set(verified.map(member => member.agentId));
     for (const member of verified) {
       if (!hasWorktreeEvidence(member)) continue;
-      const options = worktreeOptions(member, closing);
+      const options = { ...worktreeOptions(member, closing), requireIdentity: true };
       try {
         if (discardWorktree) {
-          const { worktreeDirectoryMissing } = await import('./scoped-worktree.mjs');
-          if (!member.worktreeMerge && await worktreeDirectoryMissing(member)) continue;
           const identity = await worktreeIdentity(member, options);
           await confirmDiscardableMerge(member, identity.root);
           continue;
@@ -454,22 +455,32 @@ export function createScopedTeam({
     return { verified };
   }
 
-  async function removeOwnedWorktree(record, { force = false, recheck } = {}) {
+  async function removeOwnedWorktree(record, { force = false, recheck, signal, beforeRemove } = {}) {
     const options = worktreeOptions(record);
     const anchor = record.repoRoot ?? record.rootWorkspace ?? config.workspace;
+    const check = () => {
+      signal?.throwIfAborted();
+      return recheck?.();
+    };
     return withWorktreeLock(anchor, async () => {
       const { discardIsolatedWorktree, removeVerifiedWorktree } = await import('./scoped-worktree.mjs');
+      signal?.throwIfAborted();
       if (force) {
         const root = await gitRoot(anchor);
         await confirmDiscardableMerge(record, root);
+        signal?.throwIfAborted();
+        await beforeRemove?.();
         if (record.worktreeMerge?.isolation) {
-          const unchanged = recheck ?? (() => JSON.stringify(store.get(record.agentId)) === JSON.stringify(record));
+          const unchanged = async () => (await check())
+            ?? JSON.stringify(store.get(record.agentId)) === JSON.stringify(record);
           return discardIsolatedWorktree({ record, root, options, recheck: unchanged,
             journal: next => saveRemovalJournal(record, next) });
         }
+      } else if (beforeRemove) {
+        await beforeRemove();
       }
-      return removeVerifiedWorktree(record, options, { force, recheck });
-    });
+      return removeVerifiedWorktree(record, options, { force, recheck: check });
+    }, { signal });
   }
 
   async function clearRecord(record, { autoClaimed = false, autoRetry = false, discardWorktree = record.discardWorktree === true } = {}) {
@@ -555,19 +566,14 @@ export function createScopedTeam({
   }
 
   function isBoardAuthority(route, rootOwnerId) {
-    if (!route.authorAgentId) return true;
-    const actor = boardActor(route, rootOwnerId);
-    if (!actor) return false;
-    const tier = managedRoleTier({ ...actor, role: actor.role ?? inferRoleFromName(actor.name) }, { teamConfigPath });
-    return tier === 'lead' || tier === 'review';
+    return !route.authorAgentId || Boolean(boardActor(route, rootOwnerId));
   }
 
   function finalizeBoardDispatch(record, route, dispatch, action) {
     if (route.direct) return;
     if (dispatch.accepted) {
-      const taskKey = store.saveTaskKey(record.ownerId, record.agentId, route.requestId, record.task.taskId);
-      store.finishBoardRoute(route, { action: route.revived ? "revived" : action, taskKey,
-        ...(route.revived ? { resumedSession: route.resumedSession === true } : {}) });
+      store.finishBoardRoute(route, { action: route.revived ? "revived" : action,
+        ...(route.revived ? { resumedSession: route.resumedSession === true } : {}) }, { taskId: record.task.taskId });
     } else if (["failed", "blocked", "cancelled", "unknown"].includes(dispatch.state)) {
       store.finishBoardRoute(route, { action: "failed", error: dispatch.error ?? { code: "board-delivery-unconfirmed" } });
     }
@@ -575,6 +581,11 @@ export function createScopedTeam({
 
   async function routeBoardLocked(record, route) {
     if (readOnlyTarget(record)) return false;
+    const staleRoute = { action: 'failed', error: { code: 'board-route-stale' } };
+    if (!route.direct && !store.boardRouteAllowed(record.agentId, route.requestId)) {
+      store.finishBoardRoute(route, staleRoute);
+      return false;
+    }
     const task = record.task;
     const prior = task?.dispatches?.find(dispatch => dispatch.requestId === route.requestId);
     if (prior) {
@@ -586,7 +597,7 @@ export function createScopedTeam({
     if (!migration && ((route.taskId && task?.taskId !== route.taskId)
         || rootOwnerIdForRecord(record) !== route.rootOwner || record.closed || record.worktreeMerge
         || (route.urgent && (!isBoardAuthority(route, route.rootOwner)
-          || !canUrgentlyRoute(route.authorAgentId ? store.get(route.authorAgentId) : null, record))))) {
+          || !canRouteMember(route.authorAgentId ? store.get(route.authorAgentId) : null, record, { urgent: true }))))) {
       if (!route.direct) store.finishBoardRoute(route, { action: "failed", error: { code: "board-route-stale" } });
       return false;
     }
@@ -598,11 +609,21 @@ export function createScopedTeam({
       const next = { ...record, state: "running", observation: undefined, error: undefined, sleep: undefined,
         task: { taskId: uid("task"), requestId: route.requestId, message, mode: "steer", state: "starting",
           priority: route.urgent ? 'high' : record.priority ?? 'normal',
-          startedAt: now(), dispatches: [], answers: [], modelSelection: record.modelPin ?? null, boardOnly: true,
+          startedAt: now(), dispatches: [], answers: [], modelSelection: storedModelPin(record) ?? null,
+          ...turnTimeoutFields(record, {}, config), boardOnly: true,
           boardAction: route.urgent ? "woken-urgent" : "woken" } };
       invalidateRelease(next);
-      if (!store.replaceTask(next, record, task ? { ...task } : undefined, { existingIntake: true })) return false;
-      await beginTask(next);
+      if (!store.replaceTask(next, record, task ? { ...task } : undefined, { existingIntake: true, boardRoute: route })) {
+        if (!store.boardRouteAllowed(record.agentId, route.requestId)) store.finishBoardRoute(route, staleRoute);
+        return false;
+      }
+      try {
+        await beginTask(next);
+      } catch (error) {
+        if (error.code !== 'board-route-stale') throw error;
+        store.finishBoardRoute(route, staleRoute);
+        return false;
+      }
       const dispatch = next.task.dispatches.find(item => item.requestId === route.requestId);
       if (dispatch) finalizeBoardDispatch(next, route, dispatch, next.task.boardAction);
       return true;
@@ -629,8 +650,8 @@ export function createScopedTeam({
       active = migration ? record : store.beginPreemption(record, route, { stop, oldRequestId: old?.requestId,
         authorize: route.direct ? current => current && rootOwnerIdForRecord(current) === route.rootOwner
           && (!route.authorAgentId || isBoardAuthority(route, route.rootOwner)
-            && canUrgentlyRoute(store.get(route.authorAgentId), current))
-          : undefined });
+            && canRouteMember(store.get(route.authorAgentId), current, { urgent: true }))
+          : current => current && store.boardRouteAllowed(current.agentId, route.requestId) });
       if (!active) return false;
       if (!old && !migration) await negotiateTree(active);
       if (stop && !proof) {
@@ -677,9 +698,16 @@ export function createScopedTeam({
     const dispatch = await sendDispatch(active, prompt, route.direct ? "urgent" : "board", [], route.requestId,
       stop ? { ...view, running: false } : view, {
         mode: "steer", priority: route.urgent ? (migration?.intent ?? route).priority ?? 'high' : active.priority ?? 'normal',
-        ...(route.direct ? { model: (migration?.intent ?? route).model } : { boardAction: action }),
+        ...(route.direct ? {
+          model: (migration?.intent ?? route).model, timeout: (migration?.intent ?? route).timeout,
+          timeoutMs: (migration?.intent ?? route).timeoutMs, rememberSettings: true,
+        } : { boardAction: action }),
         ...(restartFresh ? { restartFresh: true } : {}),
+      }).catch(error => {
+        if (route.direct || error.code !== 'board-route-stale') throw error;
+        store.finishBoardRoute(route, staleRoute);
       });
+    if (!dispatch) return false;
     Object.assign(record, active);
     finalizeBoardDispatch(record, route, dispatch, action);
     return true;
@@ -698,8 +726,9 @@ export function createScopedTeam({
         if (record && !record.closed) return routeBoardLocked(record, route);
         if (record) return;
         const stub = store.listAgentStubs(route.rootOwner).find(item => item.agentId === agentId);
-        if (!stub || readOnlyTarget(stub) || (route.urgent && (!isBoardAuthority(route, route.rootOwner)
-            || !canUrgentlyRoute(route.authorAgentId ? store.get(route.authorAgentId) : null, stub)))) {
+        if (!stub || readOnlyTarget(stub) || !store.boardRouteAllowed(agentId, route.requestId)
+            || (route.urgent && (!isBoardAuthority(route, route.rootOwner)
+            || !canRouteMember(route.authorAgentId ? store.get(route.authorAgentId) : null, stub, { urgent: true })))) {
           return store.finishBoardRoute(route, { action: "failed", error: { code: "board-route-stale" } });
         }
         const findRevived = () => store.list(stub.ownerId).find(member => !member.closed && member.revivedFrom === agentId);
@@ -716,11 +745,12 @@ export function createScopedTeam({
             && pathKey(parentWorkspace) === pathKey(stub.workspace));
           let created;
           try {
-            created = await callCreate({ name: stub.name, role: stub.role ?? undefined, lifetime: "once",
-              target: stub.target, model: stub.model ?? undefined, _revivedSessionId: resume ? stub.resumeSessionId : undefined,
-              _revivedFrom: agentId, _revivedReadOnlyScout: stub.readOnlyScout, _revivedRoleTier: stub.roleTier }, stubExtra);
+            created = await callCreate({ name: stub.name, lifetime: "once",
+              target: stub.target, _revivedSessionId: resume ? stub.resumeSessionId : undefined,
+              _revivedFrom: agentId, _revivedSettings: { ...stub, modelPin: storedModelPin(stub) } }, stubExtra);
           } catch (error) {
-            if (store.intakeSealed() && !['agent-busy', 'round-finished'].includes(error.code)) return fail(error);
+            if (error.code === 'board-route-stale'
+                || store.intakeSealed() && !['agent-busy', 'round-finished'].includes(error.code)) return fail(error);
             throw error;
           }
           if (created.created !== true || created.error) {
@@ -746,7 +776,7 @@ export function createScopedTeam({
         const native = store.backendState(revived.agentId);
         const resumedSession = Boolean(stub.resumeSessionId)
           && [native?.threadId, native?.sessionId, native?.conversationId].includes(stub.resumeSessionId);
-        store.retargetBoardRoutes(agentId, revived.agentId, { resumedSession });
+        if (!store.retargetBoardRoutes(agentId, revived.agentId, { resumedSession })) return;
         store.deleteAgentStub(agentId);
         const replacement = store.boardRoutes(revived.agentId)[0];
         await store.locked(revived.agentId, async () => {
@@ -764,6 +794,38 @@ export function createScopedTeam({
 
   const pendingIn = view => (view?.questions ?? []).filter(question => question.state === 'pending');
 
+  function closeCascadePullNotices(child) {
+    const rows = new Map(store.submissionsInOrder(child.agentId, child.task.taskId)
+      .filter(row => row.ownerId === child.ownerId && row.kind === 'report' && row.final)
+      .map(row => [row.id, row]));
+    const reports = new Map((child.task.reports ?? []).filter(report => report.final && !report.failure)
+      .map(report => [report.sharedSubmission ?? bareReportId(report.id), report]));
+    const blocked = (notice, id) => ({ ...notice, id: notice.id ?? submissionNoticeId(id),
+      state: 'blocked', blockedAt: now(), nextAttemptAt: undefined, waitingForTree: undefined,
+      error: { code: 'task-cancelled', message: 'The parent stopped this task before the final report was collected.' } });
+    let changed = false;
+    for (const [id, row] of rows) {
+      const mirror = reports.get(id)?.delivery;
+      if (row.delivery?.state !== 'pull_ready' || row.delivery.pullAck || row.delivery.receipt
+          || mirror?.state === 'delivered' || awaitingNoticeReceipt(mirror)) continue;
+      const notice = blocked(row.delivery, id);
+      if (!store.saveSubmissionDelivery(id, notice, { expected: row.deliveryVersion })) continue;
+      row.delivery = notice;
+      changed = true;
+    }
+    for (const [id, report] of reports) {
+      const row = rows.get(id);
+      if (report.delivery?.state !== 'pull_ready' || report.delivery.pullAck || report.delivery.receipt
+          || (row && !terminalNotice(row.delivery))) continue;
+      report.delivery = row?.delivery ?? blocked(report.delivery, id);
+      changed = true;
+    }
+    // A poll that read the child before stop must not restore its old mirror.
+    if (changed && !store.save(child, { advanceTurn: true })) {
+      throw worktreeError('agent-busy', 'The child task changed during stop. Retry stop.');
+    }
+  }
+
   async function entryCancel(args, extra, { surface } = {}) {
     const { name } = args;
     const owner = await queryContext(extra);
@@ -772,11 +834,28 @@ export function createScopedTeam({
       requireWritableTarget(record);
       const replyName = selected ? record.name : name;
       if (!record.task || record.closed) return { name: replyName, accepted: false, state: record.state };
-      if (!store.requestCancel(record)) return { name: replyName, accepted: false, state: store.get(record.agentId)?.state ?? 'removed' };
-      for (const child of store.descendantsOf([record.agentId])) {
-        if (selected && !canAccessMember(owner, extra, child)) continue;
-        if (!readOnlyTarget(child) && !child.closed && child.task && store.requestCancel(child)) await ensureWorker(store.get(child.agentId), { wake: true });
+      const stoppedChildren = [];
+      store.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (!store.requestCancel(record)) {
+          store.db.exec('ROLLBACK');
+          return { name: replyName, accepted: false, state: store.get(record.agentId)?.state ?? 'removed' };
+        }
+        for (const child of store.descendantsOf([record.agentId])) {
+          if (selected && !canAccessMember(owner, extra, child)) continue;
+          if (readOnlyTarget(child) || child.closed || !child.task || !store.requestCancel(child)) continue;
+          const current = store.get(child.agentId);
+          stoppedChildren.push(current);
+          closeCascadePullNotices(current);
+        }
+        store.db.exec('COMMIT');
+      } catch (error) {
+        store.db.exec('ROLLBACK');
+        for (const child of stoppedChildren) store.touched(child.agentId);
+        store.touched(record.agentId);
+        throw error;
       }
+      for (const child of stoppedChildren) await ensureWorker(child, { wake: true });
       await ensureWorker(store.get(record.agentId), { wake: true });
       return { name: replyName, accepted: false, queued: true, state: 'cancelling' };
     };
@@ -812,8 +891,7 @@ export function createScopedTeam({
         : !caller ? store.agentForCodexThread(callingThread(extra), { includeAutoClosed: true }) : undefined;
       const callerAgent = callerIdentity && store.get(callerIdentity.agentId);
       const author = callerAgent ? managedPath(callerAgent)
-        : (typeof explicitAuthor === "string" && explicitAuthor.trim() ? explicitAuthor.trim() : "Boss");
-      const authorRole = callerAgent ? (callerAgent.role ?? inferRoleFromName(callerAgent.name) ?? null) : "Boss";
+        : (typeof explicitAuthor === "string" && explicitAuthor.trim() ? explicitAuthor.trim() : ownerDisplayName);
       const parsedMentions = extractBoardMentions(message, mentions);
       const active = visibleRecords(rootOwnerId).all.filter(member => !member.closed);
       const stubs = store.listAgentStubs(rootOwnerId, { readOnly: true });
@@ -825,10 +903,13 @@ export function createScopedTeam({
       const routed = [];
       const seen = new Set();
       for (const mention of parsedMentions) {
-        if (!urgent && (!mention || mention === author || mention === "Boss" || mention === "all")) continue;
+        if (!mention) continue;
         const member = resolveBoardMention(mention, active, managedPath)
           ?? resolveBoardMention(mention, stubs, stub => stub.agentPath);
-        if (urgent && (!member || !canUrgentlyRoute(callerAgent, member))) throw permissionDenied();
+        if (!urgent && (member?.agentId && member.agentId === callerAgent?.agentId || !member && mention === "all")) continue;
+        if ((urgent || member) && (!member || !canRouteMember(callerAgent, member, { urgent }))) {
+          throw upwardBoardError(store, callerAgent, member) ?? permissionDenied();
+        }
         if (member && readOnlyTarget(member) && urgent) requireWritableTarget(member);
         if (!member || readOnlyTarget(member)) {
           routed.push({ mention, action: "not-found" });
@@ -839,7 +920,7 @@ export function createScopedTeam({
         routed.push({ mention, name: member.name, agentPath: member.agentPath ?? managedPath(member),
           targetAgentId: member.agentId, taskId: member.task?.taskId ?? null, action: "deferred" });
       }
-      return { rootOwnerId, author, authorRole, ...actor, text: message, mentions: parsedMentions, routed, urgent };
+      return { rootOwnerId, author, ...actor, text: message, mentions: parsedMentions, routed, urgent };
     });
     for (const { targetAgentId: id, action } of saved.routed) {
       if (!id || action !== 'deferred') continue;
@@ -857,7 +938,10 @@ export function createScopedTeam({
     const owner = await queryContext(extra);
     const rootOwnerId = resolveTeamRootOwnerId(owner, extra);
     const { messages, latestSeq } = store.listBoardMessages(rootOwnerId, { limit, afterSeq });
-    return { rootOwnerId, messages, latestSeq };
+    const result = { rootOwnerId, messages, latestSeq };
+    return effectiveTrustedCaller(extra)?.source === 'managed-cli'
+      ? restrictManagedBoard(store, { callerAgentId: owner.callerAgentId, rootOwnerId }, result)
+      : result;
   }
 
   const archiveSelection = Symbol('resume archived member selection');
@@ -878,6 +962,9 @@ export function createScopedTeam({
     message,
     model,
     effort,
+    timeout,
+    timeoutMinutes,
+    timeoutMs,
     priority,
     subtree = false,
     taskKey,
@@ -896,6 +983,14 @@ export function createScopedTeam({
     }
     const selection = { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }) };
     const hasSelection = Object.keys(selection).length > 0;
+    const timeoutSelection = { timeout, timeoutMinutes, timeoutMs };
+    let requestedTimeout;
+    if (hasTurnTimeout(timeoutSelection)) {
+      if (!['resume', 'adopt'].includes(normalizedAction)) {
+        throw worktreeError('invalid-arguments', 'Use timeout with resume or adopt.');
+      }
+      requestedTimeout = turnTimeoutFields(undefined, timeoutSelection, config);
+    }
     if (hasSelection && normalizedAction !== 'resume') {
       throw worktreeError('invalid-arguments', 'Only resume accepts model or effort.');
     }
@@ -925,7 +1020,7 @@ export function createScopedTeam({
     if (managedCallerId && locateCurrent) {
       const caller = effectiveTrustedCaller(extra);
       authorizeManagedTool(store, caller, 'futureaide_team', { action: normalizedAction, ...selectors, parent: effectiveParent },
-        { teamConfigPath }, extra);
+        extra);
     }
     if (normalizedAction === 'priority') {
       if (!priorities.includes(priority) || typeof subtree !== 'boolean') {
@@ -1025,7 +1120,6 @@ export function createScopedTeam({
           strays.push({
             agentId: rec.agentId,
             name: rec.name,
-            role: rec.role ?? inferRoleFromName(rec.name) ?? null,
             agentPath: managedPath(rec),
             ownerId: rec.ownerId,
             rootOwnerId: recRoot,
@@ -1043,19 +1137,23 @@ export function createScopedTeam({
     };
 
     const discard = discardWorktree === true || discard_worktree === true;
-    const forcePurgeSingleRecord = async (rec, explicitDiscard = false) => {
+    const forcePurgeSingleRecord = async (rec, explicitDiscard = false, beforePurge) => {
       if (!rec) return;
       const fresh = store.get(rec.agentId) ?? rec;
-      try {
-        if (!readOnlyTarget(fresh) && !fresh.nativeDestroyed) {
-          const backend = await backendFor(fresh);
-          if (typeof backend.destroy === 'function') await backend.destroy().catch(() => {});
-          else if (typeof backend.cancel === 'function') await backend.cancel().catch(() => {});
-        }
-      } catch {}
       const dir = agentDirectory(fresh);
-      await killProcessCage({ pids: [], turnDir: dir, sessionId: fresh.sessionId }).catch(() => {});
-      if (fresh.worktreePath) await removeOwnedWorktree(fresh, { force: explicitDiscard });
+      const signal = extra?.signal;
+      const stopNative = async () => {
+        signal?.throwIfAborted();
+        const backend = !readOnlyTarget(fresh) && !fresh.nativeDestroyed
+          ? await backendFor(fresh).catch(() => undefined) : undefined;
+        signal?.throwIfAborted();
+        if (typeof backend?.destroy === 'function') await backend.destroy().catch(() => {});
+        else if (typeof backend?.cancel === 'function') await backend.cancel().catch(() => {});
+        await killProcessCage({ pids: [], turnDir: dir, sessionId: fresh.sessionId }).catch(() => {});
+      };
+      if (fresh.worktreePath) await removeOwnedWorktree(fresh, { force: explicitDiscard, signal, beforeRemove: stopNative });
+      else await stopNative();
+      await beforePurge?.();
       await removeScopedDirectory(dir).catch(() => {});
       store.deleteAgentStub?.(fresh.agentId);
       try {
@@ -1068,18 +1166,12 @@ export function createScopedTeam({
     };
 
     const resolveOptionalParentRecord = parentSpec => {
-      if (parentSpec === undefined || parentSpec === null || parentSpec === '' || parentSpec === 'root' || parentSpec === 'Boss') {
+      if (parentSpec === undefined || parentSpec === null || parentSpec === '' || parentSpec === 'root') {
         if (currentContract && managedCallerId && normalizedAction === 'reparent') throw permissionDenied();
         return managedCallerId ? store.get(managedCallerId) : null;
       }
       return currentContract ? resolveMember(owner, { name: parentSpec }, extra).record : named(owner, String(parentSpec), extra);
     };
-    const requireAllowedParent = (record, newParent) => {
-      if (currentContract && newParent && !canCreateManagedChild(newParent, record, { teamConfigPath })) {
-        throw permissionDenied();
-      }
-    };
-
     if (normalizedAction === 'strays') {
       const strays = scanStrays();
       return { action: 'strays', ok: true, strays, total: strays.length };
@@ -1125,8 +1217,22 @@ export function createScopedTeam({
     }
 
     if (normalizedAction === 'adopt') {
-      const trimmedTarget = typeof target === 'string' ? target.trim() : '';
+      if (name !== undefined && target !== undefined && name.trim() !== target.trim()) {
+        throw worktreeError('invalid-arguments', 'Choose one member by name or use the matching legacy target.');
+      }
+      const requestedTarget = name ?? target;
+      const trimmedTarget = typeof requestedTarget === 'string' ? requestedTarget.trim() : '';
       const resolvedParent = resolveOptionalParentRecord(effectiveParent);
+      const updateTimeout = requestedTimeout && (record => {
+        const task = record.task;
+        if (task && ACTIVE.has(record.state) && !terminalRound(record)
+            && task.turnTimeoutMs == null && task.turnTimeoutMinutes == null) {
+          // Older rounds read the member's saved limit until they have one of their own.
+          Object.assign(task, turnTimeoutFields(record, undefined, config));
+        }
+        Object.assign(record, requestedTimeout);
+      });
+      const transfer = (ids, nestedAgentIds) => store.transferAgentsToOwner(ids, rootOwnerId, { updateTimeout, nestedAgentIds });
       if (!trimmedTarget || trimmedTarget === 'auto' || trimmedTarget === 'project') {
         const allOpen = store.list().filter(r => r && !r.cleanupRosterTicket && !r.closed);
         const byRoot = new Map();
@@ -1172,9 +1278,9 @@ export function createScopedTeam({
         if (resolvedParent) {
           for (const topId of topRootAgents) store.reparentAgent(topId, resolvedParent.agentId);
         }
-        const { moved } = store.transferAgentsToOwner(agentIdsToAdopt, rootOwnerId);
+        const { moved } = transfer(agentIdsToAdopt, allAdoptedTeamMembers.map(member => member.agentId));
         await relocateMovedDirs(moved);
-        const assets = store.transferOwnerTeamAssets([...oldOwnersToAdopt], rootOwnerId);
+        const assets = store.transferOwnerTeamAssets([...oldOwnersToAdopt], rootOwnerId, requestedTimeout);
         const movedById = new Map(moved.map(item => [item.agentId, item.name]));
         const adoptedNames = allAdoptedTeamMembers.map(m => movedById.get(m.agentId) ?? m.name);
         wakeWaiters();
@@ -1203,9 +1309,9 @@ export function createScopedTeam({
               }
             }
           }
-          const { moved } = store.transferAgentsToOwner(foreignMembers.map(m => m.agentId), rootOwnerId);
+          const { moved } = transfer(foreignMembers.map(m => m.agentId));
           await relocateMovedDirs(moved);
-          const assets = store.transferOwnerTeamAssets([trimmedTarget], rootOwnerId);
+          const assets = store.transferOwnerTeamAssets([trimmedTarget], rootOwnerId, requestedTimeout);
           wakeWaiters();
           return {
             action: 'adopt',
@@ -1230,7 +1336,7 @@ export function createScopedTeam({
         subtree.forEach(requireWritableTarget);
         const oldOwnerSet = new Set(subtree.map(r => r.ownerId));
         store.reparentAgent(candidateRecord.agentId, resolvedParent ? resolvedParent.agentId : null);
-        const { moved } = store.transferAgentsToOwner(subtree.map(r => r.agentId), rootOwnerId);
+        const { moved } = transfer(subtree.map(r => r.agentId));
         await relocateMovedDirs(moved);
         for (const oldOw of oldOwnerSet) {
           if (oldOw !== rootOwnerId && store.list(oldOw).length === 0) {
@@ -1273,14 +1379,11 @@ export function createScopedTeam({
           ? stub.resumeSessionId : undefined;
         const created = await callCreate({
           name: stub.name,
-          ...(stub.role ? { role: stub.role } : {}),
           lifetime: 'persistent',
           target: stub.target,
-          ...(stub.model ? { model: stub.model } : {}),
+          _revivedSettings: { ...stub, modelPin: storedModelPin(stub), ...requestedTimeout },
           ...revival?.selection,
           _revivedSessionId: resumeSessionId,
-          _revivedReadOnlyScout: stub.readOnlyScout,
-          _revivedRoleTier: stub.roleTier,
         }, createExtra);
         if (created.created === true && !created.error) store.deleteAgentStub(stub.agentId);
         let sent;
@@ -1314,7 +1417,6 @@ export function createScopedTeam({
       const initial = selected?.record ?? named(owner, target.trim(), extra);
       return withActionLock(initial, async record => {
         const resolvedParent = resolveOptionalParentRecord(effectiveParent);
-        requireAllowedParent(record, resolvedParent);
         const updated = store.reparentAgent(record.agentId, resolvedParent ? resolvedParent.agentId : null);
         if (updated.ownerId !== rootOwnerId) {
           const { moved } = store.transferAgentsToOwner([updated.agentId], rootOwnerId);
@@ -1356,20 +1458,15 @@ export function createScopedTeam({
             }
           }
           const directChildren = store.childrenOf(record.agentId);
-          if (promotedParentId) {
-            const promotedParent = store.get(promotedParentId);
-            for (const child of directChildren) requireAllowedParent(child, promotedParent);
-          }
           const survivingSubtree = [...directChildren, ...store.descendantsOf(directChildren.map(c => c.agentId))];
-          for (const child of directChildren) {
-            store.reparentAgent(child.agentId, promotedParentId);
-          }
-          if (survivingSubtree.length > 0) {
-            const { moved } = store.transferAgentsToOwner(survivingSubtree.map(s => s.agentId), rootOwnerId);
-            await relocateMovedDirs(moved);
-          }
+          await forcePurgeSingleRecord(record, discard, async () => {
+            for (const child of directChildren) store.reparentAgent(child.agentId, promotedParentId);
+            if (survivingSubtree.length > 0) {
+              const { moved } = store.transferAgentsToOwner(survivingSubtree.map(s => s.agentId), rootOwnerId);
+              await relocateMovedDirs(moved);
+            }
+          });
           const promotedChildren = directChildren.map(c => store.get(c.agentId)?.name ?? c.name);
-          await forcePurgeSingleRecord(record, discard);
           wakeWaiters();
           return {
             action: 'kick',
@@ -1409,19 +1506,18 @@ export function createScopedTeam({
     }
     const trimmedTarget = selected ? selected.record.agentId : target.trim();
     const caller = effectiveTrustedCaller(extra);
-    const roleOptions = { teamConfigPath };
     const authorizeResume = () => {
       if (caller?.source !== 'managed-cli') return;
       if (!managedCallerId) throw permissionDenied();
       authorizeManagedTool(store, { ...caller, callerAgentId: managedCallerId }, 'futureaide_team',
-        { action: 'resume', ...(selected ? { target: selected.record.agentId } : { target: trimmedTarget }), ...selection }, roleOptions, extra);
+        { action: 'resume', ...(selected ? { target: selected.record.agentId } : { target: trimmedTarget }), ...selection }, extra);
     };
     authorizeResume();
     const validateSelection = async member => {
       if (!hasSelection) return;
       requireWritableTarget(member);
       const pin = await resolveRequestedPin(member, selection);
-      if (effort !== undefined && pin?.effortSource === 'role-default') {
+      if (effort !== undefined && pin?.effortSource === 'persisted') {
         throw worktreeError('model-catalog-unavailable', 'The target catalog is unavailable for validating the requested effort.');
       }
       if (effort !== undefined && pin?.effortAdjustment) {
@@ -1450,7 +1546,7 @@ export function createScopedTeam({
     }
 
     async function reviveForResume(stub) {
-      await validateSelection({ ...stub, ...(stub.model ? { modelPin: { model: stub.model } } : {}) });
+      await validateSelection({ ...stub, modelPin: storedModelPin(stub) });
       prevalidated = true;
       const byId = currentContract || hasSelection;
       const adopted = await callManageTeam({
@@ -1546,6 +1642,8 @@ export function createScopedTeam({
       const archivedUsage = sumTwoUsages(previous.historicalUsage, previous.task?.usage);
       const cleaned = {
         ...previous,
+        ...turnTimeoutFields(previous, {}, config),
+        modelPin: isHeadlessCli(targetOf(previous)) ? storedModelPin(previous) : previous.modelPin,
         state: 'idle',
         closed: false,
         error: undefined,
@@ -1637,7 +1735,7 @@ export function createScopedTeam({
         return cleaned;
       });
       const addr = managedPath(freshRec);
-      const sent = await callSend({ name: addr, message: handoffPrompt, ...selection, ...(hasSelection ? { surface } : {}) },
+      const sent = await callSend({ name: addr, message: handoffPrompt, ...selection, ...timeoutSelection, ...(surface ? { surface } : {}) },
         currentContract ? { ...extra, [expectedMemberTurn]: { record: freshRec, parentChain } } : extra);
       const wakeCmd = buildWakeCmd(owner, sent.taskKey);
       return {
@@ -1668,7 +1766,7 @@ export function createScopedTeam({
     });
     try {
       const addr = managedPath(record);
-      const sent = await callSend({ name: addr, message: continuationMessage, ...selection, ...(hasSelection ? { surface } : {}) },
+      const sent = await callSend({ name: addr, message: continuationMessage, ...selection, ...timeoutSelection, ...(surface ? { surface } : {}) },
         currentContract ? { ...extra, [expectedMemberTurn]: { record, parentChain } } : extra);
       if (sent?.error && mismatchCodes.has(sent.error.code)) {
         return executeAccountHandoff(snapshotBeforeNative, record);

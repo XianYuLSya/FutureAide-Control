@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { BACKEND_METHODS } from '../src/agent-backend.mjs';
 import { TRUSTED_CALLER, ownerIdForSource } from '../src/calling-context.mjs';
@@ -16,7 +17,7 @@ const rootOwnerId = ownerIdForSource('antigravity', conversationId);
 const extra = { contract: '2.6', [TRUSTED_CALLER]: { source: 'antigravity', conversationId, workspace } };
 const at = new Date().toISOString();
 const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
-const tmp = path.resolve('.work', 'tmp', 'v261-priority-service');
+const tmp = path.join(tmpdir(), 'v261-priority-service');
 
 function member(name, fields = {}) {
   return { agentId: 'agent-' + name, ownerId: rootOwnerId, name, sessionId: 'session-' + name,
@@ -63,7 +64,7 @@ function assertWatermarks(result, queuedCount) {
   }
 }
 
-test('run validates and persists explicit and urgent priorities, with watermarks in all receipt views', async t => {
+test('run persists priorities and leaves capacity telemetry to status', async t => {
   const { service, store } = fixture(t);
   const args = runSchema.parse({ target: 'codex-cli', priority: 'low', tasks: [
     { name: 'Low', message: 'one' }, { name: 'High', message: 'two', priority: 'high' },
@@ -73,35 +74,35 @@ test('run validates and persists explicit and urgent priorities, with watermarks
   store.insert(member('Urgent'));
   const result = await service.run(args, extra, { surface: 'v2.5' });
   assert.deepEqual(result.items.map(item => item.priority), ['low', 'high']);
-  assertWatermarks(compactRun(result, { current: true }), 2);
-  assertWatermarks(compactBatchReceipts(result, { current: true }), 2);
+  const batchReceipt = { items: result.items.map(({ name, taskKey }) => ({ name, taskKey })), wakeCmd: result.wakeCmd };
+  assert.deepEqual(compactRun(result, { current: true }), batchReceipt);
+  assert.deepEqual(compactBatchReceipts(result, { current: true }), batchReceipt);
+  assertWatermarks(compactRun(result), 2);
   const urgent = await service.run({ name: 'Urgent', message: 'three', mode: 'urgent' }, extra, { surface: 'v2.5' });
   assert.equal(urgent.priority, 'high');
   assert.equal(store.get('agent-Low').task.priority, 'low');
   assert.equal(store.get('agent-High').task.priority, 'high');
-  assertWatermarks(compactRun(urgent, { current: true }), 3);
-  const reserved = await service.run({ name: 'Reserved', role: '后端执行师', target: 'codex-cli', priority: 'normal' },
-    extra, { surface: 'v2.5' });
-  assert.equal(reserved.priority, 'normal');
-  assert.equal(compactRun(reserved, { current: true }).priority, 'normal');
-  assertWatermarks(compactStatus(await service.status(extra)), 3);
-  assert.equal(runSchema.safeParse({ name: 'Bad', priority: 'surge' }).success, false);
+  assert.deepEqual(compactRun(urgent, { current: true }), { name: 'Urgent', taskKey: urgent.taskKey, wakeCmd: urgent.wakeCmd });
+  assert.equal(runSchema.safeParse({ name: 'Reserved', target: 'codex-cli', priority: 'normal' }).success, false);
+  assertWatermarks(compactStatus(await service.status(extra)).capacity, 3);
+  assert.equal(runSchema.safeParse({ name: 'Bad', message: 'task', priority: 'surge' }).success, false);
 });
 
-test('managed lead priority is inherited only when a run has neither explicit priority nor urgent mode', async t => {
+test('managed callers use normal priority unless a run selects explicit priority or urgent mode', async t => {
   const { service, store } = fixture(t);
   const lead = member('Lead', { roleTier: 'lead', priority: 'low', state: 'running',
     task: { taskId: 'lead-task', state: 'running', dispatches: [{ requestId: 'lead-request', accepted: true }] } });
   store.insert(lead);
-  for (const name of ['Inherited', 'Urgent', 'Explicit']) store.insert(member(name, { parentAgentId: lead.agentId }));
+  for (const name of ['Default', 'Urgent', 'Explicit']) store.insert(member(name, { parentAgentId: lead.agentId }));
   const caller = { contract: '2.6', [TRUSTED_CALLER]: { source: 'managed-cli', callerAgentId: lead.agentId,
     callerTaskId: 'lead-task', callerRequestId: 'lead-request', ownerId: lead.ownerId, workspace, target: lead.target } };
   const result = await service.run({ tasks: [
-    { name: 'Inherited', message: 'inherit' },
+    { name: 'Default', message: 'use the default' },
     { name: 'Urgent', message: 'urgent', mode: 'urgent' },
     { name: 'Explicit', message: 'explicit', mode: 'urgent', priority: 'normal' },
   ] }, caller, { surface: 'v2.5' });
-  assert.deepEqual(result.items.map(item => item.priority), ['low', 'high', 'normal'], JSON.stringify(result.errors));
+  assert.deepEqual(result.items.map(item => item.priority), ['normal', 'high', 'normal'], JSON.stringify(result.errors));
+  assert.equal(store.get('agent-Lead').priority, 'low');
 });
 
 test('capacity retries let high pass a memory-blocked low and preserve FIFO across headless adapters', async t => {
@@ -181,7 +182,9 @@ test('manual priority survives explicit rounds and becomes the next default for 
   lead.task.state = 'completed';
   store.save(lead);
   const inheritedManual = await run('Lead');
-  assert.equal(compactRun(inheritedManual, { current: true }).priority, 'high');
+  assert.equal(inheritedManual.priority, 'high');
+  assert.equal(store.get('agent-Lead').task.priority, 'high');
+  assert.equal(compactRun(inheritedManual, { current: true }).priority, undefined);
   assert.equal((await run('Lead/Child')).priority, 'high');
   await service.poll('agent-Lead');
   await service.poll('agent-Child');
@@ -197,14 +200,13 @@ test('capacity telemetry errors keep run task keys, status and measured queue de
   const result = await service.run({ tasks: [{ name: 'First', message: 'first' }, { name: 'Second', message: 'second' }] },
     extra, { surface: 'v2.5' });
   const receipt = compactBatchReceipts(result, { current: true });
-  for (const { name, taskKey } of receipt.agents) {
+  assert.deepEqual(Object.keys(receipt).sort(), ['items', 'wakeCmd']);
+  for (const { name, taskKey } of receipt.items) {
     assert.ok(taskKey);
     assert.equal(store.resolveTaskKey(rootOwnerId, taskKey, { readOnly: true }).agentId, 'agent-' + name);
   }
-  for (const response of [receipt, compactStatus(await service.status(extra))]) {
-    assert.deepEqual([response.freeMemoryMB, response.runningCount, response.maxRunning, response.queuedCount],
-      [null, null, null, 2]);
-  }
+  assert.deepEqual(compactStatus(await service.status(extra)).capacity,
+    { freeMemoryMB: null, runningCount: null, maxRunning: null, queuedCount: 2 });
 });
 
 function sharedSlots(t) {
@@ -268,7 +270,7 @@ for (const [caseName, olderPriority, newerPriority, expected] of [
   });
 }
 
-test('board transactions keep the fourth peer route silent and clear the pair on unmentioned lead posts and assignments', async t => {
+test('board transactions enforce subtree routing across consecutive posts and new assignments', async t => {
   const { service, store } = fixture(t);
   const a = member('A', { parentAgentId: 'agent-Lead' });
   const b = member('B', { parentAgentId: 'agent-Lead' });
@@ -278,16 +280,19 @@ test('board transactions keep the fourth peer route silent and clear the pair on
     rootOwnerId, authorAgentId: author?.agentId, text: 'board post',
     routed: target ? [{ targetAgentId: target.agentId, action: 'deferred' }] : [],
   })).routed[0]?.action;
-  const fuse = () => {
-    assert.deepEqual([post(a, b), post(b, a), post(a, b), post(b, a), post(a, b)],
-      ['deferred', 'deferred', 'deferred', 'silent', 'silent']);
+  const checkScope = () => {
+    for (const [author, target] of [[a, b], [b, a], [a, lead]]) {
+      assert.throws(() => post(author, target), { code: 'permission-denied' });
+    }
   };
-  fuse();
-  assert.equal(store.boardRoutes(a.agentId).length, 1);
+  checkScope();
+  assert.equal(store.boardRoutes(a.agentId).length, 0);
   post(lead);
-  fuse();
+  checkScope();
   await service.run({ name: 'Lead/A', message: 'new assignment' }, extra, { surface: 'v2.5' });
-  assert.equal(post(a, b), 'deferred');
+  checkScope();
+  assert.equal(post(lead, a), 'deferred');
+  assert.equal(store.boardRoutes(a.agentId).length, 1);
 });
 
 test('observation migration retains recent messages and inspect still returns backend history', async t => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -149,27 +149,38 @@ async function runtimeService(t, config = {}) {
   return { service, store, extra, ownerId, workspace, calls };
 }
 
-test('B7 current run persists role and batch timeouts, with per-item precedence', { timeout: 12000 }, async t => {
-  const { service, store, extra, ownerId, calls } = await runtimeService(t, { turnTimeoutMinutes: 13 });
-  const result = await service.run({ target: 'codex-cli', surface: 'v2.5', tasks: [
-    { name: 'runtime-lead', role_tier: 'lead', message: 'lead' },
-    { name: 'runtime-review', role_tier: 'review', message: 'review' },
-    { name: 'runtime-base', role_tier: 'base', message: 'base' },
-  ] }, extra);
-  assert.deepEqual(result.items.map(item => item.timeoutMinutes), [90, 45, 13], JSON.stringify(result));
+test('B7 current run freezes named timeout tiers and batch overrides', { timeout: 12000 }, async t => {
+  const { service, store, extra, ownerId, calls } = await runtimeService(t, { timeoutTiers: { low: 13, medium: 72, max: null } });
+  const choices = [
+    { name: 'runtime-lead1', message: 'uses the default timeout', tier: 'low', minutes: 13 },
+    { name: 'runtime-review1', message: 'uses the medium timeout', timeout: 'medium', tier: 'medium', minutes: 72 },
+    { name: 'runtime-member1', message: 'runs without a timeout', timeout: 'max', tier: 'max', minutes: 0 },
+  ];
+  const result = await service.run({ target: 'codex-cli', surface: 'v2.5',
+    tasks: choices.map(({ tier, minutes, ...input }) => input) }, extra);
+  assert.deepEqual(result.items.map(item => item.timeoutMinutes), choices.map(choice => choice.minutes));
   assert.equal(result.wakeCmd, 'futureaide-wait');
-  for (const [item, minutes] of result.items.map((item, i) => [item, [90, 45, 13][i]])) {
+  for (const { name, tier, minutes } of choices) {
+    const item = result.items.find(item => item.name === name);
     assert.ok(item.taskKey);
-    const record = store.named(ownerId, item.name);
-    assert.equal(record.task.turnTimeoutMs, minutes * 60000);
+    const record = store.named(ownerId, name);
+    const elapsed = minutes * 60_000;
+    assert.deepEqual([record.timeout, record.turnTimeoutMs], [tier, elapsed]);
+    assert.deepEqual([record.task.timeout, record.task.turnTimeoutMs], [tier, elapsed]);
     await service.poll(record.agentId);
-    assert.equal(calls.at(-1).timeoutMs, minutes * 60000);
+    assert.equal(calls.at(-1).timeoutMs, elapsed);
   }
-  const overridden = await service.run({ target: 'codex-cli', surface: 'v2.5', timeoutMinutes: 8, tasks: [
-    { name: 'runtime-batch', role_tier: 'lead', message: 'batch' },
-    { name: 'runtime-item', role_tier: 'review', timeout_minutes: 3, message: 'item' },
+  const continued = await service.run({ name: 'runtime-member1', surface: 'v2.5', message: 'same member' }, extra);
+  assert.equal(continued.reused, true);
+  assert.equal(continued.timeoutMinutes, 0);
+  assert.equal(store.supplement(continued.requestId).timeoutMs, 0);
+
+  const overridden = await service.run({ target: 'codex-cli', surface: 'v2.5', timeout: 'medium', tasks: [
+    { name: 'runtime-batch', message: 'inherits batch tier' },
+    { name: 'runtime-item', timeout_minutes: 3, message: 'accepts the older per-item alias' },
+    { name: 'runtime-long', timeout: 360, message: 'accepts custom timeouts over four hours' },
   ] }, extra);
-  assert.deepEqual(overridden.items.map(item => item.timeoutMinutes), [8, 3]);
+  assert.deepEqual(overridden.items.map(item => item.timeoutMinutes), [72, 3, 360]);
 });
 
 test('B6 batch rejects malformed base before writing, then retains a single Git failure and runs the queue tail', { timeout: 60000 }, async t => {
@@ -299,7 +310,8 @@ test('B5 monitor commits request failure across SQLite connections before waking
     });
     await monitor.entryPoll(seed.agentId);
     assert.equal(seen?.task.state, 'failed');
-    assert.equal(owesFastPoll(seen), false);
+    assert.equal(owesFastPoll(seen), true);
+    assert.equal(seen.task.reports.find(report => report.failure).delivery.state, 'pending');
     assert.deepEqual(seen.error, seen.task.failure);
     assert.equal(seen.error.requestId, requestId);
     assert.equal(seen.error.code, code);
@@ -367,21 +379,21 @@ test('P0-R1 unchanged quiescent sweeps reuse the empty work set and skip full re
   assert.equal(probes, 1);
 });
 
-test('P0-R3 managed Codex keeps callback aliases and only UI roles retain the configured browser', async () => {
+test('managed Codex preserves external MCP settings and suppresses FutureAide aliases', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'v260-mcp-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = path.join(root, 'config.toml');
   const config = [
-    'description = """',
+    'description = ' + '"'.repeat(3),
     '[mcp_servers.not_a_registration]',
-    '"""',
+    '"'.repeat(3),
     '[mcp_servers]',
     'inline_idle = { command = "node", enabled = true }',
     '"inline.with.dot" = { command = "node" }',
     'inline_alias = { command = "node", args = ["futureaide-control/src/cli-callback-bridge.mjs"] }',
     'dotted.command = "node"',
     '[mcp_servers.search]',
-    '[mcp_servers."foreign.with.dot".env]',
-    "[mcp_servers.'quoted-name']",
-    '[mcp_servers.report_alias]',
+    '[mcp_servers."futureaide.alias"]',
     'args = [',
     '  "futureaide-control/src/mcp-server.mjs",',
     ']',
@@ -389,90 +401,16 @@ test('P0-R3 managed Codex keeps callback aliases and only UI roles retain the co
     'enabled = false',
     '[mcp_servers.futureaide]',
   ].join('\n');
-  await writeFile(path.join(root, 'config.toml'), config);
+  await writeFile(configPath, config);
   const reportConfig = { command: 'node', args: ['bridge'], serverName: 'futureaide_report' };
-  const makeArgs = (role, managed = true) => buildCodexCliArgs({
-    codexHome: root, resume: true, threadId: 'existing-thread',
-    reportConfig: { ...reportConfig, callerEnv: { FUTUREAIDE_MANAGED_CLI: managed ? '1' : '0', FUTUREAIDE_CALLER_ROLE: role } },
-  });
-  const build = makeArgs('后端执行师');
-  for (const name of ['search', 'quoted-name', 'inline_idle', 'dotted', 'faswitch-work-browser']) {
-    assert.ok(build.includes(`mcp_servers.${name}.enabled=false`), name);
-  }
-  assert.ok(build.includes('mcp_servers={"inline.with.dot"={enabled=false},"foreign.with.dot"={enabled=false}}'));
-  for (const name of ['report_alias', 'inline_alias', 'futureaide', 'not_a_registration']) {
-    assert.ok(!build.includes(`mcp_servers.${name}.enabled=false`), name);
-  }
+  const build = buildCodexCliArgs({ codexHome: root, resume: true, threadId: 'existing-thread', reportConfig });
+  assert.deepEqual(build.filter(arg => arg.endsWith('.enabled=false')), ['mcp_servers.inline_alias.enabled=false']);
+  assert.ok(build.includes('mcp_servers={"futureaide.alias"={enabled=false}}'));
   assert.ok(build.includes('mcp_servers.futureaide_report.enabled=true'));
   assert.deepEqual(build.slice(-2), ['existing-thread', '-']);
-  const ui = makeArgs('前端执行师');
-  assert.ok(ui.includes('mcp_servers.search.enabled=false'));
-  assert.ok(ui.includes('mcp_servers.inline_idle.enabled=false'));
-  assert.ok(!ui.some(arg => arg.startsWith('mcp_servers.faswitch-work-browser.enabled=')));
-  for (const role of ['UI designer', '设计师', 'browser QA']) {
-    assert.ok(!makeArgs(role).some(arg => arg.startsWith('mcp_servers.faswitch-work-browser.enabled=')));
-  }
-  assert.ok(!makeArgs('后端执行师', false).some(arg => /mcp_servers\.(?:search|inline_idle)\.enabled=false/.test(arg)));
-  const missing = buildCodexCliArgs({ codexHome: path.join(root, 'missing'),
-    reportConfig: { ...reportConfig, callerEnv: { FUTUREAIDE_MANAGED_CLI: '1' } } });
+  const missing = buildCodexCliArgs({ codexHome: path.join(root, 'missing'), reportConfig });
   assert.ok(missing.includes('mcp_servers.futureaide_report.enabled=true'));
-  assert.equal(await readFile(path.join(root, 'config.toml'), 'utf8'), config);
-});
-
-test('P0-R3 managed launch uses the selected CLI for multiline MCP and reuses unchanged config readback', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'v260-mcp-launch-'));
-  const config = path.join(root, 'config.toml');
-  const initial = '[mcp_servers]\nfixture_external = {\n  command = "node",\n  args = ["--version"],\n}\n';
-  await writeFile(config, initial);
-  const cli = path.join(root, 'cli.mjs');
-  await writeFile(cli, `
-    import assert from 'node:assert/strict';
-    import { appendFileSync, readFileSync } from 'node:fs';
-    import path from 'node:path';
-    assert.deepEqual(process.argv.slice(2), ['mcp', 'list', '--json']);
-    const config = readFileSync(path.join(process.env.CODEX_HOME, 'config.toml'), 'utf8');
-    appendFileSync(path.join(process.env.CODEX_HOME, 'mcp-reads'), 'probe\\n');
-    console.log(JSON.stringify([
-      { name: config.includes('new_external') ? 'new_external' : 'fixture_external', enabled: true },
-      { name: 'callback_alias', transport: { type: 'stdio', args: ['futureaide-control/src/mcp-server.mjs'] } },
-      { name: 'faswitch-work-browser', enabled: false },
-    ]));
-  `);
-  const start = async (requestId, role = '后端执行师', selectedCli = cli) => {
-    const directory = path.join(root, requestId);
-    let argv;
-    const result = await startCodexTurn({ cli: selectedCli, directory, workspace: root, requestId,
-      route: { mode: 'direct', codexHome: root },
-      reportConfig: { command: process.execPath, serverName: 'futureaide_report',
-        callerEnv: { FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_CALLER_ROLE: role } },
-    }, { spawnWorker: async () => {
-      const launch = JSON.parse(await readFile(path.join(directory, 'turn.json'), 'utf8'));
-      argv = launch.args;
-      return { pid: 55 };
-    } });
-    assert.equal(result.accepted, true);
-    assert.ok(argv.includes('mcp_servers.futureaide_report.enabled=true'));
-    assert.ok(!argv.includes('mcp_servers.callback_alias.enabled=false'));
-    return argv;
-  };
-  const [backend, ui] = await Promise.all([start('backend'), start('frontend', 'UI designer')]);
-  for (const args of [backend, ui]) assert.ok(args.includes('mcp_servers.fixture_external.enabled=false'));
-  assert.ok(backend.includes('mcp_servers.faswitch-work-browser.enabled=false'));
-  assert.ok(!ui.includes('mcp_servers.faswitch-work-browser.enabled=false'));
-  assert.ok((await start('warm')).includes('mcp_servers.fixture_external.enabled=false'));
-  assert.equal(await readFile(path.join(root, 'mcp-reads'), 'utf8'), 'probe\n');
-  assert.equal(await readFile(config, 'utf8'), initial);
-
-  await writeFile(config, initial.replace('fixture_external', 'new_external'));
-  const edited = await start('edited');
-  assert.ok(edited.includes('mcp_servers.new_external.enabled=false'));
-  assert.ok(!edited.includes('mcp_servers.fixture_external.enabled=false'));
-  assert.equal(await readFile(path.join(root, 'mcp-reads'), 'utf8'), 'probe\nprobe\n');
-
-  const legacyCli = path.join(root, 'legacy-cli.mjs');
-  await writeFile(legacyCli, 'process.exitCode = 2;');
-  await writeFile(config, '[mcp_servers]\nlegacy_external = { command = "node" }\n');
-  assert.ok((await start('legacy', '后端执行师', legacyCli)).includes('mcp_servers.legacy_external.enabled=false'));
+  assert.equal(await readFile(configPath, 'utf8'), config);
 });
 
 const mib = 1024 * 1024;

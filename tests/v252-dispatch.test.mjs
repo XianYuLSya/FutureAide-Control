@@ -17,7 +17,8 @@ import { forwardCall, legacyRunSchema, legacyTeamSchema, mapLegacyCall, publicTo
 import { captureWorkspace } from '../src/workspace-diff.mjs';
 import { git, gitRoot, registered } from '../src/worktree-guard.mjs';
 
-const exec = promisify(execFile);
+const rawExec = promisify(execFile);
+const exec = (file, args, options) => rawExec(file, args, { windowsHide: true, ...options });
 const windows = process.platform === 'win32';
 const conversation = 'dispatch-v252-fixture';
 const ownerId = ownerIdForSource('antigravity', conversation);
@@ -178,22 +179,23 @@ async function fixture(t, { delayFirstCapture = false } = {}) {
 const runSpec = { target: 'codex-cli', worktree: true, detail: true };
 const assertError = (result, code) => assert.equal(result.error?.code, code, JSON.stringify(result));
 
-test('dispatch resolves reservation, single and batch workdir to live sources and the original merge key', async t => {
+test('dispatch resolves single and batch workdir to live sources and the original merge key', async t => {
   const f = await fixture(t, { delayFirstCapture: true });
   const lead = f.seed('lead', { roleTier: 'lead' });
   const deep = await f.call('run', { ...runSpec, name: 'deep', workdir: 'src/pkg/deep', message: 'write deep' }, lead);
   const batched = await f.call('run', { ...runSpec, workdir: 'src', tasks: [
     { name: 'source', message: 'write source' }, { name: 'mobile', workdir: f.android, message: 'write android' },
   ] }, lead);
-  const reserve = await f.call('run', { name: 'reserve', target: 'codex-cli', workdir: 'android/pkg/deep', detail: true }, lead);
-  assert.equal(reserve.created, true, JSON.stringify(reserve));
-  assert.equal(f.store.named(ownerId, 'reserve').workspace, path.join(f.android, 'pkg', 'deep'));
+  const shared = await f.call('run', { name: 'shared', message: 'Use the selected directory', target: 'codex-cli', workdir: 'android/pkg/deep', detail: true }, lead);
+  assert.ok(shared.taskKey, JSON.stringify(shared));
+  assert.equal(f.store.named(ownerId, 'shared').workspace, path.join(f.android, 'pkg', 'deep'));
   assert.ok(deep.taskKey, JSON.stringify(deep));
-  assert.equal(batched.taskKeys?.length, 2, JSON.stringify(batched));
+  const batchKeys = batched.items.map(item => item.taskKey);
+  assert.equal(batchKeys.filter(Boolean).length, 2, JSON.stringify(batched));
   const expected = [
     ['deep', deep.taskKey, f.src, f.srcHead, 'pkg/deep/shared.txt', 'write deep'],
-    ['source', batched.taskKeys[0], f.src, f.srcHead, 'shared.txt', 'write source'],
-    ['mobile', batched.taskKeys[1], f.android, f.androidHead, 'shared.txt', 'write android'],
+    ['source', batchKeys[0], f.src, f.srcHead, 'shared.txt', 'write source'],
+    ['mobile', batchKeys[1], f.android, f.androidHead, 'shared.txt', 'write android'],
   ];
   for (const [name, key, repo, base, relative, content] of expected) {
     const record = await f.finish(name);
@@ -259,8 +261,8 @@ test('dispatch rejects a whole batch before creation and verifies the saved sour
     ] }, lead), code);
   }
   assertError(await f.call('run', { ...runSpec, workdir: 'src', tasks: [
-    { name: 'valid', message: 'write valid' }, { name: 'invalid', baseSha: f.androidHead, message: 'wrong repository base' },
-  ] }, lead), 'invalid-base-sha');
+    { name: 'valid', message: 'write valid' }, { name: 'invalid', baseSha: 'invalid-sha', message: 'invalid base' },
+  ] }, lead), 'invalid-arguments');
   const deepLead = f.seed('deep-lead', { roleTier: 'lead', workspace: path.join(f.src, 'pkg') });
   assertError(await f.call('run', { ...runSpec, name: 'invalid', workdir: 'deep', message: 'ancestor checkout' }, deepLead), 'permission-denied');
   assert.deepEqual(f.snapshot().agents.filter(row => row.id !== deepLead.agentId), before.agents);
@@ -275,7 +277,8 @@ test('dispatch rejects a whole batch before creation and verifies the saved sour
   assert.ok(first.taskKey, JSON.stringify(first));
   await f.finish('bound');
   const second = await f.call('run', { ...runSpec, name: 'bound', workdir: f.src, message: 'write second' }, lead);
-  assert.equal(second.reused, true, JSON.stringify(second));
+  assert.ok(second.taskKey, JSON.stringify(second));
+  assert.equal(f.store.resolveTaskKeyAnyOwner(first.taskKey).agentId, f.store.resolveTaskKeyAnyOwner(second.taskKey).agentId);
   await f.finish('bound');
   const beforeChange = f.snapshot();
   assertError(await f.call('run', { ...runSpec, name: 'bound', workdir: 'android', message: 'wrong checkout' }, lead), 'worktree-binding-changed');
@@ -311,7 +314,7 @@ test('owner reparenting invalidates the original root workdir binding before reu
 test('dispatch shares the verified parent checkout and uses its HEAD for a nested worktree', async t => {
   const f = await fixture(t);
   const lead = f.seed('lead', { roleTier: 'lead' });
-  const sent = await f.call('run', { ...runSpec, name: 'nested-lead', role_tier: 'lead', workdir: 'src', message: 'parent work' }, lead);
+  const sent = await f.call('run', { ...runSpec, name: 'nested-lead', workdir: 'src', message: 'parent work' }, lead);
   assert.ok(sent.taskKey, JSON.stringify(sent));
   const parent = await f.poll('nested-lead');
   await writeFile(path.join(parent.workspace, 'nested-base.txt'), 'parent HEAD');
@@ -319,7 +322,7 @@ test('dispatch shares the verified parent checkout and uses its HEAD for a neste
   await g(parent.workspace, ['commit', '-qm', 'nested parent base']);
   const head = await g(parent.workspace, ['rev-parse', 'HEAD']);
   assert.notEqual(head, f.srcHead);
-  const mid = await f.call('run', { name: 'middle', role_tier: 'lead', target: 'codex-cli', workdir: '.', message: 'inherit parent' }, parent);
+  const mid = await f.call('run', { name: 'middle', target: 'codex-cli', workdir: '.', message: 'inherit parent' }, parent);
   assert.ok(mid.taskKey, JSON.stringify(mid));
   const inherited = await f.poll('middle');
   assert.equal(inherited.workspaceAnchor, f.src);
@@ -338,7 +341,7 @@ test('dispatch shares the verified parent checkout and uses its HEAD for a neste
   }
 });
 
-test('resume validates live catalog and managed role first, then carries native and handoff selections', async t => {
+test('resume validates the live catalog and member ancestry first, then carries native and handoff selections', async t => {
   const f = await fixture(t);
   const lead = f.seed('lead', { roleTier: 'lead' });
   const otherLead = f.seed('other-lead', { roleTier: 'lead' });
@@ -354,7 +357,7 @@ test('resume validates live catalog and managed role first, then carries native 
   f.store.saveBackendState(child.agentId, { threadId: 'native-thread', started: true, seq: 0, requests: {} });
   f.store.saveBackendState(handoff.agentId, { threadId: 'old-account-thread', started: true, seq: 0, requests: {} });
   f.store.saveAgentStub({ agentId: 'agent-retired-reviewer', rootOwnerId: ownerId, ownerId, parentAgentId: lead.agentId,
-    name: 'retired-reviewer', agentPath: 'lead/retired-reviewer', role: 'review', target: 'codex-cli', workspace: f.scope, model: modelA });
+    name: 'retired-reviewer', agentPath: 'lead/retired-reviewer', target: 'codex-cli', workspace: f.scope, model: modelA });
   const originalKey = f.store.saveTaskKey(child.ownerId, child.agentId, child.task.requestId, child.task.taskId);
   const oldReport = f.store.submitParentMessage(child.agentId, { kind: 'report', message: 'archived progress' });
   assert.equal(oldReport.accepted, true);
@@ -379,18 +382,18 @@ test('resume validates live catalog and managed role first, then carries native 
   assert.equal(f.trace.cancel.length + f.trace.create.length + f.trace.dispatch.length, 0);
 
   const native = await f.call('team', { ...resume, model: modelB }, lead);
-  assert.equal(native.mode, 'native-resume', JSON.stringify(native));
+  assert.ok(native.taskKey, JSON.stringify(native));
   assert.ok(native.taskKey);
   assert.equal(f.store.get(child.agentId).sessionId, child.sessionId);
   assert.equal(f.store.backendState(child.agentId).threadId, 'native-thread');
   const switched = await bridged('team', { ...resume, target: handoff.name, model: modelB, effort: 'low' });
-  assert.equal(switched.mode, 'handoff-new-account', JSON.stringify(switched));
+  assert.ok(switched.taskKey, JSON.stringify(switched));
   assert.notEqual(f.store.get(handoff.agentId).sessionId, handoff.sessionId);
   assert.equal(f.store.backendState(handoff.agentId)?.threadId, undefined);
   const effortResult = await bridged('team', { ...resume, target: effortOnly.name, effort: 'low' });
-  assert.equal(effortResult.mode, 'native-resume', JSON.stringify(effortResult));
+  assert.ok(effortResult.taskKey, JSON.stringify(effortResult));
   const defaultResult = await f.call('team', { ...resume, target: defaultOnly.name }, lead);
-  assert.equal(defaultResult.mode, 'native-resume', JSON.stringify(defaultResult));
+  assert.ok(defaultResult.taskKey, JSON.stringify(defaultResult));
   await Promise.all([child, handoff, effortOnly, defaultOnly].map(member => f.poll(member.name)));
   assert.deepEqual([child, handoff, effortOnly, defaultOnly].map(member => {
     const { model, selectedEffort } = f.store.get(member.agentId).task.dispatches[0].model;
@@ -423,14 +426,14 @@ test('owner revives an archived member with the requested live model', async t =
 test('legacy forwarding rejects the new options and keeps representable calls', () => {
   const advertised = new Set(['futureaide_create_agent', 'futureaide_run_agent', 'futureaide_team']);
   for (const [tool, args] of [
-    ['futureaide_run', { name: 'worker', workdir: 'src' }],
+    ['futureaide_run', { name: 'worker', message: 'task', workdir: 'src' }],
     ['futureaide_run', { tasks: [{ name: 'worker', message: 'task', workdir: 'src' }] }],
     ['futureaide_team', { action: 'resume', target: 'worker', model: modelB }],
     ['futureaide_team', { action: 'resume', target: 'worker', effort: 'low' }],
   ]) {
     assert.throws(() => mapLegacyCall(tool, args, advertised), { code: 'surface-upgrade-required' });
   }
-  assert.equal(mapLegacyCall('futureaide_run', { name: 'worker' }, advertised).name, 'futureaide_create_agent');
+  assert.equal(mapLegacyCall('futureaide_run', { name: 'worker', message: 'task' }, advertised).name, 'futureaide_run_agent');
   assert.equal(mapLegacyCall('futureaide_team', { action: 'resume', target: 'worker' }, advertised).name, 'futureaide_team');
   assert.throws(() => validateToolArgs('futureaide_team', { action: 'stop', target: 'worker', effort: 'low' }), { code: 'invalid-arguments' });
 });
@@ -442,7 +445,7 @@ test('forwarding checks the published field at its requested location on the cur
   const previous = listing(legacyRunSchema, legacyTeamSchema);
   const current = listing(runSchema, teamSchema);
   const cases = [
-    ['futureaide_run', { name: 'worker', workdir: 'src' }],
+    ['futureaide_run', { name: 'worker', message: 'task', workdir: 'src' }],
     ['futureaide_run', { tasks: [{ name: 'worker', message: 'task', workdir: 'src' }] }],
     ['futureaide_team', { action: 'resume', target: 'worker', model: modelB }],
     ['futureaide_team', { action: 'resume', target: 'worker', effort: 'low' }],
@@ -451,6 +454,6 @@ test('forwarding checks the published field at its requested location on the cur
     assert.throws(() => forwardCall(name, args, previous), { code: 'surface-upgrade-required' });
     assert.deepEqual(forwardCall(name, args, current), { name, arguments: args });
   }
-  assert.deepEqual(forwardCall('futureaide_run', { name: 'worker' }, previous),
-    { name: 'futureaide_run', arguments: { name: 'worker' } });
+  assert.deepEqual(forwardCall('futureaide_run', { name: 'worker', message: 'task' }, previous),
+    { name: 'futureaide_run', arguments: { name: 'worker', message: 'task' } });
 });

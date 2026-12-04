@@ -272,7 +272,7 @@ test('production progress stays in report history with no debt or wait event', a
   }
 });
 
-test('fatal failure on another connection releases all once its subtree stops', async t => {
+test('fatal failure on another connection interrupts an all barrier while its subtree runs', async t => {
   const f = await fixture(t);
   const stalled = f.seed('stalled', { lifetime: 'once' });
   const ongoing = f.seed('ongoing');
@@ -280,33 +280,23 @@ test('fatal failure on another connection releases all once its subtree stops', 
   const observed = f.peer.get(child.record.agentId);
   observed.observation = { sessionId: observed.sessionId, taskId: observed.task.taskId, running: true };
   assert.equal(f.peer.save(observed), true);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('failure was not delivered in two seconds')), 2000);
-  t.after(() => clearTimeout(timer));
-  let returned = false;
-  const pending = f.wait({ taskKeys: [stalled.key, ongoing.key], barrier: 'all', timeoutSeconds: 30 },
-    { ...f.extra, signal: controller.signal }).then(result => { returned = true; return result; });
-  const failure = { code: 'quota-exhausted', message: 'Quota exhausted', lastActivity: 'Reading test output' };
-  peerState(stalled.record, 'failed', failure);
-  await new Promise(resolve => setTimeout(resolve, 50));
-  const returnedBeforeChild = returned;
-  const ended = f.peer.get(child.record.agentId);
-  ended.state = ended.task.state = ended.task.dispatches[0].state = 'failed';
-  ended.observation.stale = true;
-  assert.equal(f.peer.save(ended), true);
+  const args = { taskKeys: [stalled.key, ongoing.key], barrier: 'all' };
+  const pending = f.wait({ ...args, timeoutSeconds: 30 }, { ...f.extra, signal: AbortSignal.timeout(2000) });
+  const error = { code: 'quota-exhausted', message: 'Quota exhausted', lastActivity: 'Reading test output' };
+  const failed = f.peer.get(stalled.record.agentId);
+  failed.state = failed.task.state = 'failed';
+  failed.error = failed.task.error = error;
+  assert.equal(f.peer.save(failed), true);
   const result = await pending;
-  assert.equal(returnedBeforeChild, false);
-  assert.deepEqual(result.events.find(event => event.type === 'failed')?.reason, failure);
+  assert.equal(result.timedOut, false);
+  const event = result.events.find(event => event.type === 'failed');
+  assert.equal(event.taskKey, stalled.key);
+  assert.deepEqual(event.error, { ...error, action: 'Run the task again.' });
+  assert.equal(f.store.get(child.record.agentId).observation.running, true);
   assert.equal(f.store.get(ongoing.record.agentId).state, 'running');
-  function peerState(record, state, error) {
-    const fresh = f.peer.get(record.agentId);
-    Object.assign(fresh, { state, error });
-    Object.assign(fresh.task, { state, error });
-    f.peer.save(fresh);
-  }
 });
 
-test('failure uses the current managed child state when the parent monitor tree still shows it running', async t => {
+test('a stale running child in the parent tree does not delay or repeat its failure', async t => {
   const f = await fixture(t, { 'agy-cli': record => ({
     ...createAgyCliBackend(record),
     async observe() {
@@ -336,16 +326,20 @@ test('failure uses the current managed child state when the parent monitor tree 
   failed.error = failed.task.error = { code: 'turn-failed', message: 'Parent worker exited' };
   assert.equal(f.peer.save(failed), true);
   const args = { taskKeys: [parent.key, other.key], barrier: 'all' };
-  assert.equal((await f.wait({ ...args, timeoutSeconds: 0 }, f.extra)).timedOut, true);
+  const result = await f.wait({ ...args, timeoutSeconds: 0 }, f.extra);
+  assert.equal(result.timedOut, false);
+  assert.deepEqual(result.events.map(event => [event.taskKey, event.type, event.error]),
+    [[parent.key, 'failed', { ...failed.error, action: 'Resume the member to retry.' }]]);
+  assert.equal(f.store.get(child.record.agentId).observation.running, true);
+
   const stopped = f.peer.get(child.record.agentId);
   stopped.state = stopped.task.state = stopped.task.dispatches[0].state = 'failed';
   stopped.observation = { sessionId: stopped.sessionId, taskId: stopped.task.taskId, running: false,
     tree: { running: false, settled: true, nodes: [{ sessionId: stopped.sessionId, status: 'idle' }] } };
   assert.equal(f.peer.save(stopped), true);
   assert.equal(parentCachedChild().status, 'running');
-  const result = await f.wait({ ...args, timeoutSeconds: 0.13 }, f.extra);
-  assert.equal(result.timedOut, false);
-  assert.deepEqual(result.events.map(event => event.reason), [failed.error]);
+  const repeated = await f.wait({ ...args, after: result.nextCursor, timeoutSeconds: 0 }, f.extra);
+  assert.deepEqual(repeated.events, []);
 });
 
 test('naked parallel waits claim a ready result once and preserve their original selection', async t => {

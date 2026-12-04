@@ -7,6 +7,9 @@ import { createServer } from 'node:net';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CLAUDE_RECEIPT_PARSER, claudeBindingStale, claudeNoticeReceipt, claudeNoticeRequestId,
   createScopedAgents } from '../src/scoped-agents.mjs';
 import { RosterStore, submissionNoticeId } from '../src/roster-store.mjs';
@@ -105,33 +108,42 @@ test('a Claude notice is settled by its native delivery record, never by trailin
   assert.equal(claudeBindingStale(new Error('claude-message-empty')), false, 'a message error is not a stale binding');
 });
 
-test('the shared registration mounts the eleven management tools with a trusted caller', async () => {
-  const registered = [];
-  const server = { registerTool: (tool, config, handler) => registered.push({ tool, config, handler }) };
+async function connectSurface(t, register) {
+  const server = new McpServer({ name: 'cross-source', version: '1' });
+  register(server);
+  const client = new Client({ name: 'cross-source-test', version: '1' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  t.after(async () => { await client.close(); await server.close(); });
+  return client;
+}
+
+test('the shared registration mounts eight management tools with a trusted caller', async t => {
   const seen = [];
   const service = { status: async extra => { seen.push(extra); return { ready: true }; } };
-  registerScopedTools(server, { service,
-    extraFor: async () => ({ [TRUSTED_CALLER]: { source: 'claude-desktop', nativeSessionId: 'native-1', workspace } }) });
-  const names = registered.map(item => item.tool);
-  assert.deepEqual(names, ['futureaide_status', 'futureaide_run_agent', 'futureaide_create_agent', 'futureaide_send_agent', 'futureaide_answer_agent',
-    'futureaide_list_agents', 'futureaide_wait_agents', 'futureaide_agent_changes', 'futureaide_inspect_agent',
-    'futureaide_cancel_agent', 'futureaide_delete_agent']);
-  assert.equal(names.includes('ask_parent'), false, 'the report surface keeps its own ask/report tools');
-  const status = registered.find(item => item.tool === 'futureaide_status');
-  const result = await status.handler({}, { _meta: { threadId: THREAD } });
+  const client = await connectSurface(t, server => registerScopedTools(server, { service,
+    extraFor: async () => ({ [TRUSTED_CALLER]: { source: 'claude-desktop', nativeSessionId: 'native-1', workspace } }) }));
+  assert.deepEqual((await client.listTools()).tools.map(item => item.name), [
+    'futureaide_run', 'futureaide_wait', 'futureaide_answer', 'futureaide_list',
+    'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect',
+  ]);
+  const forged = await client.callTool({ name: 'futureaide_status', arguments: { sessionId: OTHER } });
+  assert.equal(JSON.parse(forged.content[0].text).error.code, 'invalid-arguments');
+  assert.deepEqual(seen, []);
+  const result = await client.callTool({ name: 'futureaide_status' });
   assert.equal(result.isError, undefined);
+  assert.deepEqual(JSON.parse(result.content[0].text), { ready: true, backends: [], capacity: {} });
   assert.equal(seen[0][TRUSTED_CALLER].nativeSessionId, 'native-1', 'the handler got the verified caller, not tool args');
 });
 
-test('the management hook builds the trusted context from the connection', async () => {
-  const registered = [];
-  const server = { registerTool: (tool, _config, handler) => registered.push({ tool, handler }) };
+test('the management hook builds the trusted context from the connection', async t => {
   const received = [];
-  scopedManagement({ service: { status: async extra => { received.push(extra); return { ready: true }; } } })
-    ({ server, caller: async () => ({ sessionId: 'native-9', cwd: workspace, pid: 42 }), trusted: async () => undefined });
-  assert.equal(registered.length, 11);
-  const status = registered.find(item => item.tool === 'futureaide_status');
-  await status.handler({}, {});
+  const mount = scopedManagement({ service: { status: async extra => { received.push(extra); return { ready: true }; } } });
+  const client = await connectSurface(t, server => mount({ server,
+    caller: async () => ({ sessionId: 'native-9', cwd: workspace, pid: 42 }), trusted: async () => undefined }));
+  assert.equal((await client.listTools()).tools.length, 8);
+  assert.equal((await client.callTool({ name: 'futureaide_status' })).isError, undefined);
   assert.equal(received[0][TRUSTED_CALLER].nativeSessionId, 'native-9');
   assert.equal(received[0][TRUSTED_CALLER].source, 'claude-desktop');
   await assert.rejects(claudeTrustedCaller({ trusted: async () => ({}), caller: async () => undefined }),

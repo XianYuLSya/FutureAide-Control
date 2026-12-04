@@ -1,7 +1,7 @@
 {
   "name": "futureaide-control",
-  "version": "2.6.1",
-  "description": "Cross-client headless subagent controller for Antigravity, Codex, and Claude: dispatch codex-cli, claude-cli, and agy-cli fleets by role or name with <50ms callbacks, isolated git worktrees, team board @mentions, proxy locks, and live token billing.",
+  "version": "2.7.1",
+  "description": "Dispatch named headless subagents across Antigravity, Codex, and Claude using codex-cli, claude-cli, and agy-cli. Collect reports, work in isolated Git worktrees, and manage team members.",
   "author": {
     "name": "FutureAide"
   }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,10 +13,12 @@ import { RosterStore, submissionRef } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { compactList } from '../src/tool-view.mjs';
 
-const exec = promisify(execFile);
+const rawExec = promisify(execFile);
+const exec = (file, args, options) => rawExec(file, args, { windowsHide: true, ...options });
 const root = fileURLToPath(new URL('..', import.meta.url));
 const frozenSha = '98028c7dc33e29fcac36b2a4b17696f9350cd815';
 const publicFrozenSha = '1fc8a8288e51876969a0ef388499e8f15b75da0e';
+const ORPHAN_BASELINE_SKIP = 'Historical v2.4 baseline commit is omitted from stateless orphan public repository';
 const storeModule = new URL('../src/roster-store.mjs', import.meta.url).href;
 const version = { surface: 'v2.5' };
 const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
@@ -165,6 +167,9 @@ async function frozenSource(dir) {
   const output = path.join(dir, 'frozen.zip');
   const { stdout } = await exec('git', ['rev-parse', '--show-prefix'], { cwd: root });
   const prefix = stdout.trim().replace(/\/$/, '');
+  if (!prefix && spawnSync('git', ['-C', root, 'cat-file', '-e', `${publicFrozenSha}^{commit}`], { windowsHide: true }).status !== 0) {
+    return null;
+  }
   const tree = prefix ? frozenSha + ':' + prefix : publicFrozenSha;
   await exec('git', ['archive', '--format=zip', '-o', output, tree, 'src'], { cwd: dir, env: {
     ...process.env, GIT_DIR: (await exec('git', ['rev-parse', '--absolute-git-dir'], { cwd: root })).stdout.trim(),
@@ -184,6 +189,7 @@ async function frozenSource(dir) {
 
 async function legacyListSnapshot(f, records) {
   const load = await frozenSource(f.dir);
+  if (!load) return false;
   const [{ createScopedAgents: createFrozen }, { RosterStore: FrozenStore }, { compactList: compactFrozen }] =
     await Promise.all([load('scoped-agents.mjs'), load('roster-store.mjs'), load('tool-view.mjs')]);
   const frozenStore = new FrozenStore(':memory:');
@@ -198,10 +204,13 @@ async function legacyListSnapshot(f, records) {
         const options = { scope, detail, ...(scope === 'agent' ? { name: records[0].name } : {}) };
         const frozen = await baseline.list(f.boss(), options);
         const legacy = await f.service.list(f.boss(), options);
-        assert.deepEqual(detail ? legacy : compactList(legacy, options), detail ? frozen : compactFrozen(frozen, options));
+        const withoutRole = result => JSON.parse(JSON.stringify(result, (key, value) => key === 'role' ? undefined : value));
+        assert.deepEqual(withoutRole(detail ? legacy : compactList(legacy, options)),
+          withoutRole(detail ? frozen : compactFrozen(frozen, options)));
       }
     }
   } finally { baseline.close(); }
+  return true;
 }
 
 function auditWrites(store) {
@@ -239,7 +248,7 @@ test('L01 single canonical member has one object and Unicode budget; legacy reta
   const legacy = compactList(original, { scope: 'agent' });
   assert.deepEqual(legacy.agent, legacy.items[0]);
   assert.ok(legacy.agent.task.length <= 4001 && legacy.agent.task.length > 3900);
-  await legacyListSnapshot(f, [f.store.get(record.agentId)]);
+  const comparedFrozen = await legacyListSnapshot(f, [f.store.get(record.agentId)]);
   await assert.rejects(f.list({ scope: 'agent', name: record.name }, f.boss('foreign')), { code: 'agent-not-found' });
   f.store.saveAgentStub({ agentId: 'agent-archive', rootOwnerId: f.ownerId, ownerId: f.ownerId,
     name: 'archived', target: 'codex-cli', lastTaskSummary: message.slice(0, 120) });
@@ -248,6 +257,7 @@ test('L01 single canonical member has one object and Unicode budget; legacy reta
     assert.equal(archived.items, undefined);
     assert.equal(archived.agent.state, 'archived_stub');
   }
+  if (!comparedFrozen) t.skip(ORPHAN_BASELINE_SKIP);
 });
 
 test('L02 active business rounds and unapplied FIFO counts are projected independently', async t => {
@@ -311,7 +321,9 @@ test('L04 lists 1, 30 and 123 members with a constant activity query count', asy
       const result = await f.list({ scope });
       assert.equal(result.total, size);
       assert.ok(queries <= 2);
-      assert.equal(result.items[0].questions[0].question_id, 'submission:ask-1');
+      const members = scope === 'team' ? result.items : result.teams.find(team => team.ownerId === f.ownerId).members;
+      assert.equal(members.length, size);
+      assert.equal(members.find(member => member.name === 'member-0').questions[0].question_id, 'submission:ask-1');
     }
   }
   assert.deepEqual([f.controls.probes, f.controls.histories, f.controls.workers], [0, 0, 0]);
@@ -454,7 +466,10 @@ test('N04 scope and cursor checks precede reading same-name or foreign task data
 
   const archived = [];
   for (const branch of ['left', 'right']) {
-    const member = f.seed(branch, { name: 'helper', lifetime: 'once', ownerId: 'owner-' + branch });
+    const caller = f.boss(branch);
+    const { source, conversationId } = caller[TRUSTED_CALLER];
+    const ownerId = ownerIdForSource(source, conversationId);
+    const member = f.seed(branch, { name: 'helper', lifetime: 'once', ownerId });
     const key = f.store.saveTaskKey(member.ownerId, member.agentId, member.task.requestId, member.task.taskId);
     const report = f.post(member, 'report', branch + ' final', true);
     const current = await f.finish(member);
@@ -475,25 +490,35 @@ test('N04 scope and cursor checks precede reading same-name or foreign task data
       assert.equal(f.store.mergeReceipt(key), undefined);
     }
     assert.equal(close().stubSaved, true);
-    archived.push({ stub, key, submissionId: report.submissionId });
+    archived.push({ stub, key, caller, submissionId: report.submissionId });
   }
   const load = await frozenSource(f.dir);
-  const { RosterStore: FrozenStore } = await load('roster-store.mjs');
-  const writer = new FrozenStore(f.filename);
-  try {
-    writer.saveAgentStub({ agentId: 'agent-frozen-write', rootOwnerId: f.ownerId, ownerId: f.ownerId,
-      name: 'helper', agentPath: 'third/helper', target: 'codex-cli' });
-    for (const { key, stub, submissionId } of archived) {
-      assert.equal(writer.getAgentStub(f.ownerId, stub.agentPath).agentId, stub.agentId);
-      assert.equal(writer.resolveTaskKey(stub.ownerId, key).receipt.finalSubmissionId, submissionId);
-    }
-  } finally { writer.close(); }
-  for (const { key, stub, submissionId } of archived) {
+  if (load) {
+    const { RosterStore: FrozenStore } = await load('roster-store.mjs');
+    // Exercise the frozen writer against a roster with its historical columns.
+    f.store.db.exec('ALTER TABLE team_agent_stubs ADD COLUMN role TEXT; ALTER TABLE team_agent_stubs ADD COLUMN readOnlyScout INTEGER');
+    const writer = new FrozenStore(f.filename);
+    try {
+      writer.saveAgentStub({ agentId: 'agent-frozen-write', rootOwnerId: f.ownerId, ownerId: f.ownerId,
+        name: 'helper', agentPath: 'third/helper', target: 'codex-cli' });
+      for (const { key, stub, submissionId } of archived) {
+        assert.equal(writer.getAgentStub(f.ownerId, stub.agentPath).agentId, stub.agentId);
+        assert.equal(writer.resolveTaskKey(stub.ownerId, key).receipt.finalSubmissionId, submissionId);
+      }
+    } finally { writer.close(); }
+  }
+  for (const { key, stub, caller, submissionId } of archived) {
     assert.equal(f.store.getAgentStub(f.ownerId, stub.agentPath).agentId, stub.agentId);
-    const exit = await f.wait({ taskKeys: [key], followChain: true });
+    const replay = { taskKeys: [key], followChain: true };
+    const exit = await f.wait(replay, caller);
     assert.equal(exit.events[0].submissionId, submissionId);
+    await f.wait(replay).then(
+      result => assert.deepEqual(result.events, []),
+      error => assert.equal(error.code, 'task-receipt-unavailable'),
+    );
   }
   await assert.rejects(f.list({ scope: 'agent', name: 'helper' }), { code: 'node-ambiguous' });
+  if (!load) t.skip(ORPHAN_BASELINE_SKIP);
 });
 
 test('N05 second process commit wakes the subscribed wait without saving a selection key', async t => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   actualModelName,
   modelCatalogSummary,
-  resolveModelSelection,
+  resolveModelSelection, resolveDispatchSelection, storedModelPin,
   sameModelSelection,
 } from '../src/model-selection.mjs';
 
@@ -91,4 +91,17 @@ test('actualModelName reports only a full model ID', () => {
   assert.equal(sameModelSelection({ provider: 'p', model: 'm' }, { provider: 'p', model: 'm' }), true);
   assert.equal(sameModelSelection({ provider: 'p', model: 'm', reasoningEffort: 'low' },
     { provider: 'p', model: 'm', reasoningEffort: 'high' }), false);
+});
+
+test('stored CLI selections retain effort and recover it from legacy task data', () => {
+  const selection = { provider: 'fixture', model: 'beta-mini', reasoningEffort: 'medium' };
+  const member = { modelPin: { provider: selection.provider, model: selection.model }, task: { modelSelection: selection } };
+  assert.deepEqual(storedModelPin(member), selection);
+  assert.deepEqual(storedModelPin({ model: 'legacy', resumeSessionId: null }), { model: 'legacy' });
+  const catalog = { groups: [{ id: selection.provider, models: [
+    { id: selection.model, reasoningEfforts: ['low', 'medium', 'high'] },
+  ] }] };
+  const inherited = resolveDispatchSelection(catalog, {}, { pinned: selection, config: { defaultEffort: 'high' } });
+  assert.equal(inherited.reasoningEffort, 'medium');
+  assert.equal(inherited.effortSource, 'inherited');
 });

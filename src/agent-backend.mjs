@@ -77,6 +77,7 @@
 //                         no create_thread path exists.
 import { modelCatalogSummary } from './model-selection.mjs';
 import { ACTIVE_TARGETS } from './config.mjs';
+import { visibleModelReader } from './visible-models.mjs';
 
 export const TARGETS = ACTIVE_TARGETS;
 export const DEFAULT_TARGET = 'codex-cli';
@@ -88,6 +89,7 @@ export const BACKEND_METHODS = Object.freeze(['probe', 'create', 'beginTask', 'o
   'deliver', 'receipt', 'turn', 'models', 'model', 'selectModel', 'cancel', 'destroy', 'cursor']);
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
+export { isWaitInvocation, isWaitShellCommand, isWaitToolName } from './wait-invocation.mjs';
 export const backendNotReady = (target, missing = []) => fail('backend-not-ready',
   `The ${target} backend is not available in this build${missing.length ? `: it does not provide ${missing.join(', ')}` : ''}. No subagent was created and no task was sent to another backend.`);
 export const invalidTarget = value => fail('invalid-target',
@@ -129,7 +131,12 @@ export { codexCleanupPreflightError, isCodexTransientTimeout } from './codex-nat
 // Catalog reads are diagnostic: an unavailable catalog must not hide the
 // registration evidence or substitute a default from the other application.
 export async function readStatusModels(readCatalog) {
-  try { return modelCatalogSummary(await readCatalog()); }
+  try {
+    const catalog = await readCatalog();
+    const summary = modelCatalogSummary(catalog);
+    return { ...summary, ...(catalog?.visibleModelTarget ? { configuredModels: summary.models } : {}),
+      ...(catalog?.modelError ? { modelError: reason(catalog.modelError) } : {}) };
+  }
   catch (error) { return { models: [], defaultModel: null, modelError: reason(error) }; }
 }
 
@@ -145,18 +152,24 @@ export async function readStatusModels(readCatalog) {
 export async function diagnoseTarget(target, { adapters = {}, record = {}, requestDirectory = () => '', deps = {}, adapterLoader = adapterFactory,
   config, probeOptions } = {}) {
   const wanted = normalizeTarget(target);
+  const modelConfig = () => config ?? deps.config;
+  const unavailable = async status => {
+    const models = await readStatusModels(visibleModelReader(wanted, modelConfig, async () => undefined));
+    return models.configuredModels || models.modelError ? { ...status, ...models } : status;
+  };
   if (isTargetDisabled(wanted, config ?? deps?.config)) {
-    return { ready: false, present: true, disabled: true, reason: reason(targetDisabled(wanted)) };
+    return unavailable({ ready: false, present: true, disabled: true, reason: reason(targetDisabled(wanted)) });
   }
   let factory;
   try { factory = await adapterLoader(wanted, adapters); }
-  catch (error) { return { ready: false, present: true, reason: reason(error) }; }
-  if (typeof factory !== 'function') return { ready: false, present: false, reason: reason(backendNotReady(wanted)) };
+  catch (error) { return unavailable({ ready: false, present: true, reason: reason(error) }); }
+  if (typeof factory !== 'function') return unavailable({ ready: false, present: false, reason: reason(backendNotReady(wanted)) });
   let backend;
-  try { backend = await factory(record, { load: () => record, requestDirectory, ...deps }); }
-  catch (error) { return { ready: false, present: true, reason: reason(error) }; }
+  try { backend = await factory(record, { load: () => record, requestDirectory, config, ...deps }); }
+  catch (error) { return unavailable({ ready: false, present: true, reason: reason(error) }); }
   const missing = BACKEND_METHODS.filter(method => typeof backend?.[method] !== 'function');
-  if (missing.length) return { ready: false, present: true, reason: reason(backendNotReady(wanted, missing)) };
+  if (missing.length) return unavailable({ ready: false, present: true, reason: reason(backendNotReady(wanted, missing)) });
+  const readCatalog = visibleModelReader(wanted, modelConfig, backend.models, backend);
   let probe;
   try { probe = await backend.probe(probeOptions); }
   catch (error) {
@@ -165,12 +178,12 @@ export async function diagnoseTarget(target, { adapters = {}, record = {}, reque
     return { ready: false, present: true, reason: reason(error),
       ...(error?.route ? { route: error.route } : {}),
       ...(['claude-cli', 'codex-cli', 'agy-cli'].includes(wanted)
-        ? await readStatusModels(() => backend.models()) : {}) };
+        ? await readStatusModels(() => readCatalog.call(backend)) : {}) };
   }
   const capabilities = { methods: probe?.methods ?? [], treeProtocol: probe?.treeProtocol ?? null,
     reportProtocol: probe?.reportProtocol ?? null,
     ...(probe?.route ? { route: probe.route } : {}),
-    ...await readStatusModels(() => backend.models()) };
+    ...await readStatusModels(() => readCatalog.call(backend)) };
   if (capabilities.treeProtocol !== 1) return { ready: false, present: true, ...capabilities,
     reason: { code: 'tree-protocol-required', message: `The ${wanted} adapter has not completed its task-tree protocol. No subagent can be created on it yet.` } };
   if (capabilities.reportProtocol !== 1) return { ready: false, present: true, ...capabilities,
@@ -219,5 +232,7 @@ export async function resolveBackend(record, { target, adapters = {}, load = () 
   if (isTargetDisabled(wanted, config ?? deps?.config)) throw targetDisabled(wanted);
   const factory = await adapterLoader(wanted, adapters);
   if (typeof factory !== 'function') throw backendNotReady(wanted);
-  return assertBackend(await factory(load(), { load, ...deps }), wanted);
+  const backend = assertBackend(await factory(load(), { load, config, ...deps }), wanted);
+  const models = visibleModelReader(wanted, () => config ?? deps.config, backend.models, backend);
+  return models === backend.models ? backend : Object.create(backend, { models: { value: models } });
 }

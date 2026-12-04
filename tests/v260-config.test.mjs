@@ -3,7 +3,78 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { BACKEND_METHODS } from '../src/agent-backend.mjs';
+import { TRUSTED_CALLER } from '../src/calling-context.mjs';
 import { loadConfig, loadManagedRosterConfig } from '../src/config.mjs';
+import { createScopedAgents } from '../src/scoped-agents.mjs';
+import { CURRENT_SURFACE } from '../src/tool-contract.mjs';
+
+test('dispatch ignores legacy configuration and honors explicit model, effort and timeout', { timeout: 15000 }, async t => {
+  const workspace = await mkdtemp(path.join(tmpdir(), 'v260-roles-'));
+  const teamConfigPath = path.join(workspace, "roles.md");
+  await writeFile(teamConfigPath, "Ignored legacy configuration");
+  const models = ['gpt-6.1-terra', 'gpt-6.2-sol'];
+  const deliveries = [];
+  const adapter = (record, deps) => ({
+    probe: async () => ({ identity: { application: record.target }, methods: BACKEND_METHODS,
+      treeProtocol: 1, reportProtocol: 1 }),
+    create: async () => ({ sessionId: record.sessionId, modelRequestsStarted: 0 }),
+    beginTask: async () => ({ treeProtocol: 1, reportProtocol: 1, throughSeq: 0 }),
+    cursor: async () => ({ throughSeq: 0 }),
+    history: async () => ({ messages: [], hasMore: false }),
+    answer: async () => ({ consumedQuestionIds: [] }),
+    turn: async () => ({ state: 'running', correlation: 'request-id' }),
+    selectModel: async () => ({ accepted: true }),
+    cancel: async () => ({ cancelRequested: true }),
+    destroy: async () => ({ destroyed: true }),
+    model: async () => ({ provider: 'openai', model: models[0] }),
+    models: async () => ({ groups: [{ id: 'openai', models: models.map(id => ({
+      id, reasoningEfforts: ['medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium',
+    })) }], default: { provider: 'openai', model: models[0] }, routableProviders: ['openai'] }),
+    observe: async () => {
+      const live = deps.load();
+      return { sessionId: live.sessionId, taskId: live.task?.taskId, running: false,
+        throughSeq: 0, reports: [], questions: [], changes: [], tree: { settled: true, running: false, nodes: [] } };
+    },
+    deliver: async input => {
+      deliveries.push([record.target, input.model?.model, input.model?.reasoningEffort, input.timeoutMs]);
+      return { accepted: true, status: 'accepted', delivery: 'new-turn', turnId: input.requestId, afterSeq: 0 };
+    },
+    receipt: async () => undefined,
+  });
+  const service = createScopedAgents({
+    workspace, stateDirectory: path.join(workspace, 'state'), teamConfigPath, timeoutTiers: { low: 35, medium: null },
+    agentAutoCleanup: false, idleSessionCleanup: false, antigravityColdStartMonitor: false,
+  }, { startSharedMonitor: async () => true,
+    backendAdapters: { 'codex-cli': adapter, 'claude-cli': adapter } });
+  t.after(async () => {
+    try {
+      await service.drainPolls();
+    } finally {
+      service.close();
+      await rm(workspace, { recursive: true, force: true, maxRetries: 4 });
+    }
+  });
+  const run = async args => {
+    const extra = { [TRUSTED_CALLER]: { source: 'antigravity', conversationId: 'v260-config', workspace },
+      contract: '2.6' };
+    const result = await service.run({ message: 'Check the member selection', ...args }, extra, { surface: CURRENT_SURFACE });
+    assert.ok(result.taskKey, JSON.stringify(result));
+    const member = service.store.list().find(record => record.name === result.name);
+    await service.poll(member.agentId);
+  };
+
+  await run({ name: 'sample1' });
+  await run({ name: 'sample2', timeout: 'medium' });
+  await run({ name: 'sample3', timeout: 300 });
+  await run({ name: 'sample4', model: models[1], effort: 'xhigh', timeout: 'max' });
+  assert.deepEqual(deliveries, [
+    ['codex-cli', models[0], 'xhigh', 35 * 60_000],
+    ['codex-cli', models[0], 'xhigh', 0],
+    ['codex-cli', models[0], 'xhigh', 300 * 60_000],
+    ['codex-cli', models[1], 'xhigh', 0],
+  ]);
+});
 
 const resourceDefaults = {
   cpuHardCapPercent: 85,

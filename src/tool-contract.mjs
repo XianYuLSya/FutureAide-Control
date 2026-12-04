@@ -1,12 +1,13 @@
 import { z } from 'zod';
-import { MANAGED_ROLE_TIERS } from './team-config-defaults.mjs';
 
 export const SURFACE_HEADER = 'x-futureaide-surface';
 export const CURRENT_SURFACE = 'v2.5';
 export const LEGACY_SURFACE = 'v2.4';
 export const CONTRACT_HEADER = 'x-futureaide-contract';
 export const CURRENT_CONTRACT = '2.6';
-export const SERVER_VERSION = '2.6.1';
+export const SERVER_VERSION = '2.7.1';
+export const MCP_WAIT_SECONDS = 45;
+export const MCP_WAIT_TRANSPORT_MS = 60000;
 export const currentContractHeaders = {
   [SURFACE_HEADER]: CURRENT_SURFACE, [CONTRACT_HEADER]: CURRENT_CONTRACT,
 };
@@ -36,24 +37,20 @@ export const RETIRED_TOOLS = Object.freeze(['register_peer', 'list_peers', 'inbo
   'attach_session', 'select_model', 'capabilities', 'notify_codex', 'profiles', 'profile_create'].map(symbol));
 
 export const PARENT_TOOLS = Object.freeze(['ask_parent', 'report_parent', 'feedback']);
-export const LEGACY_MANAGED_BASE = Object.freeze([...PARENT_TOOLS, symbol('board_post'), symbol('board_read')]);
-export const LEGACY_MANAGED_REVIEW = Object.freeze([...LEGACY_MANAGED_BASE,
-  ...['run_agent', 'wait_agents', 'read_report', 'list_agents', 'answer_agent', 'cancel_agent'].map(symbol)]);
-export const LEGACY_MANAGED_LEAD = Object.freeze([...LEGACY_MANAGED_REVIEW,
-  ...['create_agent', 'send_agent', 'team', 'inspect_agent', 'agent_changes', 'delete_agent'].map(symbol)]);
+export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...PUBLIC_TOOLS]);
 
-export function managedDiscovery(tier, surface) {
-  if (surface === LEGACY_SURFACE) {
-    const names = tier === 'lead' ? LEGACY_MANAGED_LEAD : tier === 'review' ? LEGACY_MANAGED_REVIEW : LEGACY_MANAGED_BASE;
-    return [...LEGACY_MANAGED_BASE, ...LEGACY_TOOLS.filter(tool => names.includes(tool) && !LEGACY_MANAGED_BASE.includes(tool))];
-  }
-  const names = tier === 'base' ? [symbol('board')] : PUBLIC_TOOLS.filter(name => name !== symbol('status'));
-  return [...PARENT_TOOLS, ...names];
-}
-
-export function managedCallable(tier) {
-  return [...new Set([...managedDiscovery(tier, CURRENT_SURFACE), ...managedDiscovery(tier, LEGACY_SURFACE)])];
-}
+export const SERVER_INSTRUCTIONS = `Call tools directly without reading individual tool schema JSON files.
+After dispatch, run the returned wakeCmd once in the background with the host timeout disabled.
+futureaide_run({ name, message, ...options } | { tasks: [{ name, message, ...options }], ...options }) Use an explicit name and a nonempty message per task. Reuse the same name to keep its binding. Give parallel tasks distinct names. Options are target?, model?, effort?, timeout?, lifetime?, priority?, worktree?, workdir?, and baseSha? (requires a worktree). Managed CLI runs also accept mode (queue, urgent, or steer).
+futureaide_wait({ name?: string | string[], after?, barrier?: "any" | "all", timeout_seconds? }) Use timeout_seconds from 0 to 45. Pass nextCursor as after to continue.
+futureaide_answer({ name, message, question_id? }) Without question_id, answer the oldest pending question.
+futureaide_list({ name?, state? })
+futureaide_board({ limit?, after_seq? } | { message, mentions?, urgent? })
+futureaide_team({ name, ...actionArgs }) actionArgs is { action: "stop" | "merge" }, { action: "kick", keep_children?, discard_worktree? }, { action: "reparent", parent }, { action: "resume", message?, model?, effort?, timeout? }, { action: "adopt", parent?, message?, timeout? }, or { action: "priority", priority, subtree? }.
+futureaide_status({})
+futureaide_inspect({ name, view?, max_messages?, task?, offset?, limit? }) Use view summary, messages (max_messages?), changes (task?), or report (offset?, limit?).
+ask_parent({ message }) Ask your parent when blocked.
+report_parent({ message, final?: boolean }) Use report_parent({ message, final: true }) to finish an assigned task. Omit final or pass false for progress.`;
 
 export const detail = z.boolean().optional();
 export const name = z.string().min(1).max(80);
@@ -73,37 +70,99 @@ export const feedbackShape = {
   severity: z.enum(['low', 'medium', 'high']).optional(),
 };
 const currentTargets = ['codex-desktop', 'codex-cli', 'claude-cli', 'agy-cli'];
+export const CLI_TARGETS = Object.freeze(currentTargets.slice(1));
 const target = z.enum(['dsh', ...currentTargets]).optional();
 const currentTarget = z.enum(currentTargets).optional();
 const lifetime = z.enum(['once', 'persistent']);
 const model = z.string().min(1).optional();
 const effort = z.string().min(1).optional();
-const baseSha = z.string().regex(/^(?:[a-f\d]{40}|[a-f\d]{64})$/i).optional();
+const baseSha = z.string().regex(/^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$/).optional();
 const worktree = z.boolean().optional();
 const workdir = z.string().min(1).refine(value => value.trim() && !value.includes('\0')).optional();
-const timeout_minutes = z.number().int().min(1).max(240).optional();
+const timeout_minutes = z.number().int().positive().optional();
+const timeout = z.union([z.enum(['low', 'medium', 'max']), z.number().int().positive()]).optional();
+const timeoutChoices = 'low, medium, max, or positive integer minutes';
+const role_tier = z.string().min(1).max(40).optional();
+const cachedRole = z.string().min(1).max(80).optional();
 const runOptions = { role, target, model, effort, worktree, baseSha, proxy: proxy.optional() };
 const runItem = z.strictObject({
-  ...runOptions, name: name.optional(), message: text(), timeout_minutes, lifetime: lifetime.optional(), mode,
+  ...runOptions, role_tier, name: name.optional(), message: text(), timeout_minutes, lifetime: lifetime.optional(), mode,
 });
 const legacyRunShape = {
   ...runItem.shape, message: text().optional(), tasks: z.array(runItem).min(1).max(20).optional(), detail,
 };
 export const legacyRunSchema = z.strictObject(legacyRunShape);
-const role_tier = z.enum(MANAGED_ROLE_TIERS).optional();
-export const runSchema = z.strictObject({
-  ...legacyRunShape, name: memberPath.optional(), target: currentTarget, role_tier, workdir, priority,
-  tasks: z.array(runItem.extend({ name: memberPath.optional(), target: currentTarget, role_tier, workdir, priority })).min(1).max(20).optional(),
-}).superRefine((args, ctx) => {
-  if (args.tasks && Object.hasOwn(args, 'message')) issue(ctx, 'A batch requires a message per item, without a top-level message.');
-});
+const selector = memberPath.describe('Member name or full team path, 1–160 characters.');
+const dispatchName = selector.describe('Member name or full team path, 1–160 characters. Required with message for a single task and in each batch item.');
+const dispatchMessage = text().describe('Nonblank task, 1–100000 characters. Pair with name, or supply tasks instead.');
+const dispatchFields = {
+  target: currentTarget.describe('CLI backend. Omit to use a preset or existing binding.'),
+  model: model.describe('Model ID for the selected CLI.'),
+  effort: effort.describe('Effort supported by the selected model.'),
+  timeout: timeout.describe(`${timeoutChoices}.`),
+  lifetime: lifetime.optional().describe('once or persistent.'),
+  mode: mode.describe('queue for ordered delivery. urgent or steer for immediate delivery where supported.'),
+  priority: priority.describe('high, normal, or low.'),
+  worktree: worktree.describe('True for a separate Git worktree.'),
+  workdir: workdir.describe('Directory within the caller workspace.'),
+  baseSha: baseSha.describe('40- or 64-character Git commit SHA. Requires an effective worktree, including one selected by preset.'),
+};
+
+function dispatchSchema(fields, taskName, extraFields = {}) {
+  const item = z.strictObject({ name: taskName, message: dispatchMessage, ...fields });
+  return z.strictObject({
+    name: dispatchName.optional(), message: dispatchMessage.optional(), ...fields, ...extraFields,
+    tasks: z.array(item).min(1).max(20).optional().describe(
+      '1–20 tasks. Omit top-level name and message. Each item inherits top-level options and can override them.',
+    ),
+  }).superRefine((args, ctx) => {
+    if (args.tasks) checkFields(args, ctx, ['tasks', ...Object.keys(fields), ...Object.keys(extraFields)]);
+    else if (args.message === undefined) issue(ctx, 'Provide message.', ['message']);
+    const checkItem = (task, fieldPath) => {
+      if (!task.name?.trim() && (task.name !== undefined || !task.role?.trim())) {
+        issue(ctx, 'Provide a nonempty member name.', [...fieldPath, 'name']);
+      }
+      if (task.target && task.client && task.target !== task.client) {
+        issue(ctx, 'Choose one execution target.', [...fieldPath, 'target']);
+      }
+    };
+    if (args.tasks) {
+      if (args.target && args.client && args.target !== args.client) issue(ctx, 'Choose one execution target.', ['target']);
+      args.tasks.forEach((task, index) => checkItem(task, ['tasks', index]));
+    } else checkItem(args, []);
+  });
+}
+
+const managedDispatchFields = {
+  ...dispatchFields, target: z.enum(CLI_TARGETS).optional().describe(dispatchFields.target.description),
+};
+const { mode: _mode, ...publicDispatchFields } = managedDispatchFields;
+const publicRunSchema = dispatchSchema(publicDispatchFields, dispatchName);
+export const managedRunSchema = dispatchSchema(managedDispatchFields, dispatchName);
+const cachedDispatchFields = { client: currentTarget, role: cachedRole, role_tier, proxy: proxy.optional(), timeout_minutes };
+const cachedDispatchKeys = ['detail', ...Object.keys(cachedDispatchFields)];
+const managedCachedRunSchema = dispatchSchema({
+  ...managedDispatchFields, ...cachedDispatchFields, client: managedDispatchFields.target,
+}, dispatchName.optional(), { detail });
+export const runSchema = dispatchSchema({
+  ...dispatchFields, ...cachedDispatchFields,
+}, dispatchName.optional(), { detail });
 export const createSchema = z.strictObject({ ...runOptions, name: name.optional(), lifetime });
 export const sendSchema = z.strictObject({ name: memberPath, message: text(), model, effort, mode, detail });
+const answerFields = {
+  name: selector,
+  message: text().describe('Nonblank answer, 1–100000 characters.'),
+  question_id: taskKey.optional().describe('Question reference. Omit for the oldest pending question.'),
+};
+export const publicAnswerSchema = z.strictObject(answerFields);
 export const answerSchema = z.strictObject({
-  name: memberPath, message: text(), question_id: taskKey.optional(), questionIds: z.array(taskKey).min(1).optional(), detail,
+  ...answerFields, name: answerFields.name.optional(), agent: memberPath.optional(),
+  questionId: taskKey.optional(), questionIds: z.array(taskKey).min(1).optional(), detail,
+}).superRefine((args, ctx) => {
+  if (!args.name?.trim() && !args.agent?.trim()) issue(ctx, 'Provide name.', ['name']);
 });
 export const listSchema = z.strictObject({
-  scope: z.enum(['team', 'agent', 'all']).optional(), name: memberPath.optional(), role, detail,
+  scope: z.enum(['team', 'agent', 'all']).optional(), name: memberPath.optional(), agent: memberPath.optional(), detail,
   state: z.string().min(1).max(64).optional(),
 });
 const waitShape = {
@@ -111,18 +170,22 @@ const waitShape = {
   taskKeys: z.array(taskKey).min(1).max(50).optional(),
   after: z.string().min(1).optional(),
   barrier: z.enum(['any', 'all']).optional(),
-  timeout_seconds: z.number().int().min(0).max(45).optional(),
+  timeout_seconds: z.number().int().min(0).max(MCP_WAIT_SECONDS).optional(),
   detail,
 };
 export const legacyWaitSchema = z.strictObject(waitShape);
-export const waitSchema = z.strictObject({ ...waitShape, followChain: z.boolean().optional() }).superRefine((args, ctx) => {
-  if ((args.names && args.taskKeys) || (args.followChain !== undefined && !args.taskKeys)) {
-    issue(ctx, 'Select either names or taskKeys. followChain applies to taskKeys.');
+const waitName = z.union([memberPath, z.array(memberPath).min(1).max(50)]).optional();
+export const waitSchema = z.strictObject({ ...waitShape, name: waitName, followChain: z.boolean().optional() }).superRefine((args, ctx) => {
+  if ([args.name, args.names, args.taskKeys].filter(value => value !== undefined).length > 1
+      || (args.followChain !== undefined && !args.taskKeys)) {
+    issue(ctx, 'Use one wait selector. followChain applies to task keys.');
   }
-  for (const values of [args.names, args.taskKeys].filter(Boolean)) {
+  for (const values of [waitNames(args), args.taskKeys].filter(Boolean)) {
     if (values.some(value => !value.trim()) || new Set(values).size !== values.length) issue(ctx, 'Wait selectors must be nonempty and unique.');
   }
 });
+
+export const waitNames = args => typeof args.name === 'string' ? [args.name] : args.name ?? args.names;
 export const proxySchema = z.strictObject({
   action: z.enum(['status', 'bind']).optional(),
   target: proxyTarget.optional(),
@@ -137,10 +200,10 @@ function issue(ctx, message, path = []) {
 
 function checkFields(args, ctx, fields, required = []) {
   for (const key of Object.keys(args)) {
-    if (!fields.includes(key)) issue(ctx, `Field ${key} is invalid for this operation.`, [key]);
+    if (!fields.includes(key)) issue(ctx, `Field ${key} is invalid here. Use ${fields.join(', ')}.`, [key]);
   }
   for (const key of required) {
-    if (!Object.hasOwn(args, key)) issue(ctx, `Field ${key} is required for this operation.`, [key]);
+    if (!Object.hasOwn(args, key)) issue(ctx, `Provide ${key}. Use ${fields.join(', ')}.`, [key]);
   }
 }
 
@@ -240,7 +303,7 @@ export const teamSchema = z.strictObject({
 });
 
 const memberSelectors = {
-  name: memberPath.optional(), target: memberPath.optional(),
+  name: memberPath.optional(), agent: memberPath.optional(), target: memberPath.optional(),
   task_key: taskKey.optional(), taskKey: taskKey.optional(),
 };
 const selectorFields = Object.keys(memberSelectors);
@@ -258,7 +321,7 @@ export const currentInspectSchema = z.strictObject({ ...inspectSchema.shape, ...
   checkFields(args, ctx, ['view', 'detail', ...selectorFields, ...fields]);
 });
 export const currentTeamSchema = z.strictObject({
-  ...teamSchema.shape, ...memberSelectors, priority, subtree: z.boolean().optional(),
+  ...teamSchema.shape, ...memberSelectors, priority, subtree: z.boolean().optional(), timeout, timeout_minutes,
   action: z.enum([...teamSchema.shape.action.options, 'priority']),
 }).superRefine((args, ctx) => {
   const { action } = args;
@@ -267,6 +330,9 @@ export const currentTeamSchema = z.strictObject({
     checkFields(args, ctx, ['action', 'detail', ...selectorFields, 'priority', 'subtree'], ['priority']);
     return;
   }
+  if (action === 'adopt') {
+    return checkFields(args, ctx, ['action', 'detail', 'name', ...governance.adopt, 'timeout', 'timeout_minutes']);
+  }
   if (!memberActions.has(action)) {
     for (const problem of teamSchema.safeParse(args).error?.issues ?? []) ctx.addIssue(problem);
     return;
@@ -274,7 +340,7 @@ export const currentTeamSchema = z.strictObject({
   if (!hasMemberSelector(args)) issue(ctx, 'Select a member by name, target, or task key.');
   const fields = action === 'stop' ? [] : governance[action];
   checkFields(args, ctx, ['action', 'detail', ...selectorFields, ...fields,
-    ...(action === 'resume' ? ['model', 'effort'] : [])], action === 'reparent' ? ['parent'] : []);
+    ...(action === 'resume' ? ['model', 'effort', 'timeout', 'timeout_minutes'] : [])], action === 'reparent' ? ['parent'] : []);
 });
 
 export function memberSelection(args) {
@@ -282,8 +348,9 @@ export function memberSelection(args) {
     throw Object.assign(new Error('Conflicting task key aliases.'), { code: 'invalid-arguments' });
   }
   const key = args.task_key ?? args.taskKey;
+  const resolvedName = args.name ?? args.agent;
   return {
-    ...(args.name !== undefined ? { name: args.name } : {}),
+    ...(resolvedName !== undefined ? { name: resolvedName } : {}),
     ...(args.target !== undefined ? { target: args.target } : {}),
     ...(key !== undefined ? { taskKey: key } : {}),
   };
@@ -301,10 +368,22 @@ export function readOnlyCall(name, args = {}) {
   ].map(symbol).includes(name);
 }
 
+const isTurnTimeoutField = field => field === 'timeout' || field === 'timeout_minutes';
+
+function inputIssueMessage(issue) {
+  const field = issue.path.at(-1);
+  if (issue.code === 'custom' || !isTurnTimeoutField(field)) return issue.message;
+
+  const path = issue.path[0] === 'tasks' ? `tasks[${issue.path[1]}].${field}` : field;
+  const hint = field === 'timeout_minutes' ? `Use positive integer minutes for timeout_minutes or set timeout to ${timeoutChoices}.`
+    : `Use ${timeoutChoices} for timeout.`;
+  return `Invalid ${path}. ${hint}`;
+}
+
 export function parseInput(schema, args) {
   const parsed = schema.safeParse(args);
   if (parsed.success) return parsed.data;
-  const message = parsed.error.issues.map(entry => entry.message).join(' ');
+  const message = parsed.error.issues.map(inputIssueMessage).join(' ');
   throw Object.assign(new Error(message), { code: 'invalid-arguments' });
 }
 
@@ -318,11 +397,37 @@ const namedSchemas = new Map(Object.entries({
 }).map(([name, schema]) => [symbol(name), schema]));
 
 export function validateToolArgs(name, args, schema = namedSchemas.get(name)) {
-  if ([symbol('run'), symbol('run_agent'), symbol('create_agent')].includes(name)
-      && [args, ...(Array.isArray(args?.tasks) ? args.tasks : [])].some(item => item?.target === 'dsh')) {
-    throw Object.assign(new Error('The DSH execution target has been retired.'), { code: 'target-retired' });
+  if ([symbol('run'), symbol('run_agent'), symbol('create_agent')].includes(name)) {
+    const items = [args, ...(Array.isArray(args?.tasks) ? args.tasks : [])];
+    if (items.some(item => item?.target === 'dsh' || item?.client === 'dsh')) {
+      throw Object.assign(new Error('DSH is retired. Choose codex-cli, claude-cli, or agy-cli.'), { code: 'target-retired' });
+    }
+    if (schema === managedRunSchema && items.some(item => item && cachedDispatchKeys.some(key => Object.hasOwn(item, key)))) {
+      schema = managedCachedRunSchema;
+    }
+  }
+  if (name === symbol('list') && args && Object.hasOwn(args, 'role')) {
+    const { role: _role, ...input } = args;
+    args = input;
   }
   return schema ? parseInput(schema, args) : args;
+}
+
+export function normalizeForwardedAliases(name, args) {
+  if (name === symbol('answer') || name === symbol('answer_agent')) {
+    const { agent, name: member = agent, questionId, question_id = questionId, ...input } = args;
+    return { ...input, ...(member !== undefined ? { name: member } : {}),
+      ...(question_id !== undefined ? { question_id } : {}) };
+  }
+  if (name === symbol('list') || name === symbol('list_agents')) {
+    const { agent, name: member = agent, ...input } = args;
+    return member === undefined ? input : { ...input, name: member };
+  }
+  if (name === symbol('wait') && args.name !== undefined) {
+    const { name: _name, ...input } = args;
+    return { ...input, names: waitNames(args) };
+  }
+  return args;
 }
 
 const jsonSchemas = new WeakMap();
@@ -338,6 +443,78 @@ export function publicTool(name, description, schema, { readOnly = false, destru
   };
 }
 
+const publicSchemas = {
+  run: ['Dispatch subagents.', publicRunSchema],
+  wait: ['Wait for subagent activity.', z.strictObject({
+    name: waitName.describe('One member name or path, or 1–50 unique names or paths.'),
+    after: waitShape.after.describe('Cursor from an earlier wait.'),
+    barrier: waitShape.barrier.describe('any or all (default).'),
+    timeout_seconds: waitShape.timeout_seconds.describe(`0–${MCP_WAIT_SECONDS} seconds (default ${MCP_WAIT_SECONDS}).`),
+  }), true],
+  answer: ['Answer a subagent question.', publicAnswerSchema],
+  list: ['List team members.', z.strictObject({
+    name: selector.optional(),
+    state: listSchema.shape.state.describe('Exact lifecycle state, 1–64 characters.'),
+  }), true],
+  board: ['Read or post team messages.', z.strictObject({
+    message: boardSchema.shape.message.describe('Post: nonblank message, 1–4000 characters.'),
+    mentions: boardSchema.shape.mentions.describe('Post: up to 100 member names or paths.'),
+    urgent: boardSchema.shape.urgent.describe('Post: true to prioritize delivery.'),
+    limit: boardSchema.shape.limit.describe('Read: 1–100 messages.'),
+    after_seq: boardSchema.shape.after_seq.describe('Read: nonnegative message sequence.'),
+  })],
+  team: ['Manage team members.', z.strictObject({
+    action: z.enum(['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']).describe('stop, kick, merge, reparent, resume, adopt, or priority.'),
+    name: selector.describe('Member name or path. Use auto to adopt a same-project team.'),
+    parent: teamShape.parent.describe('For reparent and adopt, a member name or path, or null for the root.'),
+    keep_children: teamShape.keep_children.describe('kick: true to keep descendants.'),
+    discard_worktree: teamShape.discard_worktree.describe('kick: true to discard the worktree.'),
+    message: teamShape.message.describe('For resume and member adopt, a nonblank task of 1–20000 characters.'),
+    model: model.describe('resume: model ID for the member CLI.'),
+    effort: effort.describe('resume: effort supported by the selected model.'),
+    timeout: timeout.describe(`For resume and adopt, use ${timeoutChoices}. Omit to inherit the saved limit.`),
+    priority: priority.describe('priority: high, normal, or low.'),
+    subtree: z.boolean().optional().describe('priority: true to include descendants.'),
+  })],
+  status: ['Check readiness and capacity.', z.strictObject({}), true],
+  inspect: ['Inspect a subagent.', z.strictObject({
+    name: selector,
+    view: inspectSchema.shape.view.describe('summary (default), messages, changes, or report.'),
+    max_messages: inspectSchema.shape.max_messages.describe('messages: 1–100 messages per node.'),
+    task: inspectSchema.shape.task.describe('changes: 0 for the latest task, positive index for history.'),
+    offset: reportSchema.shape.offset.describe('report: nonnegative UTF-16 offset.'),
+    limit: reportSchema.shape.limit.describe('report: 1–20000 UTF-16 code units.'),
+  }), true],
+};
+
+const currentTool = (name, [description, schema, readOnly]) => ({
+  ...publicTool(name, description, schema, { readOnly }),
+  _meta: { 'futureaide/contract': CURRENT_CONTRACT, 'futureaide/version': SERVER_VERSION },
+});
+export const PUBLIC_TOOL_DEFINITIONS = Object.freeze(PUBLIC_TOOLS.map(name =>
+  currentTool(name, publicSchemas[name.slice('futureaide_'.length)])));
+
+const parentMessage = text().describe('Nonblank message, 1–100000 characters.');
+export const askParentSchema = z.strictObject({ message: parentMessage });
+export const reportParentSchema = z.strictObject({ message: parentMessage,
+  final: z.boolean().optional().describe('True for the final report, false or omitted for progress.'),
+});
+export const managedFeedbackSchema = z.strictObject({
+  kind: feedbackShape.kind.describe('problem or friction.'),
+  message: feedbackShape.message.describe('Nonblank message, 1–1200 characters.'),
+  severity: feedbackShape.severity.describe('low, medium, or high.'),
+});
+export const PARENT_TOOL_DEFINITIONS = Object.freeze([
+  publicTool('ask_parent', 'Ask the parent a question.', askParentSchema),
+  publicTool('report_parent', 'Report to the parent.', reportParentSchema),
+  publicTool('feedback', 'Record plugin feedback.', managedFeedbackSchema),
+]);
+const managedRunTool = currentTool(symbol('run'), [publicSchemas.run[0], managedRunSchema]);
+export const MANAGED_TOOL_DEFINITIONS = Object.freeze([
+  ...PARENT_TOOL_DEFINITIONS,
+  ...PUBLIC_TOOL_DEFINITIONS.map(tool => tool.name === managedRunTool.name ? managedRunTool : tool),
+]);
+
 export function diagnosticTool(name, args) {
   if (name !== symbol('team')) return name;
   if (args.action === 'proxy') return symbol('cli_proxy');
@@ -349,26 +526,23 @@ const upgradeRequired = (version = '2.5') =>
   Object.assign(new Error(`This operation requires a v${version} loopback service.`), { code: 'surface-upgrade-required' });
 
 export function mapLegacyCall(name, args, advertised) {
-  args = validateToolArgs(name, args);
+  args = normalizeForwardedAliases(name, validateToolArgs(name, args));
   const map = (legacyName, input = args) => {
     const name = symbol(legacyName);
     if (!advertised.has(name)) throw upgradeRequired();
     return { name, arguments: input };
   };
   if (name === symbol('run')) {
+    if ([args, ...(args.tasks ?? [])].some(item => item.timeout !== undefined)) throw upgradeRequired('2.7.0');
     if ([args, ...(args.tasks ?? [])].some(item => item.priority !== undefined)) throw upgradeRequired('2.6.1');
     if ([args, ...(args.tasks ?? [])].some(item => item.workdir !== undefined)) throw upgradeRequired('2.5.2');
-    if ([args, ...(args.tasks ?? [])].some(item => item.role_tier !== undefined
-        || ['urgent', 'steer'].includes(item.mode) || item.name?.length > 80)) throw upgradeRequired();
-    if (args.tasks || Object.hasOwn(args, 'message')) return map('run_agent', { mode: 'queue', ...args });
-    const { timeout_minutes, detail, mode, ...reservation } = args;
-    if (timeout_minutes !== undefined || mode !== undefined) throw upgradeRequired();
-    return map('create_agent', { lifetime: 'once', ...reservation });
+    if ([args, ...(args.tasks ?? [])].some(item => ['urgent', 'steer'].includes(item.mode) || item.name?.length > 80)) throw upgradeRequired();
+    return map('run_agent', { mode: 'queue', ...legacyDispatchArgs(args) });
   }
   if (name === symbol('wait')) {
-    if (args.names || args.followChain) throw upgradeRequired();
+    if (waitNames(args) || args.followChain) throw upgradeRequired();
     const { followChain, ...input } = args;
-    return map('wait_agents', input);
+    return map('wait_agents', { timeout_seconds: MCP_WAIT_SECONDS, ...input });
   }
   if (name === symbol('answer')) return map('answer_agent');
   if (name === symbol('list')) return map('list_agents');
@@ -413,17 +587,55 @@ const upgradedSchemas = new Map([
 ]);
 
 export const validateCurrentToolArgs = (name, args) => validateToolArgs(name, args, upgradedSchemas.get(name));
+export const validateManagedToolArgs = (name, args) => name === symbol('run')
+  ? validateToolArgs(name, args, managedRunSchema) : validateCurrentToolArgs(name, args);
+
+function legacyDispatchArgs({ client, target = client, role: itemRole, role_tier: _roleTier, name: itemName, tasks, ...args }) {
+  const effectiveName = itemName?.trim() ? itemName : itemRole?.trim();
+  return {
+    ...args,
+    ...(!tasks && effectiveName !== undefined ? { name: effectiveName } : {}),
+    ...(target === undefined ? {} : { target }),
+    ...(tasks ? { tasks: tasks.map(legacyDispatchArgs) } : {}),
+  };
+}
+
+function semverAtLeast(raw, [maj, min = 0, pat = 0]) {
+  if (typeof raw !== 'string') return false;
+  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(raw.trim());
+  if (!match) return false;
+  const [a, b, c] = [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
+  if (a !== maj) return a > maj;
+  if (b !== min) return b > min;
+  return c >= pat;
+}
+
+function supportsModernContract(definition) {
+  const meta = definition?._meta;
+  if (meta?.['futureaide/contract'] === CURRENT_CONTRACT || semverAtLeast(meta?.['futureaide/contract'], [2, 6, 0])) return true;
+  if (semverAtLeast(meta?.['futureaide/version'], [2, 6, 0])) return true;
+  const props = definition?.inputSchema?.properties;
+  return Boolean(props && Object.hasOwn(props, 'task_key') && Object.hasOwn(props, 'taskKey'));
+}
+
+function supportsV270Timeout(definition) {
+  if (semverAtLeast(definition?._meta?.['futureaide/version'], [2, 7, 0])) return true;
+  return Boolean(definition?.inputSchema?.properties?.timeout);
+}
 
 export function requiresContractDiscovery(name, args = {}) {
   if (requiresDispatchCapabilities(name, args)) return true;
-  if (name === symbol('wait')) return !args.names && !args.taskKeys;
+  if (name === symbol('run')) return [args, ...(args.tasks ?? [])].some(item => item?.client !== undefined || item?.timeout !== undefined);
+  if (name === symbol('wait')) return args.name !== undefined || (!args.names && !args.taskKeys);
+  if ((name === symbol('answer') || name === symbol('list'))
+      && (args.agent !== undefined || args.questionId !== undefined)) return true;
   const baseline = namedSchemas.get(name);
   return upgradedSchemas.has(name) && !baseline.safeParse(args).success;
 }
 
-function toBaselineArgs(name, args) {
+function toBaselineArgs(name, args, properties = {}) {
   const { name: selectedName, target, taskKey: key } = memberSelection(args);
-  const { name: _name, target: _target, taskKey: _key, task_key: _snake, ...rest } = args;
+  const { name: _name, agent: _agent, target: _target, taskKey: _key, task_key: _snake, ...rest } = args;
   if (selectedName && target && selectedName !== target) throw upgradeRequired(CURRENT_CONTRACT);
   const member = selectedName ?? target;
   if (name === symbol('inspect') && args.view === 'report') {
@@ -432,16 +644,29 @@ function toBaselineArgs(name, args) {
   }
   if (name === symbol('team') && args.action === 'merge') {
     if (!member || !key) throw upgradeRequired(CURRENT_CONTRACT);
-    return { ...rest, target: member, taskKey: key };
+    return { ...rest, target: member, [Object.hasOwn(properties, 'task_key') ? 'task_key' : 'taskKey']: key };
   }
-  if (key || !member) throw upgradeRequired(CURRENT_CONTRACT);
-  return { ...rest, [name === symbol('team') ? 'target' : 'name']: member };
+  // Baseline inspect and team advertise receipt fields for report and merge respectively.
+  const keyField = name !== symbol('inspect') && Object.hasOwn(properties, 'task_key') ? 'task_key'
+    : name !== symbol('team') && Object.hasOwn(properties, 'taskKey') ? 'taskKey' : undefined;
+  if (key !== undefined && !keyField || member === undefined && key === undefined) throw upgradeRequired(CURRENT_CONTRACT);
+  const defaultMemberField = name === symbol('team') ? 'target' : 'name';
+  const memberField = Object.hasOwn(properties, defaultMemberField) ? defaultMemberField
+    : ['name', 'target', 'member'].find(field => Object.hasOwn(properties, field)) ?? defaultMemberField;
+  return { ...rest, ...(member !== undefined ? { [memberField]: member } : {}),
+    ...(key !== undefined ? { [keyField]: key } : {}) };
 }
 
 export function forwardCall(name, args, advertised) {
   args = validateCurrentToolArgs(name, args);
+  if (name === symbol('wait_agents')) return { name, arguments: { timeout_seconds: MCP_WAIT_SECONDS, ...args } };
   if (name === symbol('status')) return { name, arguments: args };
-  if (!PUBLIC_TOOLS.includes(name)) return { name, arguments: args };
+  if (!PUBLIC_TOOLS.includes(name)) return { name, arguments: normalizeForwardedAliases(name, args) };
+  const definition = Array.isArray(advertised) ? advertised.find(tool => tool.name === name) : undefined;
+  if (semverAtLeast(definition?._meta?.['futureaide/version'], [2, 7, 0])) {
+    return { name, arguments: normalizeForwardedAliases(name, args) };
+  }
+  args = normalizeForwardedAliases(name, args);
   if (requiresDispatchCapabilities(name, args)) {
     const properties = Array.isArray(advertised)
       ? advertised.find(tool => tool.name === name)?.inputSchema?.properties : undefined;
@@ -456,16 +681,25 @@ export function forwardCall(name, args, advertised) {
     }
   }
   const names = Array.isArray(advertised) ? new Set(advertised.map(tool => tool.name)) : advertised;
-  const definition = Array.isArray(advertised) ? advertised.find(tool => tool.name === name) : undefined;
-  const properties = definition?.inputSchema?.properties;
-  if (name === symbol('wait') && !args.names && !args.taskKeys
-      && definition?._meta?.['futureaide/contract'] !== CURRENT_CONTRACT) {
+  if (name === symbol('wait') && !waitNames(args) && !args.taskKeys && !supportsModernContract(definition)) {
     throw upgradeRequired(CURRENT_CONTRACT);
   }
-  if (upgradedSchemas.has(name) && requiresContractDiscovery(name, args)
-      && !(Object.hasOwn(properties ?? {}, 'task_key') && Object.hasOwn(properties ?? {}, 'taskKey'))) {
-    args = toBaselineArgs(name, args);
+  if (name === symbol('wait')) {
+    if (!names.has(symbol('board'))) return mapLegacyCall(name, args, names);
+    return { name, arguments: { timeout_seconds: MCP_WAIT_SECONDS, ...args } };
   }
-  if (names.has(symbol('board'))) return { name, arguments: args };
-  return mapLegacyCall(name, args, names);
+  if (name === symbol('run')) {
+    if ([args, ...(args.tasks ?? [])].some(item => item.timeout !== undefined) && !supportsV270Timeout(definition)) {
+      throw upgradeRequired('2.7.0');
+    }
+    args = legacyDispatchArgs(args);
+  }
+  if (name === symbol('team') && (args.timeout !== undefined || args.timeout_minutes !== undefined) && !supportsV270Timeout(definition)) {
+    throw upgradeRequired('2.7.0');
+  }
+  if (upgradedSchemas.has(name) && requiresContractDiscovery(name, args) && !supportsModernContract(definition)) {
+    args = toBaselineArgs(name, args, definition?.inputSchema?.properties);
+  }
+  if (!names.has(symbol('board'))) return mapLegacyCall(name, args, names);
+  return { name, arguments: args };
 }

@@ -133,15 +133,15 @@ button{cursor:pointer}
 .ch{display:flex;flex-wrap:wrap;justify-content:center;align-items:flex-start;gap:26px 12px;margin-top:24px;max-width:100%}
 .ch.multi{justify-content:flex-start;padding-left:18px;row-gap:36px}
 .nd{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;text-align:center;border-radius:8px;outline-offset:3px}
-.nd.boss{max-width:min(240px,100%)}
-.nd.boss .tk{--t:42px;--ics:24px}
-.nd.boss .tk .ic{border-radius:6px}
+.nd.owner{max-width:min(240px,100%)}
+.nd.owner .tk{--t:42px;--ics:24px}
+.nd.owner .tk .ic{border-radius:6px}
 .nd.l2{width:96px}
 .nd.l2 .tk{--t:34px;--rw:3px;--ics:20px}
 .nd.l3{width:84px}
 .nd.l3 .tk{--t:28px;--rw:2.5px;--ics:16px}
 .nm{margin-top:5px;max-width:100%;font-size:12px;line-height:1.3;color:var(--ink);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
-.nd.boss .nm{font-size:13px;font-weight:700}
+.nd.owner .nm{font-size:13px;font-weight:700}
 .nd.l3 .nm{font-size:11.5px;color:var(--ink-2)}
 .nd .st{font-size:10.5px;line-height:1.3;color:var(--ink-3)}
 .nd.cn .nm{color:var(--ink-3)}
@@ -340,7 +340,7 @@ function cardHTML(ch, showAll) {
   var aria = (ch.codex ? 'Codex' : 'Claude') + ' 对话：' + ch.label + (ch.closed ? '（已关闭）' : '');
   return '<article class="card" data-chat="' + ch.i + '" aria-label="' + esc(aria) + '">' +
     '<svg class="wires" aria-hidden="true"><path d=""/></svg>' +
-    '<div class="sub root"><div class="nd boss" tabindex="0" role="img" data-chat="' + ch.i + '" aria-label="' + esc(aria) + '">' +
+    '<div class="sub root"><div class="nd owner" tabindex="0" role="img" data-chat="' + ch.i + '" aria-label="' + esc(aria) + '">' +
     '<span class="tk bs"><i class="ic ic-' + ch.fam + '"></i></span><span class="nm">' + esc(ch.label) + '</span>' +
     (ch.closed ? '<span class="st">已关闭</span>' : '') + '</div>' +
     (tops.length ? '<div class="ch">' + tops.map(function (n) { return subHTML(n, showAll); }).join('') + '</div>' : '') + '</div>' +

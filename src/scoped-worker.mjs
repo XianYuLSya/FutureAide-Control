@@ -20,22 +20,39 @@
 // commit) releases the leases and ends the process. A DSH-only installation goes
 // to zero background processes.
 import path from 'node:path';
-import { loadConfig } from './config.mjs';
-import { createScopedAgents } from './scoped-agents.mjs';
-import { HEADLESS_POLL_MS } from './scoped-monitor.mjs';
-import { subscribeCodexRecovery, ensureCodexRecoveryProbe, requestCodexNative } from './codex-ipc.mjs';
-import { scopedManagement } from './mcp-server.mjs';
-import { backgroundBatch, pollSleeping, scanSleeping } from './idle-monitor.mjs';
-import { createDirectoryWatchers, createWakeQueue, ensureSharedMonitor, monitorDirectories, monitorSelfHeld, monitorWaitMs,
-  recordMonitorPid, renewMonitorPid, throttledSignal, waitForCommit, wakeHintName, planMonitorRound, monitorHandoverBinding, MONITOR_LEASE, MONITOR_PROCESS_LEASE,
-  MONITOR_READY_LEASE } from './shared-monitor.mjs';
-import { closeReportService, ensureReportService, isReportServiceListening, reportPort, rosterIdentity } from './report-endpoint.mjs';
-import { processStartTime } from './claude-caller-identity.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { lowerBackgroundProcessPriority, reportMonitorHost, takeMonitorStartup, verifyWin32MonitorHost } from './process-cage.mjs';
+
+const startup = takeMonitorStartup();
+const argv = process.argv.slice(2);
+const [
+  { loadConfig },
+  { createScopedAgents },
+  { HEADLESS_POLL_MS },
+  { subscribeCodexRecovery, ensureCodexRecoveryProbe, requestCodexNative },
+  { scopedManagement },
+  { backgroundBatch, pollSleeping, scanSleeping },
+  { createDirectoryWatchers, createWakeQueue, ensureSharedMonitor, monitorDirectories, monitorSelfHeld, monitorWaitMs,
+    recordMonitorPid, renewMonitorPid, throttledSignal, waitForCommit, wakeHintName, planMonitorRound, monitorHandoverBinding, monitorLaunchBinding,
+    MONITOR_LEASE, MONITOR_PROCESS_LEASE, MONITOR_READY_LEASE },
+  { closeReportService, ensureReportService, isReportServiceListening, reportPort, rosterIdentity },
+  { processStartTime },
+] = await Promise.all([
+  import('./config.mjs'),
+  import('./scoped-agents.mjs'),
+  import('./scoped-monitor.mjs'),
+  import('./codex-ipc.mjs'),
+  import('./mcp-server.mjs'),
+  import('./idle-monitor.mjs'),
+  import('./shared-monitor.mjs'),
+  import('./report-endpoint.mjs'),
+  import('./claude-caller-identity.mjs'),
+]);
 
 const MIN_ROUND_MS = 250;      // never poll faster than this
 const BUSY_WAIT_MS = 1000;     // cadence while something still owes work
 const POLL_SIGNAL_MS = 1000;   // a completed poll may wake the loop at most this often
-const IDLE_WAIT_MS = 5000;     // cadence for a quiet installation: file events carry the rest
+const MAX_IDLE_WAIT_MS = 5000; // file events carry the rest
 const SWEEP_MS = 5000;         // whole-roster sweep ceiling when no file event names a record
 const COMMIT_POLL_MS = 1000;   // slice of the quiet wait that re-reads PRAGMA data_version
 const SWEEP_REQUEST_MS = 1000; // at most one sweep per second from unmapped file events
@@ -44,7 +61,7 @@ const RETAINED_AGENT_BODIES = 128;
 const SLEEP_CACHE_ENTRIES = 256;
 const TRACE_LIMIT_BYTES = 128 * 1024;
 
-const values = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, index, all) => {
+const values = Object.fromEntries(argv.reduce((pairs, value, index, all) => {
   if (index % 2 === 0) pairs.push([value, all[index + 1]]);
   return pairs;
 }, []));
@@ -52,6 +69,19 @@ if (!values['--config'] || !/^monitor-[0-9a-f-]{36}$/.test(values['--lease'] ?? 
 const config = await loadConfig(values['--config'], values['--profile']);
 if ((values['--state'] && values['--state'] !== path.resolve(config.stateDirectory))
   || (values['--root'] && values['--root'] !== path.resolve(config.dshDataRoot))) throw new Error('Monitor configuration identity changed.');
+let admission;
+if (process.platform === 'win32') {
+  admission = await verifyWin32MonitorHost(config);
+  if (!admission.ok) {
+    if (startup) await reportMonitorHost(startup, 'host-restricted', { win32Error: admission.sharedError });
+    process.exit(1);
+  }
+  if (admission.inJob && startup && process.env.FUTUREAIDE_MONITOR_BROKERED !== '1') {
+    await reportMonitorHost(startup, 'host-enclosed');
+    process.exit(1);
+  }
+}
+lowerBackgroundProcessPriority({ cachedOnly: true });
 const hostDirectory = config.managedStateDirectory ?? path.join(path.dirname(config.hostBridgeFile), 'managed-host');
 
 // Hints the next round acts on: a managed-host file event names one record, anything
@@ -93,6 +123,7 @@ subscribeCodexRecovery(event => { service.transportRecovered(event).catch(error 
 let wake, heartbeat, running = true, signalled = false, lastDelivery = 0, identity;
 let reportAttempt, reportReady = false, reportRetryAt = 0, reportProblem;
 let idleSince, lastVersion = store.dataVersion(), rounds = 0, lastSweepAt = 0;
+let idleWaitMs = 0;
 // Measurement aid only: FUTUREAIDE_MONITOR_TRACE=1 prints one line per round so a
 // test or a manual run can count rounds without reading the database.
 let traceBytes = 0;
@@ -131,7 +162,10 @@ async function loadCleanupMonitor() {
 if(config.agentAutoCleanup) await loadCleanupMonitor();
 const deliveries = backgroundBatch(() => pollSleeping(store, agentId => service.poll(agentId),
   (agentId, taskId) => service.wake(agentId, taskId), ownsLease), signal);
-function signal() { if (wake) wake(); else signalled = true; }
+function signal() {
+  idleWaitMs = 0;
+  if (wake) wake(); else signalled = true;
+}
 
 function onFileEvent(directory, filename) {
   const hash = wakeHintName(filename);
@@ -167,11 +201,13 @@ async function waitForWork(timeoutMs, floor) {
   signalled = false;
   trace(`wait= ${outcome.reason}`);
   if (outcome.reason === 'commit') {
+    idleWaitMs = 0;
     if(!cleanup && store.lease('cleanup:reload')?.expires>Date.now()) await loadCleanupMonitor();
     lastVersion = outcome.version;
     hints.commit();
     idleSince = undefined;
   }
+  return outcome.reason;
 }
 
 try {
@@ -183,8 +219,26 @@ try {
     if (configuredPort && configuredPort !== handover.predecessor.port) throw new Error('Monitor handover port changed.');
     config.reportPort = handover.predecessor.port;
   }
+  if (startup) {
+    const roster = monitorLaunchBinding(config, store);
+    if (roster !== startup.roster) throw new Error('Monitor launch roster binding changed.');
+    const deadline = performance.now() + 10000;
+    const initialOwner = store.lease(MONITOR_LEASE);
+    if (initialOwner?.expires > Date.now() && initialOwner.holder !== holder) throw new Error('Another monitor won the holder lease.');
+    if (store.intakeSealed() && initialOwner?.holder !== holder) throw new Error('Monitor holder lease was not granted.');
+    await reportMonitorHost(startup, 'host-ready', { roster });
+    for (;;) {
+      const owner = store.lease(MONITOR_LEASE);
+      if (owner?.expires > Date.now()) {
+        if (owner.holder === holder) break;
+        throw new Error('Another monitor won the holder lease.');
+      }
+      if (store.intakeSealed() || performance.now() >= deadline) throw new Error('Monitor holder lease was not granted.');
+      await delay(25);
+    }
+  }
   if (handoverBinding || config.idleSessionCleanup !== false) {
-    const startedAt = await processStartTime(process.pid);
+    const startedAt = admission?.startTime ?? await processStartTime(process.pid);
     if (startedAt !== null) {
       if (!recordMonitorPid(store, holder, process.pid, startedAt)) throw new Error('Monitor holder lease was lost.');
       identity = startedAt;
@@ -203,21 +257,21 @@ try {
   if (config.teamBoard === true) {
     try {
       const { boardRoutes } = await import('./team-board.mjs');
-      board = boardRoutes(store, { teamConfigPath: config.teamConfigPath });
+      board = boardRoutes(store);
     } catch (error) {
       trace(`board not mounted: ${error?.code ?? error?.message ?? 'unknown'}`);
       process.stderr.write(`[futureaide-monitor] team board not mounted: ${error?.code ?? error?.message ?? 'unknown'}\n`);
     }
   }
   const port = reportPort(config);
-  const reportOptions = { store, port, teamConfigPath: config.teamConfigPath, management: scopedManagement({ service }), ...(board ? { board } : {}),
+  const reportOptions = { store, port, management: scopedManagement({ service }), ...(board ? { board } : {}),
     onCliSubmission: async payload => {
+      if (payload?.agentId) idleWaitMs = 0;
       await service.handleCliSubmission?.(payload);
       if (payload?.agentId && hints.queued(payload.agentId)) signal();
     },
     runtimeDir: config.stateDirectory,
     ...(config.antigravityCallerTokenFile ? { antigravityCallerTokenFile: config.antigravityCallerTokenFile } : {}),
-    managedCliTokenFile: process.env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE,
     canStart: () => ownsLease() && store.leaseHeld(MONITOR_READY_LEASE, holder), log: message => trace(`report: ${message}`) };
   function reportNotReady(code) {
     if (reportProblem === code) return;
@@ -297,7 +351,7 @@ try {
     const releaseAt = service.releaseWakeAt();
     // A hint for a name whose own poll was still running is handed back, so the round
     // after that poll ends acts on it instead of waiting for the next sweep.
-    if (hints.defer(deferred)) { trace(`wake= deferred ${deferred.join(",")}`); signalled = true; }
+    if (hints.defer(deferred)) { trace(`wake= deferred ${deferred.join(",")}`); signal(); }
     const version = store.dataVersion();
     const external = version !== lastVersion;
     if(external && !cleanup && store.lease('cleanup:reload')?.expires>Date.now()) await loadCleanupMonitor();
@@ -327,15 +381,20 @@ try {
     const floor = Math.max(0, MIN_ROUND_MS - (Date.now() - roundStarted));
     const immediate = signalled || external;
     signalled = false;
+    if (immediate || busy) idleWaitMs = 0;
     const busyMs = service.fastPollNames().length ? HEADLESS_POLL_MS : BUSY_WAIT_MS;
-    const waitMs = monitorWaitMs({ busy, busyMs, idleMs: IDLE_WAIT_MS,
+    const backingOff = !busy && releaseAt === undefined;
+    const idleMs = backingOff ? (idleWaitMs || BUSY_WAIT_MS) : MAX_IDLE_WAIT_MS;
+    const waitMs = monitorWaitMs({ busy, busyMs, idleMs,
       // A pending release re-check may shorten this wait, never lengthen it: the round
       // that follows is the roster sweep and the DSH sleeping scan, so it is capped by
       // whichever comes first, the next sweep or the re-check itself.
       sweepInMs: lastSweepAt + SWEEP_MS - Date.now(),
       releaseInMs: releaseAt === undefined ? undefined : releaseAt - Date.now(), floorMs: floor });
     if (immediate) await sleepUntilSignalled(floor);
-    else await waitForWork(waitMs, floor);
+    else if (await waitForWork(waitMs, floor) === 'timeout' && backingOff) {
+      idleWaitMs = Math.min(idleMs * 2, MAX_IDLE_WAIT_MS);
+    }
   }
 } finally {
   running=false;

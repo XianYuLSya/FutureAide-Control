@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
@@ -44,7 +44,15 @@ export async function plainDirectoryPath(root, target) {
 
 export function referencesWorktree(record, tree) {
   return [record.worktreePath, record.workspace, record.callerWorkspace, record.worktreeMerge?.path, record.worktreeMerge?.isolation?.tree]
-    .some(value => typeof value === 'string' && (worktreePathKey(value) === worktreePathKey(tree) || childPath(tree, value)));
+    .some(value => {
+      if (typeof value !== 'string') return false;
+      if (within(tree, value)) return true;
+      try { return within(tree, realpathSync.native(value)); }
+      catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+        throw error;
+      }
+    });
 }
 
 export async function otherProfilesReference(tree, { stateDirectory, rosterPath }) {
@@ -78,18 +86,28 @@ const repositoryOverrides = new Set([
   'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH',
 ]);
 const longPaths = windows ? ['-c', 'core.longpaths=true'] : [];
-export function git(cwd, args, { env = process.env, indexFile, objectDirectory, alternate, input, ...options } = {}) {
+export function git(cwd, args, { env = process.env, indexFile, objectDirectory, alternate, input, beforeRemove, ...options } = {}) {
   const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !repositoryOverrides.has(key.toUpperCase())));
   if (indexFile) childEnv.GIT_INDEX_FILE = indexFile;
   if (objectDirectory) childEnv.GIT_OBJECT_DIRECTORY = objectDirectory;
   if (alternate) childEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = alternate;
-  const result = run('git', ['-C', cwd, ...longPaths, ...args],
-    { windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options, env: childEnv });
-  if (input !== undefined) {
-    result.child.stdin.on('error', () => {}); // Git's exit status carries the failure.
-    result.child.stdin.end(input);
+  const start = () => {
+    const result = run('git', ['-C', cwd, ...longPaths, ...args],
+      { windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options, env: childEnv });
+    if (input !== undefined) {
+      result.child.stdin.on('error', () => {}); // Git's exit status carries the failure.
+      result.child.stdin.end(input);
+    }
+    return result;
+  };
+  // Git for Windows can unregister a tree while leaving a junction behind.
+  if (args[0] === 'worktree' && args[1] === 'remove' && args[2] === '--force') {
+    return assertPlainDiscardTree(path.resolve(cwd, args.at(-1))).then(async () => {
+      await beforeRemove?.();
+      return start();
+    });
   }
-  return result;
+  return start();
 }
 const gitValue = async (cwd, args) => (await git(cwd, args)).stdout.trim();
 export const gitRoot = async cwd => realpath(await gitValue(cwd, ['rev-parse', '--show-toplevel']));
@@ -107,6 +125,23 @@ const exists = filename => lstat(filename, { bigint: true }).catch(error => {
 const present = meta => [String(meta.dev), String(meta.ino)];
 const samePath = (a, b) => worktreePathKey(a) === worktreePathKey(b);
 const append = (root, relative) => path.join(root, ...relative.split('/'));
+
+async function assertPlainDiscardTree(tree) {
+  const linked = () => worktreeError('worktree-unverified', 'The worktree contains a link or reparse point. Remove the link itself, then retry discard.');
+  if (!await plainDirectoryPath(tree, tree)) throw linked();
+  await withWorktreeFilesystem(async fs => {
+    const visit = async directory => {
+      const entries = await readdir(directory, { withFileTypes: true });
+      if (entries.some(entry => !entry.isDirectory() && !entry.isFile())) throw linked();
+      await fs.plain(entries.map(entry => path.join(directory, entry.name)));
+      for (const entry of entries) {
+        if (entry.isDirectory()) await visit(path.join(directory, entry.name));
+      }
+    };
+    await fs.plain([tree]);
+    await visit(tree);
+  });
+}
 
 export function verifyPath(relative) {
   if (relative.includes('\ufffd') || relative.includes('\\') || (windows && relative.includes(':'))
@@ -333,45 +368,58 @@ async function reclaimWorktreeLock(lock) {
   } finally { guard.close(); }
 }
 
-const createQueue = new Map();
-const CREATE_HEARTBEAT_MS = 1000;
-const CREATE_STALE_MS = 5000;
+const worktreeQueue = new Map();
+const WORKTREE_HEARTBEAT_MS = 1000;
+const WORKTREE_STALE_MS = 5000;
+const MAX_WORKTREE_WAIT_MS = 60000;
+const worktreeBusy = () => worktreeError('worktree-busy', 'Another operation holds the repository worktree lock.');
 
-async function queueWorktreeCreation(directory, fn, signal) {
+async function queueWorktreeOperation(directory, fn, signal, deadline) {
   signal?.throwIfAborted();
   const key = worktreePathKey(directory);
-  const previous = createQueue.get(key) ?? Promise.resolve();
+  const previous = worktreeQueue.get(key) ?? Promise.resolve();
   const { promise: finished, resolve } = Promise.withResolvers();
   const tail = previous.then(() => finished);
-  createQueue.set(key, tail);
+  worktreeQueue.set(key, tail);
   const { promise: aborted, reject } = Promise.withResolvers();
   const abort = () => reject(signal.reason);
+  const timer = deadline === undefined ? undefined
+    : setTimeout(() => reject(worktreeBusy()), Math.max(0, deadline - performance.now()));
   signal?.addEventListener('abort', abort, { once: true });
   try {
     await Promise.race([previous, aborted]);
     signal?.throwIfAborted();
+    if (deadline !== undefined && performance.now() >= deadline) throw worktreeBusy();
+    clearTimeout(timer);
     return await fn();
   } finally {
+    clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
     resolve();
-    void tail.then(() => { if (createQueue.get(key) === tail) createQueue.delete(key); });
+    void tail.then(() => { if (worktreeQueue.get(key) === tail) worktreeQueue.delete(key); });
   }
 }
 
-function activeCreationLock(lock) {
-  const meta = lstatSync(lock, { throwIfNoEntry: false });
-  if (!meta?.isFile() || meta.isSymbolicLink() || Date.now() - meta.mtimeMs > CREATE_STALE_MS) return false;
-  const owner = readOwner(readFileSync(lock, 'utf8'));
-  return owner?.operation === 'create' && Number.isSafeInteger(owner.pid) && owner.pid > 0 && Boolean(owner.nonce);
+export async function enqueueRepoWorktreeOp(repoRoot, fn, signal) {
+  return queueWorktreeOperation(await commonDir(repoRoot), fn, signal);
 }
 
-async function takeWorktreeLock(directory, fn, { waitMs, operation, signal }) {
+function activeWorktreeLock(lock) {
+  const meta = lstatSync(lock, { throwIfNoEntry: false });
+  if (!meta) return null;
+  if (!meta.isFile() || meta.isSymbolicLink() || Date.now() - meta.mtimeMs > WORKTREE_STALE_MS) return false;
+  const owner = readOwner(readFileSync(lock, 'utf8'));
+  return ['create', 'merge', 'remove'].includes(owner?.operation)
+    && Number.isSafeInteger(owner.pid) && owner.pid > 0 && Boolean(owner.nonce);
+}
+
+async function takeWorktreeLock(directory, fn, { waitMs, maxDeadline, operation, signal }) {
   signal?.throwIfAborted();
   const lock = path.join(directory, 'futureaide-worktree.lock');
   const nonce = randomUUID();
   const pending = path.join(directory, 'fa-' + nonce);
   const identity = await selfIdentity();
-  let deadline = Date.now() + waitMs;
+  let deadline = Math.min(performance.now() + waitMs, maxDeadline);
   let acquired = false;
   let heartbeat;
   let touching = Promise.resolve();
@@ -380,6 +428,7 @@ async function takeWorktreeLock(directory, fn, { waitMs, operation, signal }) {
   try {
     while (!acquired) {
       signal?.throwIfAborted();
+      if (waitMs > 0 && performance.now() >= maxDeadline) throw worktreeBusy();
       try {
         // A hard link publishes the complete record without replacing another owner.
         await link(pending, lock);
@@ -390,24 +439,27 @@ async function takeWorktreeLock(directory, fn, { waitMs, operation, signal }) {
           if (error.code === 'ENOENT') return true;
           throw error;
         })) continue;
-        let activeCreation = false;
-        if (operation === 'create' && waitMs > 0) {
-          try { activeCreation = activeCreationLock(lock); }
-          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        let active = false;
+        if (waitMs > 0) {
+          try { active = activeWorktreeLock(lock); }
+          catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            continue;
+          }
+          if (active === null) continue; // The holder released between the checks.
         }
-        if (activeCreation) deadline = Date.now() + waitMs;
-        else if (Date.now() >= deadline) throw worktreeError('worktree-busy', 'Another operation holds the repository worktree lock.');
-        await delay(35, undefined, { signal });
+        if (active) deadline = Math.min(performance.now() + waitMs, maxDeadline);
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw worktreeBusy();
+        await delay(Math.min(35, remaining), undefined, { signal });
       }
     }
     signal?.throwIfAborted();
-    if (operation === 'create') {
-      heartbeat = setInterval(() => {
-        const now = new Date();
-        touching = utimes(pending, now, now).catch(() => {});
-      }, CREATE_HEARTBEAT_MS);
-      heartbeat.unref();
-    }
+    heartbeat = setInterval(() => {
+      const now = new Date();
+      touching = utimes(pending, now, now).catch(() => {});
+    }, WORKTREE_HEARTBEAT_MS);
+    heartbeat.unref();
     return await fn(directory);
   } finally {
     clearInterval(heartbeat);
@@ -418,15 +470,25 @@ async function takeWorktreeLock(directory, fn, { waitMs, operation, signal }) {
   }
 }
 
-export async function withWorktreeLock(cwd, fn, { waitMs = 4000, operation, signal } = {}) {
+export async function withWorktreeLock(cwd, fn, { waitMs = 4000, operation = 'remove', signal } = {}) {
+  const maxDeadline = performance.now() + Math.max(waitMs, MAX_WORKTREE_WAIT_MS);
   const directory = await commonDir(cwd);
-  const acquire = () => takeWorktreeLock(directory, fn, { waitMs, operation, signal });
-  return operation === 'create' && waitMs > 0 ? queueWorktreeCreation(directory, acquire, signal) : acquire();
+  const acquire = () => takeWorktreeLock(directory, fn, { waitMs, maxDeadline, operation, signal });
+  return waitMs > 0 ? queueWorktreeOperation(directory, acquire, signal, maxDeadline) : acquire();
+}
+
+async function checkoutLocations(root) {
+  const locations = await gitValue(root, ['rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir']);
+  const [admin, common] = locations.split(/\r?\n/);
+  return { admin: path.resolve(admin), common: path.resolve(common) };
 }
 
 async function checkoutInfo(root) {
-  const locations = await gitValue(root, ['rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir']);
-  const [admin, common] = await Promise.all(locations.split(/\r?\n/).map(location => realpath(location)));
+  const locations = await checkoutLocations(root);
+  const [admin, common] = await Promise.all([locations.admin, locations.common].map(location => realpath(location)));
+  if (!samePath(admin, locations.admin) || !samePath(common, locations.common)) {
+    throw worktreeError('worktree-unverified', 'The Git management directory resolves through a link. Select a plain Git checkout.');
+  }
   const id = async directory => {
     const meta = await lstat(directory, { bigint: true });
     return [String(meta.dev), String(meta.ino)];
@@ -434,39 +496,61 @@ async function checkoutInfo(root) {
   return { root, admin, common, ids: await Promise.all([root, admin, common].map(id)) };
 }
 
-async function registeredParentAnchor({ root, admin, common }, parent) {
+async function linkedRegistration({ root, admin, common }) {
+  if (!samePath(path.dirname(admin), path.join(common, 'worktrees')) || !await plainDirectoryPath(common, admin)) return false;
+  const pointer = path.join(root, '.git');
+  const backlink = path.join(admin, 'gitdir');
+  if (!(await exists(pointer))?.isFile() || !(await exists(backlink))?.isFile()) return false;
+  const back = (await readFile(backlink, 'utf8')).replace(/\r?\n$/, '');
+  return Boolean(back && !/[\r\n]/.test(back) && samePath(path.resolve(admin, back), pointer));
+}
+
+async function registeredParentAnchor({ root, common }, parent) {
   const parentTree = parent?.worktreePath ? parent
-    : parent?.workspaceAnchor && samePath(await gitRoot(parent.workspace), root)
+    : parent?.workspaceAnchor && childPath(path.join(parent.workspaceAnchor, '.work', 'worktrees'), root)
+      && samePath(await gitRoot(parent.workspace), root)
       ? { repoRoot: parent.workspaceAnchor, worktreePath: root } : undefined;
   if (parentTree && samePath(parentTree.worktreePath, root)) {
     const identity = await worktreeIdentity(parentTree);
-    if (!identity.missing && samePath(await commonDir(identity.root), common)
-        && samePath(path.join(common, 'worktrees'), path.dirname(admin))) {
-      const back = (await readFile(path.join(admin, 'gitdir'), 'utf8')).trim();
-      if (back && samePath(path.resolve(admin, back), path.join(root, '.git'))) {
-        return identity.root;
-      }
-    }
+    if (!identity.missing && samePath(await commonDir(identity.root), common)) return identity.root;
   }
 }
 
-export async function inheritedWorktreeAnchor(workspace, parent) {
-  if (!parent || !(parent.worktreePath || parent.workspaceAnchor)) return undefined;
+async function registeredLinkedAnchor(checkout, authority) {
+  const { root, common } = checkout;
+  if (!await linkedRegistration(checkout)) return;
+  const [primary, ...linked] = await worktreePaths(root);
+  // A direct caller in the linked checkout can use its Git administrative root.
+  // A caller selecting another checkout must already have authority over both paths.
+  if (!primary || !linked.some(tree => samePath(root, tree)) || !samePath(path.join(primary, '.git'), common)
+      || (!samePath(authority, root) && !within(authority, primary))
+      || !await plainDirectoryPath(primary, common) || !samePath(await gitRoot(primary), primary)) return;
+  return path.resolve(primary);
+}
+
+export async function inheritedWorktreeAnchor(workspace, parent, directory) {
+  if (!directory && !parent) return;
   const root = await gitRoot(workspace).catch(() => undefined);
-  const parentRoot = await gitRoot(parent.workspace).catch(() => undefined);
-  if (!root || !parentRoot || !samePath(root, parentRoot)) return undefined;
-  return registeredParentAnchor(await checkoutInfo(root), parent);
+  if (!root) return;
+  const checkout = await checkoutInfo(root);
+  const parentRoot = parent && await gitRoot(parent.workspace).catch(() => undefined);
+  if (parentRoot && samePath(root, parentRoot)) {
+    const anchor = await registeredParentAnchor(checkout, parent);
+    if (anchor) return anchor;
+  }
+  const authority = directory?.root ?? root;
+  if (within(authority, root)) return registeredLinkedAnchor(checkout, authority);
 }
 
 async function explicitCheckout(root, directory, parent) {
   if (!within(directory.root, root)) {
-    throw worktreeError('permission-denied', 'The selected Git checkout is outside the direct caller workspace.');
+    throw worktreeError('permission-denied', 'The selected Git checkout is outside the direct caller workspace. Run from its root or ask the parent to dispatch from an authorized checkout.');
   }
   const checkout = await checkoutInfo(root);
   if (within(root, checkout.admin) && within(root, checkout.common)) return { ...checkout, anchor: root };
-  const anchor = await registeredParentAnchor(checkout, parent);
+  const anchor = await registeredParentAnchor(checkout, parent) ?? await registeredLinkedAnchor(checkout, directory.root);
   if (anchor) return { ...checkout, anchor };
-  throw worktreeError('worktree-unverified', 'The Git management directory is outside the selected checkout and has no verified direct parent worktree.');
+  throw worktreeError('worktree-unverified', 'The linked checkout has no verified registration under the authorized Git repository. Run git worktree list from the primary checkout, then select a registered checkout within the caller workspace or dispatch from its root.');
 }
 
 export async function preflightWorktree(cwd, baseSha, { workspaceAnchor, directory, parent } = {}) {
@@ -475,13 +559,24 @@ export async function preflightWorktree(cwd, baseSha, { workspaceAnchor, directo
     throw worktreeError('invalid-workspace', 'The requested workdir is not in an available Git checkout.');
   });
   const callerWorkspace = directory?.source ?? await realpath(cwd);
+  if (parent?.worktreePath || parent?.workdirBinding) {
+    const authority = directory ?? resolveRunDirectory(parent.workspace, '.');
+    if (!samePath(authority.root, parent.workspace)
+        || (!parent.worktreePath && JSON.stringify(authority.rootId) !== JSON.stringify(parent.workdirBinding.sourceId))) {
+      throw worktreeError('worktree-binding-changed', 'The direct caller workspace changed. Restore its original checkout or ask the parent to dispatch from the new workspace.');
+    }
+  }
   if (!within(root, callerWorkspace)) {
     throw worktreeError('invalid-workspace', 'The caller workspace resolves outside the repository.');
   }
   const checkout = directory && await explicitCheckout(root, directory, parent);
   const anchor = checkout?.anchor ?? (workspaceAnchor ? await gitRoot(workspaceAnchor) : root);
-  if (!checkout && !samePath(anchor, root) && (!samePath(await commonDir(anchor), await commonDir(root)) || !await registered(anchor, root))) {
-    throw worktreeError('worktree-unverified', 'The direct parent workspace is outside the managed Git repository.');
+  if (!checkout) {
+    const live = { root, ...await checkoutLocations(root) };
+    const standalone = samePath(anchor, root) && samePath(live.admin, live.common);
+    if (!standalone && (!samePath(await commonDir(anchor), live.common) || !await registered(anchor, root) || !await linkedRegistration(live))) {
+      throw worktreeError('worktree-unverified', 'The direct parent checkout has no verified registration. Run git worktree list from the primary checkout and dispatch from the registered parent workspace.');
+    }
   }
   let base;
   try { base = await commitSha(root, baseSha ?? 'HEAD'); }
@@ -502,7 +597,7 @@ export async function preflightWorktree(cwd, baseSha, { workspaceAnchor, directo
 }
 
 export async function verifyRunDirectory(binding, authority, parent) {
-  const changed = () => worktreeError('worktree-binding-changed', 'The original workdir or Git checkout binding changed.');
+  const changed = () => worktreeError('worktree-binding-changed', 'The original workdir or Git checkout binding changed. Restore the original directory and registration, or dispatch with a new name from an authorized checkout.');
   if (!path.isAbsolute(authority ?? '') || !samePath(authority, binding.authority)
       || (parent?.agentId ?? null) !== binding.parentAgentId) throw changed();
   try {
@@ -534,15 +629,21 @@ export async function createWorktree(cwd, leaf, baseSha, options = {}) {
       throw worktreeError('worktree-exists', 'The new worktree path is already occupied.');
     }
     options.signal?.throwIfAborted();
+    let worktreeRegistration;
     try {
-      await git(anchor, ['worktree', 'add', '--detach', worktreePath, base], { timeout: 60000 });
+      await git(anchor, ['worktree', 'add', '--no-checkout', '--detach', worktreePath, base], { timeout: 60000 });
+      worktreeRegistration = await checkoutInfo(worktreePath);
+      options.signal?.throwIfAborted();
+      await git(worktreePath, ['checkout', '--detach', '--force', base], { timeout: 60000 });
       if (await commitSha(worktreePath, 'HEAD') !== base) throw worktreeError('worktree-base-mismatch', 'The new worktree did not check out the requested base.');
-      const isolated = { repoRoot: anchor, callerWorkspace, worktreePath, worktreeBaseHead: base, workspace: path.join(worktreePath, subdir) };
+      const isolated = { repoRoot: anchor, callerWorkspace, worktreePath, worktreeBaseHead: base,
+        workspace: path.join(worktreePath, subdir), worktreeRegistration };
       const artifacts = windows ? await recordWorktreeStart(worktreePath, base) : undefined;
       if (artifacts) isolated.worktreeArtifacts = artifacts;
       return isolated;
     } catch (error) {
-      if (await registered(anchor, worktreePath)) {
+      if (worktreeRegistration && await registered(anchor, worktreePath)) {
+        await worktreeIdentity({ repoRoot: anchor, worktreePath, worktreeRegistration }, { requireIdentity: true });
         await git(anchor, ['worktree', 'remove', '--force', worktreePath], { timeout: 10000 });
       }
       throw error;
@@ -554,34 +655,86 @@ export function hasWorktreeEvidence(record) {
   return Boolean(record?.worktreePath || record?.unmergedWorktree || record?.worktreeMerge);
 }
 
-export async function registered(root, worktreePath) {
+async function worktreePaths(root) {
   const { stdout } = await git(root, ['worktree', 'list', '--porcelain', '-z']);
-  return stdout.split('\0').some(line => line.startsWith('worktree ')
-    && worktreePathKey(line.slice(9)) === worktreePathKey(worktreePath));
+  return stdout.split('\0').filter(line => line.startsWith('worktree ')).map(line => line.slice(9));
 }
 
-export async function worktreeIdentity(record, { workspace, shared = () => false } = {}) {
+export async function registered(root, worktreePath) {
+  return (await worktreePaths(root)).some(tree => samePath(tree, worktreePath));
+}
+
+const sameRegistration = (saved, live) => typeof saved?.admin === 'string' && typeof saved.common === 'string'
+  && samePath(saved.admin, live.admin) && samePath(saved.common, live.common) && digest(saved.ids) === digest(live.ids);
+
+async function legacyWorktreeMatches(record, tree, locations) {
+  const { callerWorkspace, workspace, worktreeBaseHead: base } = record;
+  const created = Date.parse(record.createdAt);
+  if (!Number.isFinite(created) || !fullSha(base) || !path.isAbsolute(callerWorkspace ?? '')
+      || !path.isAbsolute(workspace ?? '') || !within(locations.root, workspace)) return false;
+
+  // Both directories were created before the original roster row was inserted.
+  const admin = await exists(locations.admin);
+  if (!admin || digest(present(tree)) !== digest(locations.ids[0])
+      || digest(present(admin)) !== digest(locations.ids[1])
+      || [tree, admin].some(meta => meta.birthtimeMs <= 0n || meta.birthtimeMs > BigInt(created))) return false;
+
+  const callerRoot = await gitRoot(callerWorkspace);
+  if (samePath(locations.root, callerRoot) || !await plainDirectoryPath(callerRoot, callerWorkspace)
+      || !samePath(path.resolve(locations.root, path.relative(callerRoot, callerWorkspace)), workspace)
+      || !await plainDirectoryPath(locations.root, workspace)) return false;
+  const caller = await checkoutInfo(callerRoot);
+  if (!samePath(caller.common, locations.common) || (!samePath(caller.admin, caller.common)
+      && (!await registered(callerRoot, callerRoot) || !await linkedRegistration(caller)))) return false;
+  const boundCaller = record.workdirBinding?.checkout;
+  if (boundCaller && (!samePath(boundCaller.root, caller.root) || !sameRegistration(boundCaller, caller))) return false;
+
+  const originalPointers = await withWorktreeFilesystem(async fs => {
+    await fs.plain([locations.root, locations.common, locations.admin, callerWorkspace, workspace]);
+    const files = [path.join(locations.root, '.git'), path.join(locations.admin, 'gitdir'), path.join(locations.admin, 'commondir')];
+    for (const filename of files) {
+      const { fingerprint } = await plainFile(filename, fs);
+      if (BigInt(fingerprint.mtime) / 1000000n > BigInt(created)) return false;
+    }
+    return true;
+  });
+  if (!originalPointers || await commitSha(locations.root, base) !== base.toLowerCase()) return false;
+  return git(locations.root, ['merge-base', '--is-ancestor', base.toLowerCase(), 'HEAD'])
+    .then(() => true, error => { if (error.code === 1) return false; throw error; });
+}
+
+export async function worktreeIdentity(record, { workspace, shared = () => false, requireIdentity = false, expected } = {}) {
   const worktreePath = record.worktreePath && path.resolve(record.worktreePath);
   if (!worktreePath) throw worktreeError('worktree-unverified', 'The roster has no verified worktree path.');
   const anchor = record.repoRoot ?? record.rootWorkspace ?? workspace;
   const root = await gitRoot(anchor);
   // Older rows may anchor the managed directory under the original project subdirectory.
-  const allowed = [...new Set([root, path.resolve(anchor)])].map(base => path.join(base, '.work', 'worktrees'));
-  if (!allowed.some(parent => childPath(parent, worktreePath)) || await shared(worktreePath)) {
+  const allowed = [...new Set([root, path.resolve(anchor)])]
+    .find(base => childPath(path.join(base, '.work', 'worktrees'), worktreePath));
+  if (!allowed || await shared(worktreePath)) {
     throw worktreeError('worktree-unverified', 'The worktree is outside the managed directory or shares another roster reference.');
   }
-  let meta;
-  try { meta = await lstat(worktreePath); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const meta = await exists(worktreePath);
   const inGit = await registered(root, worktreePath);
-  if (!meta && !inGit) return { root, worktreePath, missing: true };
-  if (!meta?.isDirectory() || meta.isSymbolicLink() || !inGit
-      || worktreePathKey(await realpath(worktreePath)) !== worktreePathKey(worktreePath)
-      || worktreePathKey(await gitRoot(worktreePath)) !== worktreePathKey(worktreePath)
-      || worktreePathKey(await commonDir(worktreePath)) !== worktreePathKey(await commonDir(root))) {
+  if (!meta && !inGit && !expected) return { root, worktreePath, missing: true };
+  if (!meta?.isDirectory() || !inGit || !await plainDirectoryPath(allowed, worktreePath)
+      || !samePath(await gitRoot(worktreePath), worktreePath)) {
     throw worktreeError('worktree-unverified', 'The directory and Git registration do not identify the same managed worktree.');
   }
-  return { root, worktreePath, missing: false };
+  const locations = await checkoutInfo(worktreePath);
+  if (!samePath(await commonDir(root), locations.common) || !await linkedRegistration({ root: worktreePath, ...locations })) {
+    throw worktreeError('worktree-unverified', 'The directory and Git registration do not identify the same managed worktree.');
+  }
+  const journal = record.worktreeMerge?.source;
+  const previouslyVerified = typeof journal?.registration?.admin === 'string' && samePath(journal.registration.admin, locations.admin)
+    && digest(journal.rootId) === digest(locations.ids[0]) && digest(journal.registration.adminId) === digest(locations.ids[1]);
+  const verified = Object.hasOwn(record, 'worktreeRegistration')
+    ? sameRegistration(record.worktreeRegistration, locations)
+    : journal ? previouslyVerified : !requireIdentity || await legacyWorktreeMatches(record, meta, locations);
+  if (!verified || (expected && !sameRegistration(expected, locations))) {
+    throw worktreeError('worktree-unverified', 'The original worktree identity cannot be verified. Inspect the registered directory before removing it.');
+  }
+  return { root, worktreePath, missing: false, rootId: locations.ids[0], adminId: locations.ids[1], registration: locations };
 }
 
 export async function inspectWorktree(record, options) {

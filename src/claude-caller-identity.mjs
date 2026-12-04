@@ -123,6 +123,7 @@ async function inspectLiveProcess(pid) {
         const { stdout } = await exec('ps', ['-o', 'ppid=,lstart=', '-p', String(pid)], {
           encoding: 'utf8',
           timeout: PROMPT_TIMEOUT_MS,
+          windowsHide: true,
         });
         const trimmed = stdout.trim();
         const match = /^(\d+)\s+(.+)$/.exec(trimmed);

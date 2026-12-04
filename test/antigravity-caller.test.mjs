@@ -471,10 +471,9 @@ test('Antigravity caller works end-to-end against createScopedAgents status & li
   const metaReq = { params: { _meta: { 'antigravity.google/conversation_id': 'conv-live-001' } } };
   const statusRes = await bridge.callTool('futureaide_status', { detail: true }, metaReq, {});
   const statusBody = JSON.parse(statusRes.content[0].text);
-  assert.equal(statusBody.contextVerified, true);
-  assert.equal(statusBody.returnChannel, 'chat-verified');
-  assert.equal(statusBody.workspace, path.resolve(dir));
-  assert.equal(statusBody.agents, 0);
+  assert.deepEqual(Object.keys(statusBody).sort(), ['backends', 'capacity', 'ready']);
+  assert.ok(Array.isArray(statusBody.backends));
+  assert.equal(typeof statusBody.ready, 'boolean');
 
   const listRes = await bridge.callTool('futureaide_list_agents', {}, metaReq, {});
   assert.equal(listRes.isError, undefined);
@@ -484,6 +483,7 @@ test('Antigravity caller works end-to-end against createScopedAgents status & li
 
 test('installAntigravityPlugin stages plugin.json, mcp_config.json, and skills without touching config.json', async t => {
   const { installAntigravityPlugin } = await import('../scripts/install-plugin.mjs');
+  const { PARENT_TOOLS, PUBLIC_TOOLS } = await import('../src/tool-contract.mjs');
   const dir = await withTempDir(t, 'agy-install-');
   const pluginDir = path.join(dir, 'plugins', 'futureaide-control');
   const cfgPath = path.join(dir, 'config.json');
@@ -500,6 +500,8 @@ test('installAntigravityPlugin stages plugin.json, mcp_config.json, and skills w
   const mcp = JSON.parse(await readFile(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
   assert.equal(mcp.mcpServers.futureaide.args[0], path.join(projectRoot, 'src', 'antigravity-caller-bootstrap.mjs'));
   assert.equal(mcp.mcpServers.futureaide.env.FUTUREAIDE_CONFIG, cfgPath);
+  assert.deepEqual(mcp.mcpServers.futureaide.tools,
+    Object.fromEntries([...PUBLIC_TOOLS, ...PARENT_TOOLS].map(name => [name, { eager: true }])));
   const skill = await readFile(path.join(pluginDir, 'skills', 'futureaide-control', 'SKILL.md'), 'utf8');
   assert.match(skill, /FutureAide Control/);
 });

@@ -55,7 +55,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
  */
 const runner = {
   probeClaudeCli: options => probeClaudeCli({ ...options, findCli: async () => FAKE_CLI,
-    exec: (cli, args, execOptions) => execFileAsync(process.execPath, [cli, ...args], execOptions) }),
+    exec: (cli, args, execOptions) => execFileAsync(process.execPath, [cli, ...args], { windowsHide: true, ...execOptions }) }),
   startClaudeTurn: (input, deps) => startClaudeTurn({ ...input,
     cli: { command: process.execPath, prefixArgs: [FAKE_CLI] } }, deps),
   readClaudeTurn,

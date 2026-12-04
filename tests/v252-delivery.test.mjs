@@ -345,7 +345,8 @@ test('C2 current long report pointer and a legacy pointer read the same exact pa
     const pointer = raw.events.find(event => event.type === 'final').body;
     assert.deepEqual(pointer, { taskKey: key, submissionId: id, tool: 'futureaide_inspect', view: 'report', characters: body.length, pages: 3 });
     const compact = compactCurrentWait(raw).events.find(event => event.type === 'final');
-    assert.equal(compact.submission_ref, id);
+    assert.equal(compact.submission_ref, submissionRef(id));
+    assert.equal(compact.submissionRef, undefined);
     assert.equal(f.row(id).delivery.state, 'pull_ready');
     const legacy = { ...pointer, tool: 'futureaide_read_report' };
     const eof = await scoped.readReport({ taskKey: key, submissionId: id, offset: body.length }, f.extra);
@@ -354,7 +355,10 @@ test('C2 current long report pointer and a legacy pointer read the same exact pa
     assert.equal(f.peer.submissionDebt(record.agentId), 2);
     let rebuilt = '', offset = 0;
     do {
-      const page = await scoped.readReport({ taskKey: legacy.taskKey, submissionId: compact.submission_ref, offset }, f.extra);
+      const page = await scoped.readReport({ taskKey: legacy.taskKey, submissionId: legacy.submissionId, offset }, f.extra);
+      const current = await scoped.inspect({ view: 'report', task_key: key, submission_ref: compact.submission_ref, offset },
+        { ...f.extra, contract: '2.6' });
+      assert.deepEqual([current.text, current.nextOffset], [page.text, page.nextOffset]);
       rebuilt += page.text;
       offset = page.nextOffset;
     } while (offset !== null);

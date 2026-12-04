@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -16,6 +16,7 @@ import { RosterStore, activeManagedRequestId } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { startHttpService } from '../src/claude-report-server.mjs';
 import { runMonitorHandover } from '../src/monitor-handover.mjs';
+import { MONITOR_LEASE } from '../src/shared-monitor.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { allowedCallbackTools, claudeTurnArguments } from '../src/claude-cli-runner.mjs';
 import { buildCodexCliArgs } from '../src/codex-cli-runner.mjs';
@@ -28,6 +29,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const runProcess = promisify(execFile);
 const frozenSha = '98028c7dc33e29fcac36b2a4b17696f9350cd815';
 const publicFrozenSha = '1fc8a8288e51876969a0ef388499e8f15b75da0e';
+const ORPHAN_BASELINE_SKIP = 'Historical v2.4 baseline commit is omitted from stateless orphan public repository';
 const sessionId = '853adcf6-0864-4cad-a235-54fbd71341b1';
 const conversationId = 'v25-offline-owner';
 const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
@@ -40,7 +42,7 @@ const frozenLead = [...frozenBase, ...['run_agent', 'create_agent', 'send_agent'
 const frozenOwner = ['feedback', 'status', 'cli_proxy', 'run_agent', 'create_agent', 'send_agent', 'answer_agent',
   'list_agents', 'wait_agents', 'board_post', 'board_read', 'team', 'read_report', 'agent_changes', 'inspect_agent',
   'cancel_agent', 'delete_agent'].map(name => 'futureaide_' + name);
-const currentLead = [...callbacks, ...publicNames.filter(name => name !== 'futureaide_status')];
+const managedNames = [...callbacks, ...publicNames];
 
 const isolatedEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
   !/^(?:FUTUREAIDE_|DSH_|WORK_WORKFLOW_|ANTIGRAVITY_|AGY_|CLAUDE_|CODEX_|GIT_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|FASWITCH_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_OPTIONS)/i.test(name)));
@@ -61,23 +63,26 @@ async function frozenPackage() {
   return frozen ??= (async () => {
     freezeDirectory = await mkdtemp(path.join(tmpdir(), 'fa-v25-frozen-'));
     const env = sandboxEnv(freezeDirectory);
-    const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: root, env, encoding: 'utf8' }).trim();
-    const prefix = execFileSync('git', ['rev-parse', '--show-prefix'], { cwd: root, env, encoding: 'utf8' }).trim().replace(/\/$/, '');
+    const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: root, env, encoding: 'utf8', windowsHide: true }).trim();
+    const prefix = execFileSync('git', ['rev-parse', '--show-prefix'], { cwd: root, env, encoding: 'utf8', windowsHide: true }).trim().replace(/\/$/, '');
+    if (!prefix && spawnSync('git', ['-C', repo, 'cat-file', '-e', `${publicFrozenSha}^{commit}`], { env, windowsHide: true }).status !== 0) {
+      return null;
+    }
     const targetSha = prefix ? frozenSha : publicFrozenSha;
     const sources = ['/src', '/package.json'].map(item => prefix ? prefix + item : item.slice(1));
     if (process.platform === 'win32') {
       const archive = path.join(freezeDirectory, 'frozen.zip');
       const out = path.join(freezeDirectory, 'tree');
-      execFileSync('git', ['archive', '--format=zip', '--output=' + archive, targetSha, ...sources], { cwd: repo, env });
+      execFileSync('git', ['archive', '--format=zip', '--output=' + archive, targetSha, ...sources], { cwd: repo, env, windowsHide: true });
       execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
         'Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory($env:FA_FIXTURE_ZIP,$env:FA_FIXTURE_TREE,[Text.Encoding]::UTF8)'],
-      { env: { ...env, FA_FIXTURE_ZIP: archive, FA_FIXTURE_TREE: out } });
+      { env: { ...env, FA_FIXTURE_ZIP: archive, FA_FIXTURE_TREE: out }, windowsHide: true });
     } else {
       const archive = path.join(freezeDirectory, 'frozen.tar');
       const out = path.join(freezeDirectory, 'tree');
       await mkdir(out);
-      execFileSync('git', ['archive', '--format=tar', '--output=' + archive, targetSha, ...sources], { cwd: repo, env });
-      execFileSync('tar', ['-xf', archive, '-C', out], { env });
+      execFileSync('git', ['archive', '--format=tar', '--output=' + archive, targetSha, ...sources], { cwd: repo, env, windowsHide: true });
+      execFileSync('tar', ['-xf', archive, '-C', out], { env, windowsHide: true });
     }
     const folder = prefix ? path.join(freezeDirectory, 'tree', prefix) : path.join(freezeDirectory, 'tree');
     await symlink(path.join(root, 'node_modules'), path.join(folder, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
@@ -244,7 +249,7 @@ async function rpc(box, listener, method, params = {}, { surface = 'v2.5', recor
     'x-antigravity-workspace-b64': Buffer.from(box.workspace).toString('base64'), authorization: 'Bearer ' + token,
   } : {};
   return fetch(listener.url, { method: 'POST', headers: { 'content-type': 'application/json',
-    accept: 'application/json, text/event-stream', ...(surface ? { 'x-futureaide-surface': surface } : {}), ...identity, ...headers },
+    accept: 'application/json, text/event-stream', ...(surface ? { 'x-futureaide-surface': surface, 'x-futureaide-contract': '2.6' } : {}), ...identity, ...headers },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal });
 }
 
@@ -282,8 +287,10 @@ test('T01 installed stdio and verified desktop transports expose eight strict to
     const found = await rpc(box, server, 'tools/list', {}, { desktopSource });
     assert.deepEqual((await found.json()).result.tools.map(tool => tool.name), publicNames);
   }
-  const frozenStdio = await stdio(box, 'mcp-server', { folder: older.folder });
-  assert.deepEqual((await list(frozenStdio.client)).filter(name => !callbacks.includes(name)), frozenOwner);
+  if (older) {
+    const frozenStdio = await stdio(box, 'mcp-server', { folder: older.folder });
+    assert.deepEqual((await list(frozenStdio.client)).filter(name => !callbacks.includes(name)), frozenOwner);
+  }
   const before = counts(box.store);
   for (const [name, args, code] of [
     ['futureaide_run', { role: 'builder', extra: 'unknown' }, 'invalid-arguments'],
@@ -301,6 +308,8 @@ test('T01 installed stdio and verified desktop transports expose eight strict to
   const member = box.member('desktop-callback', { target: 'codex-desktop' });
   const childThread = '12e45678-1234-4321-abcd-1234567890aa';
   box.store.saveBackendState(member.agentId, { binding: { sessionId: childThread, owned: true } });
+  // Keep the managed stdio child from spawning a detached monitor for this fixture.
+  assert.equal(box.store.claimLease(MONITOR_LEASE, 'monitor-00000000-0000-4000-8000-000000000001', 60_000), true);
   const privateStdio = await stdio(box, 'mcp-server', { env: { FUTUREAIDE_CODEX_REPORT_SURFACE: 'managed' } });
   assert.deepEqual(await list(privateStdio.client), [...publicNames, ...callbacks]);
   const report = (threadId, message) => privateStdio.client.callTool({
@@ -312,10 +321,15 @@ test('T01 installed stdio and verified desktop transports expose eight strict to
   assert.equal((await report(childThread, 'desktop test progress')).accepted, true);
   assert.equal(box.store.submissions(member.agentId, member.task.taskId)[0].message, 'desktop test progress');
   assert.deepEqual(await list(client), publicNames);
+  if (!older) t.skip(ORPHAN_BASELINE_SKIP);
 });
 
 test('T02 genuine frozen and current bridges negotiate four generations and Claude argv permissions', async t => {
   const older = await frozenPackage();
+  if (!older) {
+    t.skip(ORPHAN_BASELINE_SKIP);
+    return;
+  }
   for (const legacyService of [true, false]) {
     const box = await fixture(t);
     box.store.saveOwner({ ownerId: box.ownerId, source: 'antigravity', conversationId, workspace: box.workspace });
@@ -329,39 +343,39 @@ test('T02 genuine frozen and current bridges negotiate four generations and Clau
         allowedTools: runner.allowedCallbackTools('test_relay', 'lead') });
       const permissions = new Set(argv[argv.indexOf('--allowedTools') + 1].split(','));
       const { client } = await bridge(box, lead, { folder: legacyBridge ? older.folder : root });
-      assert.deepEqual(await list(client), legacyBridge ? frozenLead : currentLead);
+      if (!legacyBridge || legacyService) assert.deepEqual(await list(client), legacyBridge ? frozenLead : managedNames);
       const authorized = (tool, args) => {
         assert.ok(permissions.has('mcp__test_relay__' + tool));
         return call(client, tool, args);
       };
       const [run, wait] = await runOfflineClaudeArgv(box, lead, legacyBridge ? older.folder : root, runner, [
-        { name: legacyBridge ? 'futureaide_run_agent' : 'futureaide_run', arguments: { role: 'builder', message: 'offline dispatch', detail: true } },
+        { name: legacyBridge ? 'futureaide_run_agent' : 'futureaide_run',
+          arguments: { name: legacyBridge ? 'frozen-dispatch' : 'current-dispatch', message: 'offline dispatch' } },
         { name: legacyBridge ? 'futureaide_wait_agents' : 'futureaide_wait', arguments: { taskKeys: [waiting.taskKey], timeout_seconds: 0 } },
       ]);
       assert.ok(run.taskKey, JSON.stringify(run));
       assert.equal(wait.error, undefined, JSON.stringify(wait));
       const review = await bridge(box, reviewer, { folder: legacyBridge ? older.folder : root });
-      assert.deepEqual(await list(review.client), legacyBridge ? frozenReview : currentLead);
+      if (!legacyBridge || legacyService) assert.deepEqual(await list(review.client), legacyBridge ? frozenReview : managedNames);
       if (!legacyBridge && legacyService) {
         assert.equal((await authorized('futureaide_wait', { taskKeys: [waiting.taskKey], followChain: true })).error.code, 'surface-upgrade-required');
         assert.equal((await authorized('futureaide_board', { message: '@waiting', urgent: true })).error.code, 'surface-upgrade-required');
         assert.equal((await authorized('futureaide_team', { action: 'merge', target: waiting.name, taskKey: waiting.taskKey })).error.code, 'surface-upgrade-required');
         const before = counts(box.store);
-        const runArgs = { name: 'old-role-tier', message: 'dispatch', role_tier: 'base' };
-        for (const args of [runArgs, { tasks: [runArgs] }, { role_tier: 'base', tasks: [{ name: 'inherited-tier', message: 'dispatch' }] }]) {
+        const runArgs = { name: 'old-timeout', message: 'dispatch', timeout: 'max' };
+        for (const args of [runArgs, { tasks: [runArgs] }, { timeout: 'max', tasks: [{ name: 'inherited-timeout', message: 'dispatch' }] }]) {
           assert.equal((await authorized('futureaide_run', args)).error.code, 'surface-upgrade-required');
         }
         assert.deepEqual(counts(box.store), before);
-      } else if (!legacyBridge) {
-        assert.ok((await authorized('futureaide_run', { name: 'current-role-tier', message: 'dispatch', role_tier: 'base' })).taskKey);
-        assert.equal(box.store.named(box.ownerId, 'current-role-tier').roleTier, 'base');
       }
     }
     if (!legacyService) {
       const oldList = await rpc(box, report, 'tools/list', {}, { surface: null });
       assert.deepEqual((await oldList.json()).result.tools.map(tool => tool.name), frozenOwner);
       const oldTeam = await rpc(box, report, 'tools/list', {}, { surface: null, record: lead });
-      const team = (await oldTeam.json()).result.tools.find(tool => tool.name === 'futureaide_team');
+      const tools = (await oldTeam.json()).result.tools;
+      assert.deepEqual(tools.map(tool => tool.name), managedNames);
+      const team = tools.find(tool => tool.name === 'futureaide_team');
       assert.ok(team.inputSchema.properties.action.enum.includes('merge'));
       assert.equal(team.inputSchema.properties.taskKey, undefined);
       const absent = counts(box.store);
@@ -395,19 +409,19 @@ test('T02 genuine frozen and current bridges negotiate four generations and Clau
   }
 });
 
-test('T03 real scoped reservations, batch admission and reviewer scout authorization', async t => {
+test('T03 real scoped dispatch and batch admission require explicit names and messages', async t => {
   const box = await fixture(t);
   const server = await box.listener();
   const lead = box.member('leader', { role: 'lead' });
   const review = box.member('reviewer', { role: 'reviewer', parent: lead });
-  const own = await httpCall(box, server, 'futureaide_run', { role: 'builder', detail: true });
-  assert.equal(own.lifetime, 'once');
+  const own = { name: 'existing' };
+  assert.equal((await httpCall(box, server, 'futureaide_run', own)).error.code, 'invalid-arguments');
   assert.equal(box.trace.deliver.length, 0);
   for (const target of targets) {
-    const dispatched = await httpCall(box, server, 'futureaide_run', { role: 'worker', target, message: 'work', detail: true });
+    const dispatched = await httpCall(box, server, 'futureaide_run', { name: `${target}-worker`, target, message: 'work' });
     assert.ok(dispatched.taskKey, JSON.stringify(dispatched));
-    assert.equal(dispatched.target, target);
     const starting = box.store.named(box.ownerId, dispatched.name);
+    assert.equal(starting.target, target);
     await box.service.poll(starting.agentId);
     const agent = box.store.get(starting.agentId);
     const child = await bridge(box, agent);
@@ -427,63 +441,61 @@ test('T03 real scoped reservations, batch admission and reviewer scout authoriza
   assert.ok(queued.taskKey, JSON.stringify(queued));
   assert.equal(box.store.supplements(box.store.named(box.ownerId, own.name).agentId).some(item => item.message === 'queued supplement'), true);
   const leading = { record: lead };
-  const reservation = await httpCall(box, server, 'futureaide_run', { name: 'lead-reserved', role: 'builder', detail: true }, leading);
-  assert.equal(reservation.name, 'lead-reserved');
-  assert.ok((await httpCall(box, server, 'futureaide_run', { name: reservation.name, message: 'start lead reservation', detail: true }, leading)).taskKey);
+  assert.ok((await httpCall(box, server, 'futureaide_run', { name: 'lead-child', message: 'start child' }, leading)).taskKey);
   for (const size of [1, 20]) {
-    const batch = await httpCall(box, server, 'futureaide_run', { role: 'batcher', tasks: Array.from({ length: size }, (_, index) => ({
-      message: 'batch input ' + index, ...(index === 0 ? { target: 'claude-cli' } : {}),
+    const batch = await httpCall(box, server, 'futureaide_run', { tasks: Array.from({ length: size }, (_, index) => ({
+      name: `batch-${size}-${index}`, message: 'batch input ' + index, ...(index === 0 ? { target: 'claude-cli' } : {}),
     })) });
-    assert.equal(batch.agents?.length, size, JSON.stringify(batch));
-    assert.ok(batch.agents.every(item => item.taskKey));
-    assert.equal(new Set(batch.agents.map(item => item.name)).size, size);
+    assert.equal(batch.items?.length, size, JSON.stringify(batch));
+    assert.ok(batch.items.every(item => item.taskKey));
+    assert.equal(new Set(batch.items.map(item => item.name)).size, size);
   }
   const before = counts(box.store);
   const deliveryCount = box.trace.deliver.length;
   const reviewOptions = { record: review };
   for (const args of [
-    { role: 'scout' }, { role: 'scout', message: 'read', proxy: 'direct' },
-    { role: 'scout', target: 'agy-cli', tasks: [{ message: 'read', target: 'codex-cli' }, { message: 'inherit the invalid target' }] },
-    { role: 'scout', tasks: [{ message: 'read' }, { role: 'builder', message: 'edit' }] },
-    { role: 'scout', tasks: Array.from({ length: 21 }, () => ({ message: 'read' })) },
-    { role: 'scout', message: 'top', tasks: [{ message: 'nested' }] },
-    { role: 'scout', message: 'read', worktree: true }, { role: 'scout', message: 'read', baseSha: 'a'.repeat(40) },
+    { name: 'own-child' }, { message: 'work' },
+    { tasks: [{ name: 'first', message: 'work' }, { message: 'missing name' }] },
+    { tasks: [{ name: 'first', message: 'work' }, { name: own.name, message: 'outside subtree' }] },
+    { tasks: Array.from({ length: 21 }, (_, index) => ({ name: `large-${index}`, message: 'work' })) },
+    { message: 'top', tasks: [{ name: 'nested', message: 'nested' }] },
   ]) assert.ok((await httpCall(box, server, 'futureaide_run', args, reviewOptions)).error, JSON.stringify(args));
   assert.equal((await httpCall(box, server, 'futureaide_answer', {
     name: own.name, message: 'duplicate', questionIds: ['same', 'same'],
   })).error.code, 'invalid-question-selector');
   assert.deepEqual(counts(box.store), before);
   assert.equal(box.trace.deliver.length, deliveryCount);
-  const allowed = await httpCall(box, server, 'futureaide_run', { role: 'scout', message: 'read only', detail: true }, reviewOptions);
+  const allowed = await httpCall(box, server, 'futureaide_run', { name: 'own-child', message: 'work', target: 'claude-cli' }, reviewOptions);
   assert.ok(allowed.taskKey, JSON.stringify(allowed));
-  assert.equal(box.trace.create.at(-1).readOnly, true);
-  assert.equal((await httpCall(box, server, 'futureaide_run', { name: allowed.name, role: 'scout', message: 'send to existing scout' }, reviewOptions)).error.code, 'permission-denied');
+  assert.equal(box.store.named(box.ownerId, allowed.name).parentAgentId, review.agentId);
+  assert.ok((await httpCall(box, server, 'futureaide_run', { name: allowed.name, message: 'follow up' }, reviewOptions)).taskKey);
 });
 
-test('T04 board admission, reviewer-only urgent routes and sealed offline writes', async t => {
+test('T04 board admission, urgent subtree routes and sealed offline writes', async t => {
   const box = await fixture(t);
   const lead = box.member('lead', { role: 'lead', target: 'claude-cli' });
   const review = box.member('review', { role: 'reviewer', parent: lead, target: 'claude-cli' });
   const scout = box.member('scout', { role: 'scout', parent: review, scout: true });
   const writer = box.member('writer', { role: 'builder', parent: review });
   box.member('foreign', { owner: 'owner-foreign' });
-  const { client } = await bridge(box, review, { env: { FUTUREAIDE_REPORT_PORT: '1' } });
-  assert.deepEqual(await list(client), [...callbacks, 'futureaide_board']);
+  const { client } = await bridge(box, review);
+  assert.deepEqual(await list(client), managedNames);
   const offline = await call(client, 'futureaide_board_post', { message: '@scout offline', urgent: true });
-  assert.equal(offline.deferred[0].targetAgentId, scout.agentId);
+  assert.deepEqual(offline.deferred, ['lead/review/scout']);
+  assert.equal(box.store.boardRoutes(scout.agentId)[0].authorAgentId, review.agentId);
   const before = counts(box.store);
   for (const [name, args] of [
     ['futureaide_board', { message: '  ' }], ['futureaide_board', { urgent: true }],
     ['futureaide_board', { message: 'test', limit: 1 }], ['futureaide_board', { message: '@foreign' }],
-    ['futureaide_board_post', { message: '@scout @writer mixed', urgent: true }],
+    ['futureaide_board_post', { message: '@scout @lead mixed', urgent: true }],
   ]) assert.ok((await call(client, name, args)).error, JSON.stringify(args));
   assert.deepEqual(counts(box.store), before);
   const server = await box.listener();
   const online = await httpCall(box, server, 'futureaide_board', { message: '@scout online', urgent: true, detail: true }, { record: review });
   assert.equal(online.posted, true, JSON.stringify(online));
-  assert.equal((await httpCall(box, server, 'futureaide_board', { message: '@writer', urgent: true }, { record: review })).error.code, 'permission-denied');
+  assert.equal((await httpCall(box, server, 'futureaide_board', { message: '@writer', urgent: true }, { record: review })).posted, true);
   const frozen = await frozenPackage();
-  const old = await bridge(box, lead, { folder: frozen.folder });
+  const old = frozen ? await bridge(box, lead, { folder: frozen.folder }) : null;
   const dml = installAudit(box.store);
   const boardTriggers = () => box.store.db.prepare(
     "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('team_board_messages','team_board_routes') ORDER BY name",
@@ -493,24 +505,30 @@ test('T04 board admission, reviewer-only urgent routes and sealed offline writes
   assert.equal(boardTriggers().length, originalTriggers.length + 2);
   const sealedCounts = counts(box.store);
   const sealedWrites = dml();
-  assert.equal((await call(old.client, 'futureaide_board_post', { message: 'frozen behind ready seal' })).error.code, 'intake-sealed');
+  if (old) {
+    assert.equal((await call(old.client, 'futureaide_board_post', { message: 'frozen behind ready seal' })).error.code, 'intake-sealed');
+  }
   await server.close();
   assert.equal((await call(client, 'futureaide_board_post', { message: '@scout sealed offline', urgent: true })).error.code, 'intake-sealed');
   assert.deepEqual(counts(box.store), sealedCounts);
-  const legal = await call(old.client, 'report_parent', { message: 'Frozen in-flight report', final: false });
-  assert.ok(legal.submissionId);
-  const frozenOffline = await call(old.client, 'futureaide_board_post', { message: '@scout frozen offline sealed' });
-  assert.ok(frozenOffline.error, JSON.stringify(frozenOffline));
-  assert.deepEqual(counts(box.store), { ...sealedCounts, submissions: sealedCounts.submissions + 1 });
+  if (old) {
+    const legal = await call(old.client, 'report_parent', { message: 'Frozen in-flight report', final: false });
+    assert.ok(legal.submissionId);
+    const frozenOffline = await call(old.client, 'futureaide_board_post', { message: '@scout frozen offline sealed' });
+    assert.ok(frozenOffline.error, JSON.stringify(frozenOffline));
+    assert.deepEqual(counts(box.store), { ...sealedCounts, submissions: sealedCounts.submissions + 1 });
+  }
   for (const table of ['team_board_messages', 'team_board_routes']) {
     assert.deepEqual(dml()[table], sealedWrites[table]);
   }
   box.store.setIntakeSealed(false);
   assert.deepEqual(boardTriggers(), originalTriggers);
-  assert.equal((await call(old.client, 'futureaide_board_post', { message: '@scout frozen offline reopened' })).posted, true);
-  const stale = await bridge(box, writer, { env: { FUTUREAIDE_CALLER_ROLE: 'lead' } });
-  assert.equal((await call(stale.client, 'futureaide_board_post', { message: 'stale role' })).error.code, 'permission-denied');
+  const reopened = await call(client, 'futureaide_board_post', { message: '@scout offline reopened' });
+  assert.equal(reopened.posted, true, JSON.stringify(reopened));
+  const stale = await bridge(box, writer, { env: { FUTUREAIDE_CALLER_OWNER_ID: 'stale-owner' } });
+  assert.equal((await call(stale.client, 'futureaide_board_post', { message: 'stale dispatch' })).error.code, 'permission-denied');
   await assertSealedBoardRestore(t);
+  if (!frozen) t.skip(ORPHAN_BASELINE_SKIP);
 });
 
 async function assertSealedBoardRestore(t) {
@@ -540,7 +558,7 @@ async function assertSealedBoardRestore(t) {
     message: '@valid-archive @blocked-archive @unprepared-archive in flight', detail: true,
   });
   assert.equal(posted.posted, true, JSON.stringify(posted));
-  assert.deepEqual(posted.routed.map(route => route.action), ['deferred', 'deferred', 'deferred']);
+  assert.deepEqual(posted.deferred, ['open-archive-parent/valid-archive', 'closed-archive-parent/blocked-archive', 'unprepared-archive']);
   store.setIntakeSealed(true);
   for (const [name] of archived) store.releaseLease('stub-' + name, 'fixture-admission');
   const pending = store.boardRoutes('stub-valid-archive')[0];
@@ -609,8 +627,8 @@ test('T05 status read-only DML across every table, and proxy, feedback and inspe
   const configBytes = await readFile(box.configFile);
   for (const options of [{}, { surface: null }, { desktopSource: 'claude' }]) {
     const status = await httpCall(box, server, 'futureaide_status', { detail: true }, options);
-    assert.equal(status.toolsLoaded, true, JSON.stringify(status));
-    if (options.desktopSource === 'claude') assert.equal(status.returnChannel, 'unavailable');
+    if (options.surface === null) assert.equal(status.toolsLoaded, true, JSON.stringify(status));
+    else assert.deepEqual(Object.keys(status).sort(), ['backends', 'capacity', 'ready']);
   }
   for (const field of ['proxy', 'feedback', 'target', 'action', 'unknown']) {
     assert.equal((await httpCall(box, server, 'futureaide_status', { [field]: 'anything' })).error.code, 'invalid-arguments');
@@ -661,7 +679,7 @@ test('T05 status read-only DML across every table, and proxy, feedback and inspe
   const nativeHistoryCalls = box.trace.history.length;
   assert.equal((await httpCall(box, server, 'futureaide_inspect', { view: 'changes', name: agent.name })).error, undefined);
   assert.equal(box.trace.history.length, nativeHistoryCalls);
-  assert.equal((await httpCall(box, server, 'futureaide_inspect', { view: 'report', name: agent.name })).error.code, 'invalid-arguments');
+  assert.equal((await httpCall(box, server, 'futureaide_inspect', { view: 'report', name: agent.name })).text, raw);
   const reportKey = { view: 'report', task_key: agent.taskKey, submission_ref: submissionId };
   const first = await httpCall(box, server, 'futureaide_inspect', { ...reportKey, limit: 5 });
   assert.equal(first.nextOffset, 5);
@@ -686,9 +704,9 @@ test('T06 three managed transports deny scope escalation, proxy writes and forge
       const transport = target === 'agy-cli'
         ? await stdio(box, 'antigravity-caller-bootstrap', { env: managedEnv(box, record) })
         : await bridge(box, record);
-      assert.deepEqual(await list(transport.client), record === leaf ? [...callbacks, 'futureaide_board'] : currentLead);
+      assert.deepEqual(await list(transport.client), managedNames);
       const old = await rpc(box, server, 'tools/list', {}, { record, surface: null });
-      assert.deepEqual((await old.json()).result.tools.map(tool => tool.name), record === leaf ? frozenBase : record === review ? frozenReview : frozenLead);
+      assert.deepEqual((await old.json()).result.tools.map(tool => tool.name), managedNames);
       for (const [tool, args] of [
         ['futureaide_team', { action: 'proxy', target, proxy: 'direct' }],
         ['futureaide_cli_proxy', { action: 'bind', target, proxy: 'direct' }],
@@ -698,7 +716,7 @@ test('T06 three managed transports deny scope escalation, proxy writes and forge
       ]) assert.equal((await call(transport.client, tool, args)).error.code, 'permission-denied');
     }
     const cli = options => execFileSync(process.execPath, [path.join(root, 'src', 'cli.mjs'), 'proxy', 'bind', target, 'direct', '--config', box.configFile],
-      { cwd: box.workspace, encoding: 'utf8', env: { ...box.env, FUTUREAIDE_CONFIG: box.configFile, ...managedEnv(box, lead, options) }, stdio: ['ignore', 'pipe', 'pipe'] });
+      { cwd: box.workspace, encoding: 'utf8', env: { ...box.env, FUTUREAIDE_CONFIG: box.configFile, ...managedEnv(box, lead, options) }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     assert.throws(() => cli(), error => /permission-denied/.test(error.stderr));
     assert.throws(() => cli({ FUTUREAIDE_CALLER_OWNER_ID: 'fake-owner' }), error => /permission-denied/.test(error.stderr));
     for (const overrides of [{ 'x-futureaide-roster-id': 'foreign' }, { 'x-futureaide-request-id': 'stale' }, { authorization: 'Bearer stale' }]) {
@@ -710,8 +728,7 @@ test('T06 three managed transports deny scope escalation, proxy writes and forge
     assert.equal(box.trace.deliver.length, writes);
     assert.deepEqual(await readFile(box.configFile), bytes);
   }
-  const codex = buildCodexCliArgs({ readOnly: true });
-  assert.equal(codex[codex.indexOf('--sandbox') + 1], 'read-only');
+  assert.deepEqual(buildCodexCliArgs({ readOnly: true }), buildCodexCliArgs());
 });
 
 async function responseCutoff(box, server, decide) {
@@ -777,7 +794,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
   await outstanding;
   assert.ok(performance.now() - eofStart < 1600, 'stdio EOF must release active waits before transport kill');
   const older = await frozenPackage();
-  for (const oldService of [false, true]) {
+  for (const oldService of (older ? [false, true] : [false])) {
     const cutBox = await fixture(t);
     const source = cutBox.member('source', { role: 'lead', target: 'claude-cli' });
     let proxyCommits = 0;
@@ -807,8 +824,8 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
         return 'after';
       }
     });
-    const candidates = oldService ? [root] : [root, older.folder];
-    if (!oldService) {
+    const candidates = oldService || !older ? [root] : [root, older.folder];
+    if (!oldService && older) {
       for (const script of ['antigravity-caller-bootstrap', 'claude-report-bootstrap']) {
         const bootstrapOptions = { folder: older.folder,
           args: ['--config', cutBox.configFile, ...(script.startsWith('antigravity') ? ['--cold-start'] : [])],
@@ -816,7 +833,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
         const { client: frozenBootstrap } = await stdio(cutBox, script, bootstrapOptions);
         const prior = statusAttempts;
         cutNextStatus = true;
-        assert.equal((await call(frozenBootstrap, 'futureaide_status')).toolsLoaded, true);
+        assert.equal(typeof (await call(frozenBootstrap, 'futureaide_status')).ready, 'boolean');
         assert.equal(statusAttempts, prior + 2);
         const { client: cleanBootstrap } = await stdio(cutBox, script, bootstrapOptions);
         const malformed = await call(cleanBootstrap, 'futureaide_status', { action: 'proxy' });
@@ -826,7 +843,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
     }
     for (const folder of candidates) {
       const { client: managed } = await bridge(cutBox, source, { folder });
-      const variants = folder === older.folder ? ['futureaide_board_post'] : ['futureaide_board', 'futureaide_board_post'];
+      const variants = older && folder === older.folder ? ['futureaide_board_post'] : ['futureaide_board', 'futureaide_board_post'];
       for (const name of variants) {
         const before = counts(cutBox.store).team_board_messages;
         const message = 'commit managed ' + name;
@@ -859,6 +876,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
     }
     t.diagnostic(`${oldService ? 'frozen' : 'current'} service: ${attempts} write RPC attempts, ${proxyCommits} persisted proxy bindings, ${feedbackCount(cutBox.configFile)} feedback rows`);
   }
+  if (!older) t.skip(ORPHAN_BASELINE_SKIP);
 });
 
 test('T08 stop preserves the worktree and member, and old cancel and governance stay scoped', async t => {
@@ -888,22 +906,27 @@ test('T08 stop preserves the worktree and member, and old cancel and governance 
   assert.equal((await httpCall(box, server, 'futureaide_cancel_agent', { name: old.name })).error, undefined);
   assert.equal(box.store.get(old.agentId).task.cancelRequested, true);
   const late = box.member('late-stop');
-  const originalCancel = box.store.requestCancel.bind(box.store);
+  const exec = box.store.db.exec.bind(box.store.db);
   const concurrent = new RosterStore(box.store.location);
+  let advanced = false;
+  const hook = t.mock.method(box.store.db, 'exec', sql => {
+    if (sql === 'BEGIN IMMEDIATE' && !advanced) {
+      const newer = concurrent.get(late.agentId);
+      newer.task.dispatches.push({ requestId: 'new-round', accepted: true, state: 'running' });
+      concurrent.save(newer);
+      advanced = true;
+    }
+    return exec(sql);
+  });
   try {
-    box.store.requestCancel = (candidate, ...options) => {
-      if (candidate.agentId === late.agentId) {
-        const newer = concurrent.get(late.agentId);
-        newer.task.dispatches.push({ requestId: 'new-round', accepted: true, state: 'running' });
-        concurrent.save(newer);
-      }
-      return originalCancel(candidate, ...options);
-    };
     const stale = await httpCall(box, server, 'futureaide_team', { action: 'stop', target: late.name, detail: true });
+    assert.equal(stale.error, undefined, JSON.stringify(stale));
     assert.equal(stale.accepted, false);
-    assert.notEqual(box.store.get(late.agentId).task.cancelRequested, true);
+    const newRound = box.store.get(late.agentId).task;
+    assert.equal(newRound.dispatches.at(-1).requestId, 'new-round');
+    assert.notEqual(newRound.cancelRequested, true);
   } finally {
-    box.store.requestCancel = originalCancel;
+    hook.mock.restore();
     concurrent.close();
   }
   const protectedDelete = await httpCall(box, server, 'futureaide_delete_agent', { name: member.name });
@@ -941,7 +964,7 @@ test('A07 a replacement loopback listener uses the same scoped bearer tokens and
     const response = await rpc(box, replacement, 'tools/list', {}, { record, surface: null,
       headers: { authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200);
-    assert.ok((await response.json()).result.tools.some(tool => tool.name === 'futureaide_run_agent'));
+    assert.ok((await response.json()).result.tools.some(tool => tool.name === (record ? 'futureaide_run' : 'futureaide_run_agent')));
   }
   const bytes = await Promise.all([readFile(box.desktop), readFile(box.managed)]);
   await assert.rejects(startHttpService({ ...options, rosterId: 'foreign-roster' }), { code: 'handover-caller-tokens-unverified' });
@@ -963,16 +986,17 @@ test('A09 each tool generation returns accepted batch keys and individual failur
     const envelope = await response.json();
     assert.notEqual(envelope.result?.isError, true, JSON.stringify(envelope));
     const result = unwrap(envelope.result);
-    const [failed, accepted] = result.agents;
+    const [failed, accepted] = index ? result.agents : result.items;
     assert.equal(failed.name, failedName);
     assert.ok(failed.error?.code);
     assert.equal(failed.taskKey, undefined);
     assert.equal(accepted.name, acceptedName);
     assert.ok(accepted.taskKey);
-    assert.match(accepted.wakeCmd, /^[\w-]+ --conv /);
-    assert.ok(accepted.wakeCmd.includes(accepted.taskKey));
-    assert.ok(result.wakeCmd.includes(accepted.taskKey));
-    assert.deepEqual(result.errors, [{ name: failedName, error: failed.error }]);
+    assert.match(result.wakeCmd, /^futureaide-wait\b/);
+    if (index) {
+      assert.ok(result.wakeCmd.includes(accepted.taskKey));
+      assert.deepEqual(result.errors, [{ name: failedName, error: failed.error }]);
+    }
     assert.equal(box.store.named(box.ownerId, failedName), undefined);
     const row = box.store.named(box.ownerId, acceptedName);
     assert.equal(box.store.resolveTaskKey(box.ownerId, accepted.taskKey).agentId, row.agentId);
@@ -980,17 +1004,18 @@ test('A09 each tool generation returns accepted batch keys and individual failur
     assert.equal(box.trace.deliver.filter(item => item.id === row.agentId).length, 1);
   }
   const reviewer = box.member('reviewer', { role: 'reviewer' });
+  const sibling = box.member('outside', { role: 'lead' });
   const before = counts(box.store);
   const refused = await httpCall(box, listener, 'futureaide_run', { tasks: [
-    { name: 'authorized-first', message: 'read only', role_tier: 'scout', lifetime: 'once', target: 'codex-cli' },
-    { name: 'denied-second', message: 'escalate', role_tier: 'lead', lifetime: 'once', target: 'codex-cli' },
+    { name: 'authorized-first', message: 'work', target: 'codex-cli' },
+    { name: sibling.name, message: 'outside subtree', target: 'codex-cli' },
   ] }, { record: reviewer });
   assert.equal(refused.error.code, 'permission-denied');
   assert.deepEqual(counts(box.store), before);
 });
 
 test('A10 creation rechecks the managed parent identity at the SQLite insert after asynchronous backend discovery', async t => {
-  for (const which of ['remove', 'close', 'task', 'request', 'workspace', 'tier']) {
+  for (const which of ['remove', 'close', 'task', 'request', 'workspace']) {
     await t.test(which, async sub => {
       const entered = Promise.withResolvers();
       const resume = Promise.withResolvers();
@@ -1003,7 +1028,7 @@ test('A10 creation rechecks the managed parent identity at the SQLite insert aft
       } });
       const parent = box.member('leader', { role: 'lead' });
       const listener = await box.listener();
-      const pending = httpCall(box, listener, 'futureaide_run', { name: 'racing-child', target: 'codex-cli' }, { record: parent });
+      const pending = httpCall(box, listener, 'futureaide_run', { name: 'racing-child', target: 'codex-cli', message: 'work' }, { record: parent });
       try {
         await Promise.race([entered.promise, pending.then(result => assert.fail('Creation stopped before its probe: ' + JSON.stringify(result)))]);
         const peer = new RosterStore(box.store.location);
@@ -1019,7 +1044,6 @@ test('A10 creation rechecks the managed parent identity at the SQLite insert aft
             if (which === 'close') current.closed = true;
             if (which === 'request') current.task.dispatches.push({ requestId: 'replacement-request', state: 'running', accepted: true });
             if (which === 'workspace') current.workspace = path.join(box.home, 'relocated');
-            if (which === 'tier') current.roleTier = 'base';
             assert.equal(peer.save(current), true);
           }
         } finally { peer.close(); }
@@ -1034,8 +1058,8 @@ test('A10 creation rechecks the managed parent identity at the SQLite insert aft
   const box = await fixture(t);
   const listener = await box.listener();
   const lead = box.member('positive-lead', { role: 'lead' });
-  const allowed = await httpCall(box, listener, 'futureaide_run', { name: 'allowed-child', target: 'codex-cli' }, { record: lead });
-  assert.equal(allowed.created, true, JSON.stringify(allowed));
+  const allowed = await httpCall(box, listener, 'futureaide_run', { name: 'allowed-child', target: 'codex-cli', message: 'work' }, { record: lead });
+  assert.ok(allowed.taskKey, JSON.stringify(allowed));
   assert.equal(box.store.named(box.ownerId, 'allowed-child').parentAgentId, lead.agentId);
   for (const role of ['reviewer', 'builder']) {
     const actor = box.member(role, { role });
@@ -1085,8 +1109,11 @@ test('A12 unsafe conversation identifiers never reach either generation of wake 
     assert.deepEqual(counts(box.store), before);
     const safe = await httpCall(box, listener, tool, { name: 'safe-wake-' + index, target: 'codex-cli', message: 'safe' }, { surface });
     assert.ok(safe.taskKey);
-    assert.ok(safe.wakeCmd.includes(safe.taskKey));
-    assert.ok(safe.wakeCmd.includes(index === 0 ? '--task-keys' : '--keys'));
+    if (!index) assert.equal(safe.wakeCmd, 'futureaide-wait');
+    else {
+      assert.ok(safe.wakeCmd.includes(safe.taskKey));
+      assert.ok(safe.wakeCmd.includes('--keys'));
+    }
     const historic = await box.service.run({ name: 'historic-wake-' + index, target: 'codex-cli', message: 'compatibility' },
       { [TRUSTED_CALLER]: { source: 'antigravity', conversationId: 'historic%id', workspace: box.workspace } }, { surface });
     assert.ok(historic.taskKey);
@@ -1181,7 +1208,9 @@ async function wakeCli(box) {
               const updates = race.mode === 'conflict' ? 3 : 1;
               for (let generation = 1; generation <= updates; generation++) {
                 const row = peer.submissionWork(race.agentId).find(row => row.id === id);
-                const delivery = { ...row.delivery, state: race.mode === 'sending' ? 'sending' : 'unknown', generation };
+                // The conflict tests fence version changes on an eligible notice.
+                const state = race.mode === 'conflict' ? 'pending' : race.mode;
+                const delivery = { ...row.delivery, state, generation };
                 if (!peer.saveSubmissionDelivery(id, delivery, { expected: row.deliveryVersion })) throw Error('Race setup lost.');
                 event('race-' + race.mode);
               }
@@ -1441,7 +1470,7 @@ test('host CLI wake C4 fences a two-connection delivery race and leaves other no
       assert.equal(raw.error.retryable, true);
       const saved = wakeNotice(box, submission);
       assert.equal(saved.ownerId, mode === 'transfer' ? other.ownerId : owner.ownerId);
-      assert.equal(saved.notice.state, mode === 'transfer' ? 'pending' : 'unknown');
+      assert.equal(saved.notice.state, 'pending');
       assert.equal(saved.mirror.state, 'pending');
       if (mode === 'conflict') {
         assert.equal(saved.notice.generation, 3);
@@ -1453,6 +1482,12 @@ test('host CLI wake C4 fences a two-connection delivery race and leaves other no
       } else {
         expectWakeError(await cli(args), 'task-receipt-unavailable');
       }
+    } else if (mode === 'sending') {
+      assert.equal(raw.status, 0, JSON.stringify(raw.error));
+      assert.deepEqual(raw.out.events, []);
+      const saved = wakeNotice(box, submission);
+      assert.equal(saved.notice.state, 'sending');
+      assert.equal(saved.mirror.state, 'pending');
     } else {
       assert.equal(raw.status, 0, JSON.stringify(raw.error));
       assert.ok(raw.out.events.some(event => event.type === 'final' && event.delivery === 'delivered'));
@@ -1544,7 +1579,7 @@ test('host CLI wake C4 fences a two-connection delivery race and leaves other no
   const server = await box.listener();
   const nativeMcp = await sseResult(await rpc(box, server, 'tools/call', {
     name: 'futureaide_wait', arguments: { taskKeys: [native.taskKey], followChain: true, timeout_seconds: 0, detail: true },
-  }, { desktopSource: 'claude' }));
+  }, { desktopSource: 'claude', headers: { 'x-futureaide-contract': '2.5' } }));
   assert.ok(nativeMcp.events.some(event => event.message === nativeSubmission.body && event.delivery === 'pending'),
     JSON.stringify(nativeMcp));
   assert.deepEqual(wakeNotice(box, nativeSubmission), beforeNative);
@@ -1560,7 +1595,7 @@ test('host CLI wake C4 fences a two-connection delivery race and leaves other no
   try {
     await Promise.race([sending.promise, poll.then(() => assert.fail('The fake native send was never entered.'))]);
     assert.equal(wakeNotice(box, inFlight).notice.state, 'sending');
-    const local = await cli(rawWake(waitingOwner.ownerId, activePush.taskKey));
+    const local = await cli(rawWake(waitingOwner.ownerId, activePush.taskKey, false));
     assert.equal(local.status, 0, JSON.stringify(local.error));
     verifyNotice(box, inFlight);
   } finally {
@@ -1653,7 +1688,7 @@ test('host CLI wake W01 rolls back all returned notices and replays the original
   assert.deepEqual(wakeNotice(box, first), before);
   const competing = wakeNotice(box, second);
   assert.equal(competing.state, 'pending');
-  assert.equal(competing.notice.state, 'unknown');
+  assert.equal(competing.notice.state, 'pending');
   assert.equal(competing.notice.generation, 3);
   assert.equal(competing.mirror, undefined);
   box.store.db.exec('DROP TRIGGER wake_fixture_refuse');
@@ -1903,7 +1938,7 @@ test('host CLI wake W05 compact legacy waits show pending release and resume its
       assert.equal(shown.status, 0);
       assert.equal(shown.out.done, false);
       assert.equal(shown.out.timedOut, barrier === 'all');
-      assert.deepEqual(shown.out.results, [{ name: root.name, role: root.role, taskKey: root.taskKey, state: 'delivery_pending' }]);
+      assert.deepEqual(shown.out.results, [{ name: root.name, taskKey: root.taskKey, state: 'delivery_pending' }]);
       assert.deepEqual(wakeNotice(box, receipt), before);
     }
     const finished = box.store.get(child.agentId);
@@ -1917,4 +1952,56 @@ test('host CLI wake W05 compact legacy waits show pending release and resume its
     assert.deepEqual(new Set(await cli.trace()), new Set(['flushed']));
   }
   t.diagnostic('Claude and Codex compact legacy polls remained unfinished for any/all while the child ran, then the original raw cursor returned the released final.');
+});
+
+test('8c77 CLI wait shows a lead with running helpers or a blocking wait as waiting, never stalled', async t => {
+  const box = await fixture(t);
+  const cli = await wakeCli(box);
+  const { ownerId } = wakeOwner(box);
+  const silence = step => ({ running: true, stalled: true, activity: '⚠ 已静默 400s · ' + step, lastStep: step,
+    tree: { settled: false, running: true, nodes: [{ sessionId: 'sid-stall-lead', parentSessionId: null,
+      name: 'stall-lead', status: 'running', activity: '⚠ 已静默 400s · ' + step, stalled: true }] } });
+  const lead = box.member('stall-lead', { owner: ownerId });
+  const observe = observation => {
+    const current = box.store.get(lead.agentId);
+    current.observation = observation;
+    assert.equal(box.store.save(current), true);
+  };
+  const args = ['wait', '--conv', ownerId, '--task-keys', lead.taskKey, '--timeout', '0'];
+  const compact = async () => {
+    const shown = await cli(args);
+    assert.equal(shown.status, 0, JSON.stringify(shown.error));
+    return shown.out.results.find(row => row.name === 'stall-lead');
+  };
+  const raw = async () => {
+    const shown = await cli([...args, '--raw']);
+    assert.equal(shown.status, 0, JSON.stringify(shown.error));
+    return shown.out.items.find(row => row.name === 'stall-lead');
+  };
+
+  // Control: ordinary silence with no helper is still reported.
+  observe(silence('shell: node --test'));
+  assert.equal((await compact()).stalled, true);
+
+  const helper = box.member('stall-helper', { parent: lead });
+  for (const shown of [await compact(), await raw()]) {
+    assert.equal(shown.state, 'running');
+    assert.equal(shown.stalled, undefined);
+    assert.equal(shown.activity, '等待下属收工');
+  }
+  const tree = (await raw()).tree.nodes[0];
+  assert.equal(tree.stalled, undefined);
+  assert.equal(tree.activity, '等待下属收工');
+
+  const finished = box.store.get(helper.agentId);
+  finished.state = finished.task.state = 'completed';
+  assert.equal(box.store.save(finished), true);
+  observe({ ...silence('shell: futureaide-wait --task-keys "k1" --follow-chain'), waitingInFlight: true });
+  const blocked = await compact();
+  assert.equal(blocked.stalled, undefined);
+  assert.equal(blocked.activity, '等待下属收工');
+  assert.doesNotMatch(JSON.stringify(await raw()), /"stalled":true/);
+
+  observe({ ...silence('shell: futureaide-wait --task-keys "k1" --follow-chain'), waitingInFlight: false });
+  assert.equal((await compact()).stalled, true);
 });

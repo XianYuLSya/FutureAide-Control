@@ -39,6 +39,10 @@ function agyExtra(conversationId, workspace) {
   };
 }
 
+function waitForTaskKeys(service, options, caller) {
+  return service.wait({ raw: true, followChain: true, ...options }, { ...caller, contract: '2.6' });
+}
+
 function managedCliExtra(record) {
   return {
     [TRUSTED_CALLER]: {
@@ -236,11 +240,20 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
   });
   t.after(() => service.close());
 
+  const httpCallbacks = [];
+  let finalPoll;
   const httpStatus = await ensureReportService({
     store: service.store,
     port: 0,
     runtimeDir: config.stateDirectory,
-    onCliSubmission: payload => service.handleCliSubmission(payload),
+    onCliSubmission: async payload => {
+      httpCallbacks.push(payload.kind);
+      await service.handleCliSubmission(payload);
+      if (payload.final) {
+        finalPoll = service.poll(payload.agentId);
+        void finalPoll.catch(() => {});
+      }
+    },
   });
   assert.equal(httpStatus.ready, true);
 
@@ -252,7 +265,7 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
     message: '实现极薄回调桥',
   }, caller);
   assert.equal(dispatched.created, true);
-  assert.equal(dispatched.role, '后端');
+  assert.equal(dispatched.name, '后端1');
 
   const agentRecord = service.store.list()[0];
   await service.poll(agentRecord.agentId);
@@ -264,7 +277,8 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
   assert.equal(Number(captured.callerEnv.FUTUREAIDE_REPORT_PORT), httpStatus.port);
 
   // Start wait BEFORE ask_parent arrives; measure wakeup latency (<50ms).
-  const waitQuestionPromise = service.wait({ taskKeys: [dispatched.taskKey], timeoutSeconds: 10 }, caller);
+  const waitQuestionPromise = waitForTaskKeys(service, { taskKeys: [dispatched.taskKey], timeoutSeconds: 10 }, caller);
+  void waitQuestionPromise.catch(() => {});
   await new Promise(r => setTimeout(r, 15));
   const askStart = performance.now();
   const askReceipt = await submitCliCallback({
@@ -311,11 +325,12 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
   const resumedCapture = harness.capturedConfigs.get(agentRecord.agentId);
 
   // Push final report over HTTP; verify <50ms inline message + preserved body ref + automatic once cleanup + stub!
-  const waitFinalPromise = service.wait({
+  const waitFinalPromise = waitForTaskKeys(service, {
     taskKeys: [dispatched.taskKey],
     after: askWaitResult.nextCursor,
     timeoutSeconds: 10,
   }, caller);
+  void waitFinalPromise.catch(() => {});
   await new Promise(r => setTimeout(r, 15));
   harness.runs.set(agentRecord.agentId, { running: false });
   const reportStart = performance.now();
@@ -332,14 +347,17 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
   });
   const finalWaitResult = await waitFinalPromise;
   const reportElapsedMs = performance.now() - reportStart;
+  t.diagnostic('HTTP ask ' + askElapsedMs.toFixed(2) + ' ms, final wake ' + reportElapsedMs.toFixed(2) + ' ms');
   assert.ok(reportElapsedMs < 50, `expected <50ms final report wakeup, got ${reportElapsedMs.toFixed(2)}ms`);
   const finalEvent = finalWaitResult.events.find(e => e.type === 'final');
   assert.ok(finalEvent);
   assert.equal(finalEvent.message, '已按 3s 超时完成实现并通过自测。');
   assert.equal(finalEvent.delivery, 'delivered');
-  assert.ok(finalEvent.body?.submissionId, 'legacy body reference must remain intact');
+  assert.ok(finalEvent.body?.submissionId, 'raw body reference must remain intact');
+  assert.deepEqual(httpCallbacks, ['ask', 'report'], 'both measured callbacks must use the HTTP listener');
 
-  // Wait briefly for asynchronous once auto-cleanup settlement to finish.
+  // Workspace inspection and once cleanup stay outside the HTTP acknowledgement.
+  await finalPoll;
   await service.flushSettlements();
   assert.equal(service.store.get(agentRecord.agentId), undefined, 'once agent must be auto-removed from agents table after wait delivery');
   const agentScopedDir = path.join(config.stateDirectory, 'scoped', agentRecord.ownerId, agentRecord.agentId);
@@ -367,14 +385,20 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
     port: httpStatus.port, // closed port -> automatic local fallback
   });
   assert.equal(fallbackReceipt.accepted, true);
-  const offlineWait = await service.wait({ taskKeys: [offlineRun.taskKey], timeoutSeconds: 2 }, caller);
-  assert.equal(offlineWait.events[0].message, 'HTTP 未监听时本地直写成功');
+  assert.equal(fallbackReceipt.silent, true);
+  const offlineWait = await waitForTaskKeys(service, { taskKeys: [offlineRun.taskKey], timeoutSeconds: 0 }, caller);
+  assert.deepEqual(offlineWait.events, [], 'progress reports do not interrupt the wait');
+  const offlineReport = await service.inspect({ name: offlineRun.name, view: 'report',
+    submissionId: fallbackReceipt.submissionId }, { ...caller, contract: '2.6' });
+  assert.equal(offlineReport.submissionId, fallbackReceipt.submissionId);
+  assert.equal(offlineReport.text, 'HTTP 未监听时本地直写成功');
 
   // Verify stdio process exits immediately when stdin closes (EOF).
   const child = spawn(process.execPath, [
     bridgeScript, '--codex-cli-reports',
     service.store.location, offlineAgent.agentId, offlineCap.taskId, offlineCap.requestId,
   ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
   const exitPromise = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('bridge process did not exit on stdin EOF')), 3000);
     child.once('exit', code => { clearTimeout(timer); resolve(code); });
@@ -399,8 +423,8 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   t.after(() => service.close());
 
   const caller = agyExtra('conv-barrier', workspace);
-  const r1 = await service.run({ role: '后端', target: 'codex-cli', lifetime: 'persistent', message: '任务A' }, caller);
-  const r2 = await service.run({ role: '后端', target: 'codex-cli', lifetime: 'persistent', message: '任务B' }, caller);
+  const r1 = await service.run({ name: '后端1', target: 'codex-cli', lifetime: 'persistent', message: '任务A' }, caller);
+  const r2 = await service.run({ name: '后端2', target: 'codex-cli', lifetime: 'persistent', message: '任务B' }, caller);
   assert.equal(r1.name, '后端1');
   assert.equal(r2.name, '后端2');
 
@@ -412,18 +436,19 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   const cap2 = harness.capturedConfigs.get(a2.agentId);
 
   let barrierResolved = false;
-  const barrierWait = service.wait({
+  const barrierWait = waitForTaskKeys(service, {
     taskKeys: [r1.taskKey, r2.taskKey],
     barrier: 'all',
     timeoutSeconds: 10,
   }, caller).then(res => { barrierResolved = true; return res; });
+  void barrierWait.catch(() => {});
 
   // Worker 1 finishes first; barrier='all' must keep waiting for Worker 2!
   harness.runs.set(a1.agentId, { running: false });
   service.store.submitParentMessage(a1.agentId, { kind: 'report', message: 'A已完成', final: true }, {
     taskId: cap1.taskId, requestId: cap1.requestId, target: 'codex-cli',
   });
-  service.notifyWait();
+  await service.poll(a1.agentId);
   await new Promise(r => setTimeout(r, 40));
   assert.equal(barrierResolved, false, 'barrier="all" must not wake when only 1 of 2 tasks finished without questions');
 
@@ -443,17 +468,18 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   await service.poll(a2.agentId);
   const cap2Next = harness.capturedConfigs.get(a2.agentId);
 
-  const secondWait = service.wait({
+  const secondWait = waitForTaskKeys(service, {
     taskKeys: [r1.taskKey, r2.taskKey],
     after: broken.nextCursor,
     barrier: 'all',
     timeoutSeconds: 10,
   }, caller);
+  void secondWait.catch(() => {});
   harness.runs.set(a2.agentId, { running: false });
   service.store.submitParentMessage(a2.agentId, { kind: 'report', message: 'B也完成了', final: true }, {
     taskId: cap2Next.taskId, requestId: cap2Next.requestId, target: 'codex-cli',
   });
-  service.notifyWait();
+  await service.poll(a2.agentId);
   const allDone = await secondWait;
   assert.ok(allDone.events.some(e => e.name === '后端2' && e.type === 'final' && e.message === 'B也完成了'));
 });
@@ -487,22 +513,22 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
 
   // Root Team A (Antigravity) spawns team lead `团队长1`
   const bossA = agyExtra('conv-team-a', repoDir);
-  const leadRun = await service.run({ role: '团队长', target: 'codex-cli', lifetime: 'persistent', message: '统筹模块改造' }, bossA);
+  const leadRun = await service.run({ name: '团队长1', target: 'codex-cli', lifetime: 'persistent', message: '统筹模块改造' }, bossA);
   assert.equal(leadRun.name, '团队长1');
   const leadRec = service.store.list().find(r => r.name === '团队长1');
   await service.poll(leadRec.agentId);
 
-  // Headless CLI `团队长1` spawns two children using `FUTUREAIDE_PARENT_AGENT_ID` + auto role numbering + worktree!
+  // Headless CLI `团队长1` spawns two children using `FUTUREAIDE_PARENT_AGENT_ID` and explicitly names each child.
   const leadCaller = managedCliExtra(service.store.get(leadRec.agentId));
   const worker1 = await service.run({
-    role: '后端',
+    name: '后端1',
     target: 'codex-cli',
     lifetime: 'once',
-    workspaceMode: 'worktree',
+    worktree: true,
     message: '负责存储层',
   }, leadCaller);
   const worker2 = await service.run({
-    role: '后端',
+    name: '后端2',
     target: 'codex-cli',
     lifetime: 'persistent',
     message: '负责接口层',
@@ -520,16 +546,16 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
 
   // Separate Root Team B (another conversation) for `scope: 'all'` grouping check.
   const bossB = agyExtra('conv-team-b', repoDir);
-  await service.run({ role: '前端', target: 'codex-cli', lifetime: 'persistent', message: '独立页面微调' }, bossB);
+  await service.run({ name: '前端1', target: 'codex-cli', lifetime: 'persistent', message: '独立页面微调' }, bossB);
 
-  // Scope 1: 'team' (whole hierarchy of Team A + role filter + stale idle filtering)
+  // Scope 1: 'team' (whole hierarchy of Team A, then the managed subtree)
   const teamList = await service.list(bossA, { scope: 'team' });
   assert.equal(teamList.scope, 'team');
   assert.equal(teamList.hasHierarchy, true);
   assert.deepEqual(teamList.items.map(i => i.agentPath).sort(), ['团队长1', '团队长1/后端1', '团队长1/后端2'].sort());
 
-  const roleFiltered = await service.list(bossA, { scope: 'team', role: '后端' });
-  assert.deepEqual(roleFiltered.items.map(i => i.name).sort(), ['后端1', '后端2']);
+  const childList = await service.list(leadCaller, { scope: 'team' });
+  assert.deepEqual(childList.items.map(i => i.name).sort(), ['后端1', '后端2']);
 
   // Scope 2: 'agent' (locate grandchild/child by path `团队长1/后端2`)
   await service.poll(w2Rec.agentId);
@@ -539,7 +565,7 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
   });
   const agentDetailRes = await service.list(bossA, { scope: 'agent', name: '团队长1/后端2' });
   assert.equal(agentDetailRes.agent.name, '后端2');
-  assert.equal(agentDetailRes.agent.role, '后端');
+  assert.equal(agentDetailRes.agent.target, 'codex-cli');
   assert.equal(agentDetailRes.agent.agentPath, '团队长1/后端2');
   assert.equal(agentDetailRes.agent.questions[0].message, '分页默认 20 还是 50？');
 
@@ -562,7 +588,8 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
   service.store.submitParentMessage(w1Rec.agentId, { kind: 'report', message: '存储层完毕', final: true }, {
     taskId: w1Cap.taskId, requestId: w1Cap.requestId, target: 'codex-cli',
   });
-  const w1Wait = await service.wait({ taskKeys: [worker1.taskKey], timeoutSeconds: 5 }, leadCaller);
+  await service.poll(w1Rec.agentId);
+  const w1Wait = await waitForTaskKeys(service, { taskKeys: [worker1.taskKey], timeoutSeconds: 5 }, leadCaller);
   assert.equal(w1Wait.events[0].message, '存储层完毕');
   await service.flushSettlements();
   await assert.rejects(lstat(w1Worktree), { code: 'ENOENT' }, 'worktree directory must be removed on once cleanup');
@@ -726,9 +753,11 @@ test('4. default agentAutoCleanup=true (respecting explicit false), auto GC, CLI
   ], { windowsHide: true });
 
   await new Promise(r => setTimeout(r, 250));
+  harness.runs.set(obsRec.agentId, { running: false });
   cliSvc.store.submitParentMessage(obsRec.agentId, { kind: 'report', message: 'CLI wait 秒醒验证通过', final: true }, {
     taskId: obsCap.taskId, requestId: obsCap.requestId, target: 'codex-cli',
   });
+  await cliSvc.poll(obsRec.agentId);
   const { stdout: waitStdout } = await waiterProc;
   const parsedWait = JSON.parse(waitStdout);
   assert.equal(parsedWait.reason, 'event');

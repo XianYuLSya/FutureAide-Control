@@ -236,16 +236,32 @@ test('inspect lists every input with its own receipt fields, including accepted 
   assert.deepEqual(compactInspect.detail(result).inputs, inputs, 'detail is the unchanged service structure');
 });
 
-test('status keeps every readiness field and drops only the method lists', () => {
+test('status keeps readiness, active backends and capacity', () => {
   const status = { ready: true, contextVerified: true, workspace: 'D:\\project',
+    runningCount: 1, maxRunning: 3, queuedCount: 2,
     backends: { dsh: { ready: true, connected: true },
       'codex-desktop': { ready: true, present: true, methods: ['probe', 'create'], treeProtocol: 1, reportProtocol: 1 } } };
-  assert.deepEqual(compactStatus(status), { ...status,
-    backends: { dsh: { ready: true, connected: true },
-      'codex-desktop': { ready: true, present: true, treeProtocol: 1, reportProtocol: 1 } } });
+  assert.deepEqual(compactStatus(status), { ready: true, backends: ['codex-desktop'],
+    capacity: { runningCount: 1, maxRunning: 3, queuedCount: 2 } });
   assert.deepEqual(compactStatus({ ready: false, contextError: { code: 'calling-context' } }),
-    { ready: false, contextError: { code: 'calling-context' } }, 'a status without backends is unchanged');
+    { ready: false, backends: [], capacity: {} });
   assert.deepEqual(status.backends['codex-desktop'].methods, ['probe', 'create'], 'the input is not mutated');
+});
+
+test('status keeps configured model order and shows the directory of an unavailable backend', () => {
+  const status = { ready: false, maxRunning: 2, backends: {
+    'codex-cli': { ready: false, configuredModels: ['model-b', 'model-a'], defaultModel: 'model-a', models: ['internal-a'] },
+    'claude-cli': { ready: false, configuredModels: [], defaultModel: 'internal-b', models: ['internal-b'] },
+    'agy-cli': { ready: false, configuredModels: ['family'], defaultModel: 'family-variant', models: ['family-variant'] },
+    'codex-desktop': { ready: false, models: ['internal-c'] },
+  } };
+  const expected = { ready: false, backends: [], capacity: { maxRunning: 2 }, modelCatalog: {
+    'codex-cli': { models: ['model-b', 'model-a'], defaultModel: 'model-a' },
+    'claude-cli': { models: [], defaultModel: null },
+    'agy-cli': { models: ['family'], defaultModel: null },
+  } };
+  assert.deepEqual(compactStatus(status), expected);
+  assert.deepEqual(compactStatus.detail(status), expected);
 });
 
 test('list and wait wrap the same compact entry and keep their own receipt fields', () => {

@@ -1,13 +1,12 @@
 import {
-  normalizeRole, normalizeTarget, wait, targetOf, isHeadlessCli, requireWritableTarget, TREE_PROTOCOL,
+  wait, targetOf, isHeadlessCli, requireWritableTarget, TREE_PROTOCOL,
   treeProtocolError, REPORT_PROTOCOL, reportProtocolError, effectiveTrustedCaller, assertMemberPath,
   assertName, stableHost, STATUS_RETRY_DEADLINE_MS, safeError, now, CODEX_READ_REPLY_BUDGET_MS,
   HEADLESS_CLI_TARGETS,
 } from './scoped-projections.mjs';
-import { resolveRoleDefaults } from './team-config-defaults.mjs';
 import path from 'node:path';
 import {
-  defaultFaswitchRoot, resolveCliRoute, buildCliProxyEnv, normalizeProxySpec, redactProxyCredentials,
+  defaultFaswitchRoot, resolveCliRoute, buildCliProxyEnv, normalizeProxySpec, redactProxyCredentials, checkProxyReachable,
 } from './cli-proxy.mjs';
 import { lstat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -27,36 +26,32 @@ import { updateCliRoutes } from './config.mjs';
 export const memberWriteSelector = Symbol('futureaide.member-write-selector');
 export const expectedMemberTurn = Symbol('futureaide.expected-member-turn');
 
+function statusProxyCheck(probe) {
+  const endpoints = new Map();
+  return (url, retry) => {
+    const parsed = URL.parse(url);
+    if (!parsed) return probe(url);
+    const port = parsed.port || { 'https:': 443, 'http:': 80 }[parsed.protocol];
+    const key = `${parsed.hostname}:${port}`;
+    const previous = endpoints.get(key);
+    if (previous && (!retry || !previous.failed)) return previous.result;
+    const current = { failed: false };
+    current.result = Promise.resolve().then(() => probe(url)).then(result => {
+      current.failed = !result.ok;
+      return result;
+    });
+    endpoints.set(key, current);
+    return current.result;
+  };
+}
+
 export function createScopedContext({
-  teamConfigPath, findFaswitchExe, spawnFaswitch, config, checkCliProxy, faswitchWakeTimeoutMs,
+  findFaswitchExe, spawnFaswitch, config, checkCliProxy, faswitchWakeTimeoutMs,
   removeTree, store, beginCodexReports, readParentSubmissions, readCodexReportStatus, backendAdapters,
   backendAdapterLoader, codexOwnerCall, nativeRequest, claudeBind, returnChannel, codexToolsDiagnostics,
   readCodexToolsStatus,
 }) {
   let lastFaswitchWakeAt = 0;
-
-  function applyCallerDefaults({ role, target, model, effort, lifetime } = {}) {
-    const requestedRole = normalizeRole(role, { teamConfigPath });
-    const explicitRole = requestedRole;
-    const defaults = resolveRoleDefaults(explicitRole, { teamConfigPath });
-    if (explicitRole && (explicitRole.toLowerCase() === 'boss' || (defaults.source === 'file' && !defaults.matched))) {
-      throw Object.assign(new Error('This role is not dispatchable in the current team configuration.'), { code: 'invalid-role' });
-    }
-    const effectiveTarget = target !== undefined ? target : defaults.target;
-    const normalizedTarget = normalizeTarget(effectiveTarget);
-    const sameDefaultTarget = normalizedTarget === defaults.target;
-    const autoFilledModel = model === undefined && sameDefaultTarget && Boolean(defaults.model);
-    const autoFilledEffort = effort === undefined && sameDefaultTarget && Boolean(defaults.effort);
-    return {
-      explicitRole,
-      target: effectiveTarget,
-      model: autoFilledModel ? defaults.model : model,
-      effort: autoFilledEffort ? defaults.effort : effort,
-      lifetime: lifetime !== undefined ? lifetime : defaults.lifetime,
-      autoFilledModel,
-      autoFilledEffort,
-    };
-  }
 
   async function defaultFindFaswitchExe(effectiveConfig) {
     const candidates = [
@@ -96,15 +91,16 @@ export function createScopedContext({
     }
   }
 
-  async function resolveManagedCliRoute(target, effectiveConfig = config, extraOpts = {}) {
+  async function resolveManagedCliRoute(target, effectiveConfig = config, extraOpts = {}, statusCheck) {
     const check = extraOpts.checkProxy ?? checkCliProxy;
-    const probeOnce = () => resolveCliRoute({
-      ...extraOpts,
-      target,
-      config: effectiveConfig,
-      requireProxy: effectiveConfig?.requireProxy === true || extraOpts.requireProxy === true,
-      ...(check ? { checkProxy: check } : {}),
-    });
+    const probeOnce = retry => {
+      const checkProxy = statusCheck ? url => statusCheck(url, retry) : check;
+      return resolveCliRoute({
+        ...extraOpts, target, config: effectiveConfig,
+        requireProxy: effectiveConfig?.requireProxy === true || extraOpts.requireProxy === true,
+        ...(checkProxy ? { checkProxy } : {}),
+      });
+    };
     let route = await probeOnce();
     if (!route.ok && effectiveConfig?.autoWakeFaswitch === true
         && ['proxy-unavailable', 'faswitch-proxy-inactive'].includes(route.code)) {
@@ -113,7 +109,7 @@ export function createScopedContext({
         const deadline = Date.now() + faswitchWakeTimeoutMs;
         while (Date.now() < deadline) {
           await wait(200);
-          route = await probeOnce();
+          route = await probeOnce(true);
           if (route.ok) break;
         }
       }
@@ -170,17 +166,15 @@ export function createScopedContext({
     if (await plainDirectoryPath(scopedRoot, directory)) await removeTree(directory, { recursive: true, force: true });
   };
 
-  const adapterDeps = record => {
+  const adapterDeps = (record, statusCheck) => {
     const load = () => store.get(record.agentId) ?? record;
     const target = targetOf(record);
     const buildCallerEnv = (current = load(), requestId = undefined) => {
       const base = {
         FUTUREAIDE_MANAGED_CLI: '1',
         FUTUREAIDE_PARENT_AGENT_ID: current.agentId ?? record.agentId,
-        ...((current.role ?? record.role) ? { FUTUREAIDE_CALLER_ROLE: String(current.role ?? record.role) } : {}),
-        ...((current.readOnlyScout || current.roleTier)
-          ? { FUTUREAIDE_CALLER_ROLE_TIER: current.readOnlyScout ? 'scout' : current.roleTier } : {}),
         ...(current.task?.taskId ? { FUTUREAIDE_PARENT_TASK_ID: current.task.taskId } : {}),
+        ...(current.sessionId ? { FUTUREAIDE_SESSION_ID: current.sessionId } : {}),
         ...(requestId ? { FUTUREAIDE_PARENT_REQUEST_ID: requestId } : {}),
         FUTUREAIDE_CALLER_OWNER_ID: current.ownerId ?? record.ownerId,
         FUTUREAIDE_CALLER_WORKSPACE: current.rootWorkspace ?? current.workspace ?? record.workspace ?? '',
@@ -220,7 +214,7 @@ export function createScopedContext({
       } : {}),
       ...(target === 'claude-cli' ? {
         get config() { return cliConfigForRecord(load()); },
-        resolveRoute: opts => resolveManagedCliRoute('claude-cli', cliConfigForRecord(load()), opts),
+        resolveRoute: opts => resolveManagedCliRoute('claude-cli', cliConfigForRecord(load()), opts, statusCheck),
         readParentSubmissions: () => readParentSubmissions(load()),
         claudeReportConfig: requestId => {
           const current = load();
@@ -242,7 +236,7 @@ export function createScopedContext({
       } : {}),
       ...(target === 'codex-cli' ? {
         get config() { return cliConfigForRecord(load()); },
-        resolveRoute: opts => resolveManagedCliRoute('codex-cli', cliConfigForRecord(load()), opts),
+        resolveRoute: opts => resolveManagedCliRoute('codex-cli', cliConfigForRecord(load()), opts, statusCheck),
         readParentSubmissions: () => readParentSubmissions(load()),
         codexCliReportConfig: requestId => {
           const current = load();
@@ -367,7 +361,7 @@ export function createScopedContext({
       }
       const verified = verifyManagedCaller(store, {
         agentId: caller.callerAgentId, taskId: caller.callerTaskId, requestId: caller.callerRequestId,
-        target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace, role: caller.callerRole,
+        target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace,
       });
       if (caller.rootOwnerId && verified.rootOwnerId !== caller.rootOwnerId) {
         throw Object.assign(new Error('The caller’s team binding changed.'), { code: 'permission-denied' });
@@ -457,10 +451,9 @@ export function createScopedContext({
     if (extra?.contract === '2.6' && effectiveTrustedCaller(extra)?.source === 'managed-cli') {
       const caller = store.get(owner.callerAgentId);
       return Boolean(caller && canManageMember(store, {
-        callerAgentId: caller.agentId, callerRole: caller.role,
-        callerRoleTier: caller.readOnlyScout ? 'scout' : caller.roleTier,
+        callerAgentId: caller.agentId,
         rootOwnerId: resolveTeamRootOwnerId(owner, extra),
-      }, member, { teamConfigPath }));
+      }, member));
     }
     return Boolean(member && (effectiveTrustedCaller(extra)?.source === "managed-cli"
       ? owner.callerAgentId && isDescendant(store, member, owner.callerAgentId)
@@ -637,8 +630,10 @@ export function createScopedContext({
       lifetime: 'once', target: 'codex-desktop', workspace: owner?.workspace ?? config.workspace,
       state: 'probing', createdAt: now(), updatedAt: now(), history: [] };
     const emptyCatalog = { models: [], defaultModel: null };
+    const checkProxy = statusProxyCheck(checkCliProxy ?? checkProxyReachable);
     const probeAdapter = (record, probeOptions) => diagnoseTarget(record.target, { adapters: backendAdapters,
-      ...(backendAdapterLoader ? { adapterLoader: backendAdapterLoader } : {}), record, deps: adapterDeps(record), config, probeOptions });
+      ...(backendAdapterLoader ? { adapterLoader: backendAdapterLoader } : {}),
+      record, deps: adapterDeps(record, checkProxy), config, probeOptions });
     const readCodexStatus = async () => {
       const first = await probeAdapter(codexProbe);
       const remaining = retryDeadline - Date.now();
@@ -727,7 +722,7 @@ export function createScopedContext({
   return {
     agentDirectory, checkHost, backendFor, verifyClaudeCliProxyIfConfigured, canAccessMember,
     queryContext, resolveTeamRootOwnerId, named, managedPath, memberChain, resolveMember, recheckMember, forgetBackend, rootOwnerIdForRecord,
-    removeScopedDirectory, permittedRecords, targetCallerExtraForOwner, applyCallerDefaults, context,
+    removeScopedDirectory, permittedRecords, targetCallerExtraForOwner, context,
     visibleRecords, ensureTargetBackend, withName, resolveManagedCliRoute, cliConfigForRecord,
     entryStatus, entryManageCliProxy,
   };

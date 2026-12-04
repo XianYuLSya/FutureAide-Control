@@ -1,15 +1,15 @@
 {
   "name": "futureaide-control",
-  "version": "2.6.1",
-  "description": "Cross-client headless subagent controller for Antigravity, Codex, and Claude: dispatch codex-cli, claude-cli, and agy-cli fleets by role or name with <50ms callbacks, isolated git worktrees, team board @mentions, proxy locks, and live token billing.",
+  "version": "2.7.1",
+  "description": "Dispatch named headless subagents across Antigravity, Codex, and Claude using codex-cli, claude-cli, and agy-cli. Collect reports, work in isolated Git worktrees, and manage team members.",
   "author": {
     "name": "FutureAide"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "FutureAide Control",
-    "shortDescription": "Dispatch and coordinate headless codex-cli, claude-cli, and agy-cli helpers from Antigravity, Codex, or Claude.",
-    "longDescription": "Dispatch and coordinate named headless helpers across codex-cli, claude-cli, and agy-cli from Antigravity, Codex, or Claude without overriding your existing workflow. Supports role numbering, up to 20 concurrent tasks, isolated Git worktrees with safe merge, fast callback bridging, zero-polling futureaide-wait, Win32 Job Object process containment, shared team board @mentions, proxy enforcement, and token usage reporting. Requires Windows and Node.js 24.14+.",
+    "shortDescription": "Antigravity / Codex / Claude 跨端调度 codex-cli、claude-cli、agy-cli 无头子代理军团。",
+    "longDescription": "在 Antigravity、Codex 和 Claude 中按名字调度无头子代理。支持 Git worktree 隔离与合入、父子问答和报告、等待失败提醒、团队黑板和可配置任务时限。适用于 Windows，需 Node.js 24.14 或更新版本。",
     "developerName": "FutureAide",
     "category": "Productivity",
     "capabilities": [
@@ -17,9 +17,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Dispatch two backend helpers in isolated git worktrees to implement endpoints and unit tests, then merge their changes",
-      "Dispatch a lead helper to coordinate frontend and backend helpers via the shared team board",
-      "Inspect current team status, active proxy routes, and token usage"
+      "派名为 parser 的子代理在独立 worktree 修复解析器，等它提交结果后检查改动",
+      "查看当前团队的进度和待答问题"
     ]
   },
   "mcpServers": "./.mcp.json"

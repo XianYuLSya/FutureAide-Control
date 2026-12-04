@@ -70,6 +70,7 @@ const save = (name, value) => {
   renameSync(target + '.tmp', target);
 };
 if (staged === 'staged') {
+  if (mode === 'wrong-session-result') print(init);
   const answerBySubtype = {
     initialize: {},
     list_models: { models: [{ resolvedModel: 'fixture-model', supportedEffortLevels: ['high'] }] },
@@ -77,15 +78,22 @@ if (staged === 'staged') {
   };
   for await (const line of createInterface({ input: process.stdin })) {
     const request = JSON.parse(line);
-    if (request.type === 'user') break;
+    if (request.type === 'user') {
+      if (mode === 'wrong-session-result') save('input.json', request);
+      break;
+    }
     print({ type: 'control_response', response: {
       request_id: request.request_id, subtype: 'success', response: answerBySubtype[request.request.subtype],
     } });
   }
 }
-print(init);
+if (mode !== 'wrong-session-result') print(init);
 save('cli.json', { pid: process.pid });
-if (mode === 'natural' || mode === 'late-exit') {
+if (mode === 'wrong-session-result') {
+  print({ ...success, session_id: 'other-session', result: 'Unrelated result' });
+  await delay(5400);
+  print(success);
+} else if (mode === 'natural' || mode === 'late-exit') {
   if (answer) print(answer);
   const sentAt = Date.now();
   print(success);
@@ -308,7 +316,12 @@ async function fixture(t, name, mode, timeoutMs) {
   await mkdir(directory);
   await mkdir(env.HOME);
   const { read: readTurn, cancel, error, missingError, ...frames } = hosts[name];
-  const staged = name === 'claude' && (mode === 'hang' || mode === 'hang-no-newline');
+  if (name === 'claude') {
+    const nativeSession = mode === 'wrong-session-result' ? 'native-fixture-session' : sessionId;
+    frames.init = { ...frames.init, session_id: nativeSession };
+    frames.success = { ...frames.success, session_id: nativeSession };
+  }
+  const staged = name === 'claude' && ['hang', 'hang-no-newline', 'wrong-session-result'].includes(mode);
   if (mode === 'hang') {
     report = await reportListener(directory);
     sibling = spawnTracked(process.execPath, ['-e', 'setInterval(() => {}, 1000)', sessionId], { cwd: root, env });
@@ -329,6 +342,16 @@ async function fixture(t, name, mode, timeoutMs) {
     continueStream: () => writeFile(path.join(directory, 'continue.json'), '{}'),
     state: () => readTurn(directory), error, missingError };
 }
+
+test('X01 Claude staged worker waits for its native session result', async t => {
+  const f = await fixture(t, 'claude', 'wrong-session-result', 14000);
+  await assertWorkerExit(f.worker);
+  assert.equal((await f.read('input.json')).session_id, 'native-fixture-session');
+  const state = await f.read('state.json');
+  assert.equal(state.resultText, reportText);
+  assert.equal(state.businessResultSeen, true);
+  assert.equal((await f.state()).state, 'ended');
+});
 
 for (const name of Object.keys(hosts)) {
   test(`X01 ${name} publishes ended after five seconds and reaps the live turn cage`, { timeout: 25000 }, async t => {
@@ -471,7 +494,7 @@ for (const name of Object.keys(hosts)) {
     await assertWorkerExit(f.worker);
     const state = await f.read('state.json');
     assert.equal(state.state, 'failed');
-    assert.equal(state.error.code, 'turn-timeout');
+    assert.equal(state.error.code, name === 'agy' ? 'agy-cli-turn-failed' : 'turn-timeout');
     assert.ok(Date.parse(state.endedAt) - Date.parse(state.startedAt) < 5000);
     assert.ok(!isProcessAlive(state.pid));
   });

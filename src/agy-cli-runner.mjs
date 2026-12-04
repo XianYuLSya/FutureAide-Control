@@ -1,3 +1,4 @@
+import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 // Headless Google Antigravity CLI (`agy -p ... --output-format stream-json`) runner utilities.
 //
 // Runs one detached worker per turn inside the agent's private request directory with:
@@ -14,12 +15,17 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { buildCliProxyEnv, redactProxyCredentials, resolveCliRoute } from './cli-proxy.mjs';
+import { buildCliProxyEnv, publicRouteSummary, redactProxyCredentials, resolveCliRoute } from './cli-proxy.mjs';
 import { previousTurnActivity, quotaTurnError } from './codex-cli-runner.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
+import * as processCage from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { confirmTurnCage } from './worker-exit-grace.mjs';
+import { agyWireModel } from './model-selection.mjs';
+import {
+  ANONYMOUS_WAIT_ID, addInFlightWait, clearInFlightWaits, isWaitInvocation, removeInFlightWait,
+} from './wait-invocation.mjs';
 
 export { confirmTurnCage };
 
@@ -27,7 +33,7 @@ const execFileAsync = promisify(execFile);
 
 export const AGY_CLI_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const AGY_MODEL_TIER_SUFFIX = /-(low|medium|high|xhigh|max)$/i;
-export const DEFAULT_TURN_TIMEOUT_MS = 25 * 60 * 1000;
+export const DEFAULT_TURN_TIMEOUT_MS = resolveTurnTimeoutMs();
 export const MAX_MESSAGE_TEXT = 8000;
 export const MAX_LAST_STEP_CHARS = 50;
 export const MAX_STORED_MESSAGES = 400;
@@ -145,17 +151,7 @@ export function normalizeCliSpec(cli) {
   return undefined;
 }
 
-export function resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config } = {}) {
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) return Math.max(1, Math.round(timeoutMs));
-  if (Number.isFinite(timeoutMinutes) && timeoutMinutes > 0) return Math.max(1, Math.round(timeoutMinutes * 60 * 1000));
-  if (Number.isFinite(config?.turnTimeoutMs) && config.turnTimeoutMs > 0) {
-    return Math.max(1, Math.round(config.turnTimeoutMs));
-  }
-  if (Number.isFinite(config?.turnTimeoutMinutes) && config.turnTimeoutMinutes > 0) {
-    return Math.max(1, Math.round(config.turnTimeoutMinutes * 60 * 1000));
-  }
-  return DEFAULT_TURN_TIMEOUT_MS;
-}
+export { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 
 function toNonNegInt(value, fallback = 0) {
   const num = Number(value);
@@ -326,22 +322,25 @@ export async function readAgyCliModels({
   read = readFile,
   settingsPath = path.join(homedir(), '.gemini', 'antigravity-cli', 'settings.json'),
   extraModels = [],
+  discoveredModels = [],
   liveDiscovery = false,
   timeoutMs = 8000,
 } = {}) {
   let defaultModel = 'gemini-4-neon-high';
+  let defaultModelExplicit = false;
   let defaultEffort = 'high';
   try {
     const rawSettings = JSON.parse(await read(settingsPath, 'utf8'));
     if (typeof rawSettings?.model === 'string' && rawSettings.model.trim()) {
       defaultModel = rawSettings.model.trim();
+      defaultModelExplicit = true;
     }
     if (typeof rawSettings?.effort === 'string' && rawSettings.effort.trim()) {
       defaultEffort = rawSettings.effort.trim().toLowerCase();
     }
   } catch { /* optional settings.json */ }
 
-  let discovered = [];
+  let discovered = discoveredModels;
   if (liveDiscovery && cli) {
     const spec = normalizeCliSpec(cli);
     if (spec) {
@@ -385,6 +384,8 @@ export async function readAgyCliModels({
   return {
     groups: [{ id: 'antigravity', models: merged }],
     routableProviders: ['antigravity'],
+    agyCatalog: true,
+    defaultModelExplicit,
     default: {
       provider: 'antigravity',
       model: effectiveDefault,
@@ -425,7 +426,13 @@ export async function probeAgyCli({
   exec = execFileAsync,
   timeoutMs = PROBE_TIMEOUT_MS,
 } = {}) {
-  const route = await resolveRoute({ target: 'agy-cli', client: 'antigravity', config, env });
+  const route = await resolveRoute({
+    target: 'agy-cli',
+    client: 'antigravity',
+    config,
+    env,
+    ...(config?.requireProxy === true ? { requireProxy: true } : {}),
+  });
   if (!route.ok) {
     return {
       ok: false,
@@ -523,12 +530,10 @@ export function buildAgyCliArgs({
   if (resume && typeof conversationId === 'string' && conversationId.trim()) {
     args.push('--conversation', conversationId.trim());
   }
-  const trimmedModel = typeof model === 'string' ? model.trim() : '';
-  if (trimmedModel) {
-    args.push('--model', trimmedModel);
-  }
   const trimmedEffort = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
-  if (trimmedEffort && !hasAgyModelTierSuffix(trimmedModel)) {
+  const wireModel = typeof model === 'string' ? agyWireModel(model.trim(), trimmedEffort) : '';
+  if (wireModel) args.push('--model', wireModel);
+  if (trimmedEffort && !hasAgyModelTierSuffix(wireModel)) {
     const cliEffort = trimmedEffort === 'ultra' ? 'max' : trimmedEffort;
     if (['low', 'medium', 'high', 'xhigh', 'max'].includes(cliEffort)) {
       args.push('--effort', cliEffort);
@@ -570,6 +575,19 @@ function recordRawLine(state, line) {
   state.rawTail = [...(state.rawTail ?? []), value.slice(0, 500)].slice(-20);
 }
 
+export function agyCallbackHandshakeError(stderr) {
+  const failed = /\b(?:failed|failure|error|timed out|timeout|refused)\b/i;
+  const handshake = /\b(?:handshake|initializ\w*|connect\w*|start\w*)\b/i;
+  if (stderr.split(/\r?\n/).some(text => /\[futureaide-antigravity-bridge\] bootstrap failed:/i.test(text)
+    || (/\bMCP\b/i.test(text) && /(?:^|[^\w-])futureaide(?:[_-]report)?(?![\w-])/i.test(text)
+      && handshake.test(text) && failed.test(text)))) return callbackHandshakeError();
+}
+
+function callbackHandshakeError() {
+  return { code: 'agy-cli-callback-handshake-failed',
+    message: 'Antigravity CLI could not start the FutureAide callback MCP server. Check its registration before resuming.' };
+}
+
 export function createAgyTurnState({
   requestId,
   agentId,
@@ -598,6 +616,8 @@ export function createAgyTurnState({
     heartbeatAt: time,
     lastEventAt: time,
     lastStep: null,
+    waitingInFlight: false,
+    inFlightWaits: [],
     endedAt: null,
     model: null,
     requestedModel: requestedModel ?? null,
@@ -664,6 +684,12 @@ export function applyAgyLine(state, line) {
     if (state.phase === 'starting') state.phase = 'streaming';
     state.lastActivity ??= state.lastStep ??= '会话已启动';
     const initObj = value.init && typeof value.init === 'object' ? value.init : value;
+    const servers = initObj.mcp_servers ?? value.mcp_servers;
+    if (Array.isArray(servers) && servers.some(server =>
+      /^(?:futureaide|futureaide[_-]report)$/i.test(server?.name)
+      && /^(?:failed|error|disconnected|timed[_ -]?out|rejected)$/i.test(server.status))) {
+      state.callbackError = callbackHandshakeError();
+    }
     const cid = value.conversation_id ?? initObj.conversation_id ?? value.conversationId ?? initObj.conversationId;
     if (typeof cid === 'string' && cid.trim()) state.conversationId = cid.trim();
     const model = initObj.model ?? value.model;
@@ -683,14 +709,43 @@ export function applyAgyLine(state, line) {
     const cid = value.conversation_id ?? value.step_update?.conversation_id;
     if (typeof cid === 'string' && cid.trim()) state.conversationId = cid.trim();
     const step = value.step_update && typeof value.step_update === 'object' ? value.step_update : value;
-    const stepType = String(step.step_type ?? step.type ?? '').trim();
-    const toolName = step.tool_name ?? step.tool ?? null;
+    const stepType = String(step.step_type ?? (step !== value ? step.type : '') ?? '').trim();
+    const toolName = step.tool_name ?? step.tool ?? step.name ?? step.tool_info?.name ?? null;
+    const stepKeyRaw = step.step_index !== undefined && step.step_index !== null ? step.step_index
+      : value.step_index !== undefined && value.step_index !== null ? value.step_index
+      : step.stepIndex !== undefined && step.stepIndex !== null ? step.stepIndex
+      : value.stepIndex !== undefined && value.stepIndex !== null ? value.stepIndex
+      : step.step_id ?? step.stepId ?? step.id ?? value.step_id ?? value.stepId ?? value.id ?? null;
+    const stepKey = typeof stepKeyRaw === 'string' && stepKeyRaw.trim() !== ''
+      ? stepKeyRaw.trim()
+      : (typeof stepKeyRaw === 'number' && Number.isFinite(stepKeyRaw) ? String(stepKeyRaw) : null);
+    const stepStatus = String(step.status ?? step.state ?? value.status ?? value.state ?? 'running').trim();
+    const isTerminalStep = /^(?:completed|complete|done|succeeded|success|failed|error|errored|fatal|cancelled|canceled|aborted)$/i.test(stepStatus);
+    const isWaitStep = isWaitInvocation({
+      tool_name: toolName ?? (/^(?:command|exec|shell)$/i.test(stepType) ? stepType : undefined),
+      tool_info: step.tool_info ?? step.toolInfo,
+      parameters: step.parameters,
+      arguments: step.arguments,
+      input: step.input,
+      args: step.args,
+      CommandLine: step.CommandLine,
+      command: step.command ?? step.command_line ?? step.commandLine,
+      cmd: step.cmd,
+    });
+    if (isTerminalStep) {
+      if (stepKey !== null) removeInFlightWait(state, stepKey);
+      else removeInFlightWait(state, ANONYMOUS_WAIT_ID);
+    } else if (isWaitStep) {
+      addInFlightWait(state, stepKey ?? ANONYMOUS_WAIT_ID);
+    } else if (stepKey === null && (toolName || stepType || (typeof step.text_delta === 'string' && step.text_delta.length > 0))) {
+      removeInFlightWait(state, ANONYMOUS_WAIT_ID);
+    }
 
     if (toolName || /tool|command|exec/i.test(stepType)) {
       const label = String(toolName || stepType || 'tool');
       state.lastActivity = state.lastStep = clipLastStep(`tool: ${label}`);
       state.toolCalls ??= [];
-      state.toolCalls.push({ name: label.slice(0, 120), state: String(step.status ?? 'running') });
+      state.toolCalls.push({ name: label.slice(0, 120), state: stepStatus || 'running' });
       if (state.toolCalls.length > 200) state.toolCalls.splice(0, state.toolCalls.length - 200);
     } else if (/think|reason|thought/i.test(stepType)) {
       state.lastActivity = state.lastStep = '思考推理中';
@@ -715,6 +770,7 @@ export function applyAgyLine(state, line) {
       || (status !== '' && !['SUCCESS', 'OK', 'COMPLETED', 'DONE'].includes(status));
     if (!isError && (!status || typeof res.response !== 'string')) return { kind: 'other' };
 
+    clearInFlightWaits(state);
     state.sessionStarted = true;
     state.resultSeen = true;
     const cid = res.conversation_id ?? value.conversation_id ?? res.conversationId;
@@ -743,6 +799,7 @@ export function applyAgyLine(state, line) {
         || (status ? `Antigravity CLI finished with status ${status}.` : 'Antigravity CLI reported turn failure.');
       state.failureMessage = errMsg.slice(0, 1200);
       state.failureQuota ??= quotaTurnError(res.error?.code ?? res.error_code, errMsg);
+      state.callbackError ??= agyCallbackHandshakeError(errMsg);
       state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     } else {
       state.turnCompleted = true;
@@ -759,6 +816,7 @@ export function applyAgyLine(state, line) {
   }
 
   if (eventType === 'error') {
+    clearInFlightWaits(state);
     const errMsg = typeof value.error === 'string'
       ? value.error
       : (typeof value.error?.message === 'string'
@@ -767,6 +825,7 @@ export function applyAgyLine(state, line) {
     state.turnFailed = true;
     state.failureMessage = errMsg.slice(0, 1200);
     state.failureQuota ??= quotaTurnError(value.error?.code ?? value.code, errMsg);
+    state.callbackError ??= agyCallbackHandshakeError(errMsg);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     return { kind: 'error' };
   }
@@ -785,6 +844,7 @@ export function agyTurnOutcome({ state, exitCode = null, cancelled = false, stde
   if (cancelled) return { state: 'cancelled' };
   const tail = tailText(state, stderrTail);
   if (state.failureQuota) return { state: 'failed', error: state.failureQuota };
+  if (state.callbackError) return { state: 'failed', error: state.callbackError };
   if (state.turnFailed) {
     return {
       state: 'failed',
@@ -845,17 +905,18 @@ async function startAgyTurnWithSlot({
   reportConfig,
   callerEnv,
   requestId,
+  compactSwitchFrom,
   agentId,
   taskId,
   sessionId,
-  route,
+  route: inputRoute,
   config,
-  timeoutMs,
-  timeoutMinutes,
+  timeout, timeoutMs, timeoutMinutes,
   managedResources,
   priority,
   writeBlockReason,
-} = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission } = {}) {
+} = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission,
+  resolveRoute = resolveCliRoute, checkProxy } = {}) {
   const spec = normalizeCliSpec(cli);
   if (!spec) throw fail('invalid-cli', 'An Antigravity CLI (agy) path is required.');
   if (!directory || !path.isAbsolute(directory)) throw fail('invalid-turn-dir', 'Turn directory must be an absolute path.');
@@ -864,6 +925,15 @@ async function startAgyTurnWithSlot({
   const blocked = typeof writeBlockReason === 'function' ? writeBlockReason() : undefined;
   if (blocked) {
     throw fail(blocked, `Nothing was dispatched: ${blocked}.`, { terminal: true, notSent: true });
+  }
+
+  const route = inputRoute ?? await resolveRoute({
+    target: 'agy-cli', config, env, requireProxy: config?.requireProxy === true,
+    ...(checkProxy ? { checkProxy } : {}),
+  });
+  if (route.ok === false) {
+    throw fail(route.code || 'proxy-unavailable', route.error || 'Antigravity CLI proxy route is unavailable.',
+      { terminal: true, notSent: true, route: publicRouteSummary(route) });
   }
 
   const fullPrompt = agyCallbackPrompt({
@@ -903,10 +973,11 @@ async function startAgyTurnWithSlot({
     message, requestedModel: model ?? null, requestedEffort: effort ?? null, route,
   });
   const resolvedCallerEnv = callerEnv ?? reportConfig?.callerEnv ?? null;
-  const effectiveTimeoutMs = resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config });
+  const effectiveTimeoutMs = resolveTurnTimeoutMs({ timeout, timeoutMs, timeoutMinutes, config });
   const turn = {
     version: 1,
     requestId: requestId ?? null,
+    ...(compactSwitchFrom ? { compactSwitchFrom } : {}),
     agentId: agentId ?? null,
     taskId: taskId ?? null,
     sessionId: sessionId ?? null,
@@ -932,7 +1003,18 @@ async function startAgyTurnWithSlot({
   await writeJsonFile(directory, AGY_TURN_FILES.state, state);
 
   const workerEnv = headlessWorkerEnvironment(buildCliProxyEnv(managedCliEnv(env), route));
-  const worker = await spawnWorker(directory, { env: workerEnv, route, config, managedResources, admission, priority, writeBlockReason });
+  let worker;
+  try {
+    worker = await spawnWorker(directory, { env: workerEnv, route, config, managedResources, admission, priority, writeBlockReason });
+  } catch (error) {
+    if (!error.notSent && (error.syscall?.startsWith('spawn') || error.code === 'ENOENT')) {
+      Object.assign(state, { state: 'failed', phase: 'exited', endedAt: new Date().toISOString(),
+        error: { code: 'agy-cli-spawn-failed', message: 'The detached Antigravity CLI worker did not start: '
+          + String(error.message).slice(0, 400) } });
+      await writeJsonFile(directory, AGY_TURN_FILES.state, state);
+    }
+    throw error;
+  }
   const claimedTurn = await readJson(path.join(directory, AGY_TURN_FILES.turn));
   const workerPid = (Number.isSafeInteger(claimedTurn?.workerPid) && claimedTurn.workerPid > 0)
     ? claimedTurn.workerPid
@@ -978,6 +1060,7 @@ async function workerLostError(directory, message, target) {
 export async function persistTurnCleanupPending(directory, state, hostCode, host) {
   const error = fail(hostCode + '-cage-unverified', host + ' process cleanup could not be confirmed.');
   const heartbeatAt = new Date().toISOString();
+  clearInFlightWaits(state);
   Object.assign(state, { state: 'running', phase: 'cleanup-pending', cleanupPending: true, heartbeatAt,
     error: { code: error.code, message: error.message } });
   await writeJsonFile(directory, AGY_TURN_FILES.state, state, { mode: 0o600, retryMs: 5000 });
@@ -1014,9 +1097,11 @@ export async function readAgyTurn(directory, { isAlive = processAlive } = {}) {
       }),
       workerPid: turn.workerPid ?? null,
       agyPid: null,
+      waitingInFlight: false,
       lastStep: null,
       lastEventAt: turn.startedAt ?? null,
       startedAt: turn.startedAt ?? null,
+      ...(alive ? { executionPending: true } : {}),
       endedAt: null,
     };
   }
@@ -1080,10 +1165,13 @@ export async function readAgyTurn(directory, { isAlive = processAlive } = {}) {
     notSent: state.notSent === true || state.error?.notSent === true,
     workerPid,
     agyPid,
+    waitingInFlight: reported === 'running' && !cleanupPending && state.waitingInFlight === true,
     lastStep: state.lastStep ?? null,
     lastActivity: state.lastActivity ?? previousTurnActivity(state.lastStep),
     lastEventAt: state.lastEventAt ?? state.updatedAt ?? state.startedAt ?? turn?.startedAt ?? null,
     startedAt: state.startedAt ?? turn?.startedAt ?? null,
+    executionStartedAt: state.executionStartedAt ?? null,
+    ...(reported === 'running' && state.phase === 'starting' ? { executionPending: true } : {}),
     endedAt: state.endedAt ?? null,
   };
 }
@@ -1205,7 +1293,19 @@ async function stopAgyTurn(directory, { expectedRequestId,
     return { ok: true, cancelled: false, stopped: true, state: null, pids, remaining: [] };
   }
   const recorded = [...new Set([pids.worker, pids.agy].filter(pid => Number.isSafeInteger(pid) && pid > 0))];
-  const alive = () => recorded.filter(pid => isAlive(pid));
+  const exited = new Set();
+  const reused = [];
+  const markReused = pid => { if (!reused.includes(pid)) reused.push(pid); };
+  const isStillActive = pid => {
+    if (reused.includes(pid)) return false;
+    if (!isAlive(pid)) {
+      exited.add(pid);
+      return false;
+    }
+    if (!exited.has(pid)) return true;
+    markReused(pid);
+    return false;
+  };
   const requestedAt = new Date().toISOString();
   const requestId = state?.requestId ?? turn?.requestId ?? null;
   const sessionId = state?.sessionId ?? turn?.sessionId ?? null;
@@ -1218,11 +1318,11 @@ async function stopAgyTurn(directory, { expectedRequestId,
     await writeStop(false, remaining, { cleanupPending: true, error: { code: cleanupCode, message } });
     return { ok: false, cancelled: false, stopped: false, cleanupPending: true, state: 'running', pids, remaining, note: message };
   };
-  const stopCage = async options => {
-    const proved = await confirmTurnCage(killCage,
-      expectedRequestId === undefined ? options : { ...options, sessionId: undefined });
+  const stopCage = async () => {
+    const proved = await confirmTurnCage(killCage, { pids: [], turnDir: directory, runId: requestId,
+      sessionId: expectedRequestId === undefined ? sessionId : undefined });
     if (proved) return;
-    const pending = await unverifiedStop(alive(), 'The original process cage could not be reaped.');
+    const pending = await unverifiedStop(recorded.filter(isStillActive), 'The original process cage could not be reaped.');
     throw fail(cleanupCode, pending.note, { pids, remaining: pending.remaining });
   };
   const markers = {
@@ -1231,87 +1331,116 @@ async function stopAgyTurn(directory, { expectedRequestId,
     requestId,
     startedAt: state?.startedAt ?? turn?.startedAt ?? null,
   };
+  const sameCreationDate = (a, b) => !(a?.creationDate && b?.creationDate && a.creationDate !== b.creationDate);
+  const killOwnedTrees = async (ours, initialIdentities) => {
+    for (const [index, pid] of ours.entries()) {
+      if (!isStillActive(pid)) continue;
+      let identity = index === 0 ? initialIdentities.get(pid) : undefined;
+      if (index > 0) {
+        // A prior kill can exit this process and leave its PID available for reuse.
+        try { identity = (await commandLines([pid]))?.get?.(pid); } catch { /* leave it to the cage sweep */ }
+        if (!isStillActive(pid) || !identity?.ok || !identity.text) continue;
+        if (!ownsTurnProcess(identity, markers) || !sameCreationDate(initialIdentities?.get?.(pid), identity)) {
+          markReused(pid);
+          continue;
+        }
+      }
+      if (killTree === killProcessTree && typeof processCage.killVerifiedProcessTree === 'function') {
+        const result = await processCage.killVerifiedProcessTree(pid, { creationDate: identity?.creationDate,
+          turnDir: directory, runId: requestId, sessionId: expectedRequestId === undefined ? sessionId : undefined });
+        if (result?.reused === true) markReused(pid);
+        if (result?.exited === true) exited.add(pid);
+      } else {
+        await killTree(pid);
+      }
+      isStillActive(pid);
+    }
+  };
+  const waitForStop = async (waitFor, initialIdentities) => {
+    const deadline = Date.now() + confirmMs;
+    let remaining = recorded.filter(isStillActive);
+    while (remaining.some(pid => waitFor.includes(pid)) && Date.now() < deadline) {
+      await delay(100);
+      remaining = recorded.filter(isStillActive);
+    }
+    const toRecheck = remaining.filter(pid => waitFor.includes(pid));
+    if (!toRecheck.length) return remaining;
+
+    let identities;
+    try { identities = await commandLines(toRecheck); } catch { /* ownership remains unknown */ }
+    for (const pid of toRecheck) {
+      const identity = identities?.get?.(pid);
+      if (identity?.ok && identity.text
+        && (!ownsTurnProcess(identity, markers) || !sameCreationDate(initialIdentities?.get?.(pid), identity))) {
+        markReused(pid);
+      }
+    }
+    return recorded.filter(isStillActive);
+  };
 
   if (TERMINAL_STATES.includes(state?.state)) {
-    const surviving = alive();
+    const surviving = recorded.filter(isStillActive);
+    const ours = [];
+    let identities;
     if (surviving.length) {
-      const identities = await commandLines(surviving);
-      const ours = [];
-      const reused = [];
+      try { identities = await commandLines(surviving); } catch { /* ownership remains unknown */ }
       for (const pid of surviving) {
         const identity = identities?.get?.(pid) ?? { text: null, creationDate: null, ok: false };
         if (!identity.ok || !identity.text) continue;
         if (ownsTurnProcess(identity, markers)) ours.push(pid);
-        else reused.push(pid);
+        else markReused(pid);
       }
-      if (ours.length) {
-        for (const pid of ours) await killTree(pid);
-        await stopCage({ pids: ours, turnDir: directory, runId: requestId, sessionId });
-        const deadline = Date.now() + confirmMs;
-        let stillOurs = ours.filter(pid => isAlive(pid));
-        while (stillOurs.length && Date.now() < deadline) {
-          await delay(100);
-          stillOurs = ours.filter(pid => isAlive(pid));
-        }
-        if (stillOurs.length) {
-          return unverifiedStop(stillOurs, `Processes still alive after terminal cleanup: ${stillOurs.join(', ')}.`);
-        }
-        if (pendingStop) await writeStop(true);
-        return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
-      }
-      await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
-      const nonReused = surviving.filter(pid => isAlive(pid) && !reused.includes(pid));
-      if (nonReused.length) {
-        return unverifiedStop(nonReused, 'Recorded processes are still alive and their ownership could not be verified.');
-      }
-      if (pendingStop) await writeStop(true);
-      return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
+      await killOwnedTrees(ours, identities);
     }
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+    await stopCage();
+    const remaining = await waitForStop(ours, identities);
+    const stillOurs = remaining.filter(pid => ours.includes(pid));
+    if (stillOurs.length) {
+      return unverifiedStop(stillOurs, `Processes still alive after terminal cleanup: ${stillOurs.join(', ')}.`);
+    }
+    if (remaining.length) {
+      return unverifiedStop(remaining, 'Recorded processes are still alive and their ownership could not be verified.');
+    }
     if (pendingStop) await writeStop(true);
-    return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
+    return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [],
+      ...(surviving.length || reused.length ? { reusedPids: reused } : {}) };
   }
 
   if (!recorded.length && !state?.cleanupPending && !pendingStop) {
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+    await stopCage();
     return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining: [],
       note: 'Worker has not recorded any pid yet; retry cancel shortly.' };
   }
 
   if (!pendingStop) await writeStop(null);
-  const targets = alive();
+  const targets = recorded.filter(isStillActive);
   if (!targets.length) {
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+    await stopCage();
+    for (const pid of recorded) isStillActive(pid);
     const latest = await readTurnState(directory, turn, { checkTerminal: true });
     const current = TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled';
     if (!TERMINAL_STATES.includes(latest?.state) && (latest ?? state)) {
       await markCancelled(directory, latest ?? state);
     }
     await writeStop(true);
-    return { ok: true, cancelled: current === 'cancelled', stopped: true, state: current, pids, remaining: [] };
+    return { ok: true, cancelled: current === 'cancelled', stopped: true, state: current, pids, remaining: [],
+      ...(reused.length ? { reusedPids: reused } : {}) };
   }
 
-  const identities = await commandLines(targets);
+  let identities;
+  try { identities = await commandLines(targets); } catch { /* ownership remains unknown */ }
   const ours = [];
-  const reused = [];
   for (const pid of targets) {
     const identity = identities?.get?.(pid) ?? { text: null, creationDate: null, ok: false };
     if (!identity.ok || !identity.text) continue;
     if (ownsTurnProcess(identity, markers)) ours.push(pid);
-    else reused.push(pid);
+    else markReused(pid);
   }
-  if (!ours.length && !reused.length) {
-    return unverifiedStop(targets, `Process identity for (${targets.join(', ')}) could not be verified, so nothing was killed.`);
-  }
-
-  for (const pid of ours) await killTree(pid);
-  await stopCage({ pids: ours, turnDir: directory, runId: requestId, sessionId });
-  const blocking = () => recorded.filter(pid => isAlive(pid) && !reused.includes(pid));
-  const deadline = Date.now() + confirmMs;
-  let remaining = blocking();
-  while (remaining.length && Date.now() < deadline) {
-    await delay(100);
-    remaining = blocking();
+  await killOwnedTrees(ours, identities);
+  await stopCage();
+  const remaining = await waitForStop(ours, identities);
+  if (remaining.length && !ours.length && !reused.length) {
+    return unverifiedStop(remaining, `Process identity for (${remaining.join(', ')}) could not be verified. Retry cancel shortly.`);
   }
   if (remaining.length) {
     return unverifiedStop(remaining, `Processes still alive after kill attempt: ${remaining.join(', ')}.`);
@@ -1322,5 +1451,5 @@ async function stopAgyTurn(directory, { expectedRequestId,
   if (!TERMINAL_STATES.includes(latest?.state) && (latest ?? state)) {
     await markCancelled(directory, latest ?? state);
   }
-  return { ok: true, cancelled: true, stopped: true, state: TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled', pids, remaining: [] };
+  return { ok: true, cancelled: true, stopped: true, state: TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled', pids, remaining: [], reusedPids: reused };
 }

@@ -83,7 +83,7 @@ export function trustedCaller(extra) {
       nativeSessionId: parentAgentId || ownerId,
       workspace: value.workspace ?? extra?.workspace,
       label: value.label,
-      ...Object.fromEntries(['callerTaskId', 'callerRequestId', 'callerRole', 'callerName', 'target', 'rootOwnerId', 'readOnlyScout']
+      ...Object.fromEntries(['callerTaskId', 'callerRequestId', 'callerName', 'target', 'rootOwnerId']
         .filter(key => raw?.[key] !== undefined).map(key => [key, raw[key]])),
     };
   }

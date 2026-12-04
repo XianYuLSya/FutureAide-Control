@@ -68,7 +68,7 @@ test('the board groups by owner, nests helpers under their lead and drops the ol
     assert.equal(lead.ownerThread, 'thread-lead');
     assert.equal(lead.source, 'codex-desktop');
     const top = lead.names.find(name => name.name === '团队长');
-    assert.equal(top.role, '团队长', 'the role comes from the first task');
+    assert.equal(top.role, undefined);
     assert.deepEqual(top.children.map(child => [child.name, child.via]), [['helper', 'lead-dispatch']]);
     assert.equal(data.chats.some(chat => chat.names.some(name => name.name === 'helper')), false,
       'a dispatched helper chat does not appear twice');
@@ -77,7 +77,7 @@ test('the board groups by owner, nests helpers under their lead and drops the ol
     assert.equal(claude.chat, 'media', 'a chat without a title falls back to the project folder');
     const worker = claude.names.find(name => name.name === 'worker');
     assert.equal(worker.state, 'awaiting_input');
-    assert.equal(worker.role, '后端工程师');
+    assert.equal(worker.role, undefined);
     assert.equal(worker.model, 'gpt-6-astra');
     assert.equal(worker.effort, 'high');
     assert.equal(worker.files, 2);
@@ -133,7 +133,7 @@ test('session titles are read from the registry and a broken one is skipped', as
 test('boardName trims what the page shows and defaults what it cannot know', () => {
   const name = boardName({ id: 'a', name: 'x', updatedAt: recent, state: 'idle', task: `  ${'long '.repeat(40)}  `,
     firstTaskMessage: '角色：设计师', activity: '  ', pendingQuestions: 0, treeNodes: 1, fileCount: null });
-  assert.equal(name.role, '设计师');
+  assert.equal(name.role, undefined);
   assert.equal(name.target, 'dsh');
   assert.equal(name.activity, null);
   assert.equal(name.files, null);
@@ -268,8 +268,8 @@ test('the packaged page is served byte for byte, uncached and same-origin', asyn
   const asset = path.join(here, '..', 'assets', 'team-board', 'index.html');
   const bytes = readFileSync(asset);
   const digest = createHash('sha256').update(bytes).digest('hex').toUpperCase();
-  assert.equal(bytes.length, 51783, 'the designer page the front end delivered');
-  assert.equal(`${digest.slice(0, 6)}…${digest.slice(-4)}`, '9D3650…ADA4');
+  assert.equal(bytes.length, 51788, 'the packaged team board');
+  assert.equal(`${digest.slice(0, 6)}…${digest.slice(-4)}`, '6B0ED6…538D');
   const store = fixture();
   const service = await startHttpService({ port: 0, host: '127.0.0.1', log: () => {}, board: boardRoutes(store) });
   const base = service.url.replace(/\/mcp$/, '');

@@ -1,3 +1,4 @@
+import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 // Headless Codex CLI (`codex exec --json`) runner utilities for FutureAide Control.
 //
 // Runs one detached worker per turn inside the agent's private request directory,
@@ -11,24 +12,39 @@
 //     3. Inherit environment when FAswitch is not installed
 //   Whenever a proxy is selected, TCP reachability is verified fail-closed BEFORE spawning
 //   codex.exe, and `buildCliProxyEnv()` injects clean proxy vars + loopback NO_PROXY.
+import { COMPACT_SWITCH_SERVER, managedCompactSwitchServer } from './compact-switch-managed.mjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { lstat, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { buildCliProxyEnv, resolveCliRoute } from './cli-proxy.mjs';
+import {
+  buildCliProxyEnv, checkProxyReachable, findCredentialedProxyUrls, redactConfiguredProxyUrl, redactProxyCredentials,
+  publicRouteSummary, resolveCliRoute, splitProxyUrlUserInfo,
+} from './cli-proxy.mjs';
+import { resolveCodexFallbackHomes, resolveCodexHomeCooldownMs, usesExplicitCodexHomes } from './config.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
-import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
+import { attachCurrentProcessToJobCage, headlessWorkerEnvironment, killProcessCage, killVerifiedProcessTree, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { modelTurnError } from './control-errors.mjs';
+import {
+  ANONYMOUS_WAIT_ID, addInFlightWait, clearInFlightWaits, isWaitInvocation, removeInFlightWait,
+} from './wait-invocation.mjs';
+
+const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|hit your usage limit|usage limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
+const CODEX_AUTH_FAILURE = /\b(?:not\s+logged\s+in|needs?\s+a\s+login|codex-cli-auth-required|authentication\s+required|401\s+unauthorized)\b/i;
 
 export function quotaTurnError(code, message) {
   const error = modelTurnError({ kind: 'error', error: { code, message } });
-  if (['insufficient_quota', 'rate_limit_exceeded', 'no_healthy_account'].includes(error.code)) return error;
+  if (CODEX_QUOTA_PATTERN.test(error.code) || CODEX_QUOTA_PATTERN.test(code) || CODEX_QUOTA_PATTERN.test(message)) {
+    return { ...error, code: 'insufficient_quota', message: 'The model provider reports insufficient quota.' };
+  }
 }
 
 export function previousTurnActivity(step) {
@@ -38,14 +54,13 @@ export function previousTurnActivity(step) {
 const execFileAsync = promisify(execFile);
 
 export const CODEX_CLI_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-export const CODEX_DISABLE_APP_TOOLS_ARGS = Object.freeze([
-  '-c',
-  'plugins."codex-app-tools@openai-bundled".enabled=false',
-]);
+export const DEFAULT_CODEX_SERVICE_TIER = null;
+export const CODEX_SERVICE_TIER_ENV = 'FUTUREAIDE_CODEX_SERVICE_TIER';
 export const DEFAULT_CODEX_CALLBACK_SERVER = 'futureaide_report';
-export const DEFAULT_TURN_TIMEOUT_MS = 25 * 60 * 1000;
+export const DEFAULT_TURN_TIMEOUT_MS = resolveTurnTimeoutMs();
 export const MAX_MESSAGE_TEXT = 8000;
 export const MAX_LAST_STEP_CHARS = 50;
+const MAX_SHELL_TOOL_COMMAND_CHARS = 80;
 export const MAX_STORED_MESSAGES = 400;
 export const WORKER_HEARTBEAT_MS = 2000;
 export const LOST_HEARTBEAT_MS = 120000;
@@ -85,7 +100,30 @@ export function isCodexStateFileBusy(error) {
     && ['EPERM', 'EBUSY', 'EACCES'].includes(error.code);
 }
 
-export async function writeJsonFile(directory, name, value, { retryMs = 0, mode } = {}) {
+const codexAttemptState = new AsyncLocalStorage();
+
+export async function writeJsonFile(directory, name, value, { retryMs = 0, mode, diagnostics } = {}) {
+  // The single-attempt worker publishes here. Hold a retryable result until the
+  // worker finishes cleaning up, so observers never see the logical turn end early.
+  const attempt = codexAttemptState.getStore();
+  if ((name === CODEX_TURN_FILES.state || name === CODEX_TURN_FILES.terminal) && typeof value.state === 'string') {
+    if (attempt?.directory === directory) {
+      if (await attempt.beforePublish(value)) return;
+      diagnostics = attempt.diagnostics;
+      if (value.phase === 'exited') {
+        const logProxies = await readDiagnosticLogProxies(directory);
+        if (logProxies.size) {
+          diagnostics = { ...diagnostics,
+            redactProxies: compileProxyRedactor([...diagnostics.proxies, ...logProxies]) };
+        }
+      }
+    }
+    if (!diagnostics) {
+      const turn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
+      diagnostics = await snapshotDiagnosticContext(directory, { ...turn, route: turn?.route ?? value.route }, value);
+    }
+    value = redactCodexSnapshot(value, diagnostics);
+  }
   await mkdir(directory, { recursive: true });
   const target = path.join(directory, name);
   const temporary = target + '.' + process.pid + '.' + Math.random().toString(16).slice(2) + '.tmp';
@@ -135,17 +173,7 @@ export function normalizeCliSpec(cli) {
   return undefined;
 }
 
-export function resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config } = {}) {
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) return Math.max(1, Math.round(timeoutMs));
-  if (Number.isFinite(timeoutMinutes) && timeoutMinutes > 0) return Math.max(1, Math.round(timeoutMinutes * 60 * 1000));
-  if (Number.isFinite(config?.turnTimeoutMs) && config.turnTimeoutMs > 0) {
-    return Math.max(1, Math.round(config.turnTimeoutMs));
-  }
-  if (Number.isFinite(config?.turnTimeoutMinutes) && config.turnTimeoutMinutes > 0) {
-    return Math.max(1, Math.round(config.turnTimeoutMinutes * 60 * 1000));
-  }
-  return DEFAULT_TURN_TIMEOUT_MS;
-}
+export { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 
 function toNonNegInt(value, fallback = 0) {
   const num = Number(value);
@@ -247,9 +275,1003 @@ export async function findCodexCli({
 }
 
 export function resolveCodexHome({ route, env = process.env } = {}) {
-  if (typeof route?.codexHome === 'string' && route.codexHome.trim()) return route.codexHome.trim();
-  if (typeof env?.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) return env.CODEX_HOME.trim();
+  if (typeof route?.codexHome === 'string' && route.codexHome.trim()) return route.codexHome;
+  if (typeof env?.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) return env.CODEX_HOME;
   return path.join(homedir(), '.codex');
+}
+
+const BASE_CODEX_ROUTE = Symbol('baseCodexRoute');
+const CODEX_HOMES_STATE = 'codex-homes-state.json';
+const CODEX_OWNED_THREADS = 'owned-threads.json';
+const CODEX_THREAD_HOME_LIMIT = 500;
+const CODEX_ROLLOUT_NAME = /^rollout-(?:\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-)?(.+)\.jsonl$/;
+const CODEX_ROUTE_ENV = /^(?:FUTUREAIDE_CODEX_CLI_PROXY(?:_PORT)?|FUTUREAIDE_CLI_PROXY)$/i;
+const INHERITED_PROXY_ENV = /^(?:https?|all)_proxy$/i;
+const DIAGNOSTICS_REDACTION_VERSION = 5;
+const PROXY_USERINFO_CLOCK = /^(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
+const LEGACY_DIAGNOSTIC_OMITTED = 'Legacy diagnostic omitted.';
+
+const codexHomeKey = home => process.platform === 'win32' ? home?.toLowerCase() : home;
+
+function codexDiagnosticHomes(turn = {}, env = process.env) {
+  const pool = turn.codexHomePool;
+  const launchHome = env == null ? undefined : codexLaunchEnvironment(turn, env).CODEX_HOME;
+  return [
+    turn.route?.codexHome, turn.route?.[BASE_CODEX_ROUTE]?.codexHome, launchHome,
+    env == null ? undefined : resolveCodexHome({ env }),
+    pool?.baseRoute?.codexHome, pool?.defaultHome, ...(pool?.homes.map(home => home.codexHome) ?? []),
+    turn.reportConfig?.callerEnv?.CODEX_HOME, turn.callerEnv?.CODEX_HOME, turn.reportConfig?.env?.CODEX_HOME,
+  ].filter(home => typeof home === 'string' && home.trim())
+    .map(home => path.resolve(turn.workspace ?? process.cwd(), home));
+}
+
+function turnProxyEnvironments(turn) {
+  return [turn.callerEnv, turn.reportConfig?.callerEnv, turn.reportConfig?.env];
+}
+
+function diagnosticProxies(turn, env) {
+  const pool = turn.codexHomePool;
+  const proxies = [
+    turn.route?.proxyUrl, turn.route?.[BASE_CODEX_ROUTE]?.proxyUrl, pool?.baseRoute?.proxyUrl,
+    ...(pool?.homes.map(home => home.proxy) ?? []),
+  ];
+  for (const source of [env, ...turnProxyEnvironments(turn)]) {
+    for (const [key, value] of Object.entries(source ?? {})) {
+      if (INHERITED_PROXY_ENV.test(key) || CODEX_ROUTE_ENV.test(key)) proxies.push(value);
+    }
+  }
+  return proxies;
+}
+
+function compileProxyRedactor(proxies) {
+  // CLI diagnostics can show the configured URL or a decoded userinfo value.
+  const redactions = new Map();
+  for (const proxy of new Set(proxies)) {
+    if (typeof proxy !== 'string' || !proxy.includes('@')) continue;
+    const original = proxy.trim();
+    const credentials = splitProxyUrlUserInfo(original);
+    if (!credentials) continue;
+    const { userInfo: rawUserInfo, safe } = credentials;
+    redactions.set(original, safe);
+    if (!PROXY_USERINFO_CLOCK.test(rawUserInfo)) redactions.set(rawUserInfo, '[redacted]');
+    try {
+      const parsed = new URL(original);
+      const encoded = parsed.username + (parsed.password ? ':' + parsed.password : '');
+      const userInfos = new Set([rawUserInfo, encoded]);
+      try { userInfos.add(decodeURIComponent(encoded)); }
+      catch { /* A malformed percent escape still has a raw representation. */ }
+      const schemeEnd = safe.indexOf('://') + 3;
+      const scheme = safe.slice(0, schemeEnd);
+      const endpoint = safe.slice(schemeEnd);
+      const canonicalEndpoint = endpoint.replace(/^(?:\[[^\]]+\]|[^:/\\?#]+)/, () => parsed.hostname);
+      for (const userInfo of userInfos) {
+        if (!userInfo) continue;
+        if (!PROXY_USERINFO_CLOCK.test(userInfo)) redactions.set(userInfo, '[redacted]');
+        redactions.set(scheme + userInfo + '@' + endpoint, safe);
+        if (canonicalEndpoint !== endpoint) {
+          redactions.set(scheme + userInfo + '@' + canonicalEndpoint, scheme + canonicalEndpoint);
+        }
+      }
+    } catch { /* The original URL and userinfo are already covered. */ }
+  }
+  return compileDiagnosticReplacement(redactions);
+}
+
+function codexDiagnosticContext(turn = {}, env = process.env) {
+  const proxies = diagnosticProxies(turn, env);
+  return {
+    proxies,
+    redactProxies: compileProxyRedactor(proxies),
+    redactHomes: compileHomeRedactor(codexDiagnosticHomes(turn, env)),
+  };
+}
+
+function compileDiagnosticMatcher(patterns, { backwards = false, fold = char => char, prefixStart } = {}) {
+  const root = { edges: new Map() };
+  for (const [pattern, replacement] of patterns) {
+    let node = root;
+    const minimum = prefixStart ? prefixStart(pattern) : pattern.length;
+    for (let length = 1; length <= pattern.length; length++) {
+      const char = fold(pattern[backwards ? pattern.length - length : length - 1]);
+      if (!node.edges.has(char)) node.edges.set(char, { edges: new Map() });
+      node = node.edges.get(char);
+      if (length >= minimum && (!prefixStart || length < pattern.length)) node.match ??= { length, replacement };
+    }
+  }
+  if (!root.edges.size) return undefined;
+
+  const advance = (node, char) => {
+    while (node !== root && !node.edges.has(char)) node = node.failure;
+    return node.edges.get(char) ?? root;
+  };
+  const queue = [...root.edges.values()];
+  for (const node of queue) node.failure = root;
+  for (const node of queue) {
+    // Each failure link is shorter, so its longest match is already known.
+    node.match ??= node.failure.match;
+    for (const [char, child] of node.edges) {
+      child.failure = advance(node.failure, char);
+      queue.push(child);
+    }
+  }
+  return { root, next: (node, char) => advance(node, fold(char)) };
+}
+
+function compileDiagnosticReplacement(patterns, fold) {
+  const matcher = compileDiagnosticMatcher(patterns, { backwards: true, fold });
+  if (!matcher) return text => text;
+
+  return (text, tail, edit) => {
+    let node = matcher.root;
+    let matches;
+    // Reading from the end yields only the longest match at each start, even
+    // if many credential spellings overlap. Failure steps are amortized O(N).
+    for (let start = text.length - 1; start >= 0; start--) {
+      node = matcher.next(node, text[start]);
+      const match = start === tail?.start && tail.length > (node.match?.length ?? 0) ? tail : node.match;
+      if (match) (matches ??= [])[start] = match;
+    }
+    if (!matches) return text;
+    const output = [];
+    let copiedThrough = 0;
+    for (let start = 0; start < matches.length; start++) {
+      const match = matches[start];
+      if (!match || start < copiedThrough) continue;
+      output.push(text.slice(copiedThrough, start), match.replacement);
+      copiedThrough = start + match.length;
+      noteDiagnosticEdit(text, start, copiedThrough, match.replacement, edit);
+    }
+    output.push(text.slice(copiedThrough));
+    return output.join('');
+  };
+}
+
+function firstTruncatedHomeLength(variant) {
+  const root = /^(?:file:\/\/\/|[a-z]:[\\/]+|\\{2,}|\/)/i.exec(variant)?.[0];
+  if (!root) return Infinity;
+  const separator = variant.slice(root.length).search(/[\\/]/);
+  return Math.max(root.length + 1, Math.min(6, separator < 0 ? Infinity : root.length + separator + 1));
+}
+
+function compileHomeRedactor(homes) {
+  const variants = new Map();
+  const windows = process.platform === 'win32';
+  for (const home of new Set(homes)) {
+    if (home === path.parse(home).root) continue;
+    const label = path.basename(home);
+    const spellings = [pathToFileURL(home).href, home];
+    if (windows) {
+      spellings.push(JSON.stringify(home).slice(1, -1), home.replace(/\\/g, '/'));
+    }
+    for (const spelling of spellings) {
+      const normalized = spelling.replace(/\s+/g, ' ');
+      variants.set(spelling, label);
+      if (normalized !== spelling) variants.set(normalized, label.replace(/\s+/g, ' '));
+    }
+  }
+  // Keep the character offsets of the original text when folding Windows paths.
+  const fold = windows ? char => {
+    const upper = char.toUpperCase();
+    return upper.length === 1 && !(upper < '\u0080' && char >= '\u0080') ? upper : char;
+  } : undefined;
+  const replace = compileDiagnosticReplacement(variants, fold);
+  const prefixes = compileDiagnosticMatcher(variants, { fold, prefixStart: firstTruncatedHomeLength });
+  if (!prefixes) return (text, { edit } = {}) => replace(text, undefined, edit);
+  let maxLength = 0;
+  for (const variant of variants.keys()) maxLength = Math.max(maxLength, variant.length);
+  return (text, { allowTruncated = false, edit } = {}) => {
+    if (!allowTruncated) return replace(text, undefined, edit);
+    const end = text.endsWith('...') ? text.length - 3 : text.length;
+    let node = prefixes.root;
+    for (let index = Math.max(0, end - maxLength); index < end; index++) node = prefixes.next(node, text[index]);
+    return replace(text, node.match && { ...node.match, start: end - node.match.length }, edit);
+  };
+}
+
+const QUOTED_PROXY_VALUE = String.raw`(?:"(?:\\.|[^"\\\r\n\u2028\u2029])*"|'(?:\\.|[^'\\\r\n\u2028\u2029])*')`;
+const PROXY_LABEL_USER = String.raw`(?:${QUOTED_PROXY_VALUE}|[\w.%+@-]+)`;
+const BARE_PROXY_PASSWORD = String.raw`(?:[ \t]*[^\s"')\]}>）】]+)?`;
+// A bracket bounds an empty or single-token bare password. At line end the value may be clipped.
+const CLOSED_PROXY_LABEL_VALUE = String.raw`(?:\[redacted\]|${PROXY_LABEL_USER}[ \t]*:[ \t]*${QUOTED_PROXY_VALUE}|${QUOTED_PROXY_VALUE})(?![ \t]*:)(?=[\s)\]}>.,;!?，。；！？、）】]|$)|${PROXY_LABEL_USER}[ \t]*:${BARE_PROXY_PASSWORD}(?=[ \t]*[)\]}>）】])`;
+const PROXY_LABEL_VALUE = String.raw`((${CLOSED_PROXY_LABEL_VALUE})|${QUOTED_PROXY_VALUE}[ \t]*:${BARE_PROXY_PASSWORD}(?=[ \t]*(?:[\r\n\u2028\u2029]|$))|[^\r\n\u2028\u2029]+)`;
+const CLI_PROXY_LABEL = new RegExp(
+  String.raw`((?:^|[\s[("'=])(?:--proxy-(?:user|pass)|-U)(?:[ \t]*=[ \t]*|[ \t]+|(?<=-U)(?=["']|\[redacted\]|[\w.%+@-]+:)))${PROXY_LABEL_VALUE}`, 'gm');
+const DIAGNOSTIC_LINE_BREAK = String.raw`\r\n|[\r\n\u2028\u2029]`;
+const PHYSICAL_LINE_BREAKS = new RegExp(DIAGNOSTIC_LINE_BREAK, 'g');
+const DIAGNOSTIC_CONTAINER_START = String.raw`(?<![^\s:=])[\[{]`;
+const AUTH_FOLD_START = /^[ \t]+/;
+const PROXY_ARGUMENT_PREFIX = String.raw`((?:^|[\s[("'=])(?:--proxy(?:-(?:user|pass))?(?:[ \t]*=[ \t]*|[ \t]+)|-U[ \t]*=?[ \t]*))`;
+const OPEN_PROXY_ARGUMENT = String.raw`${PROXY_ARGUMENT_PREFIX}(?:${PROXY_LABEL_USER}[ \t]*:[ \t]*)?(["'])(?:(?!\2)[^\\\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029])*\\?(?=$)`;
+const JSON_STRING_TOKEN = String.raw`"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"`;
+const VALID_JSON_STRING = new RegExp(`^${JSON_STRING_TOKEN}$`);
+const JSON_SPACE = String.raw`[ \t\r\n]*`;
+const JSON_COLON = new RegExp(`${JSON_SPACE}:${JSON_SPACE}`, 'y');
+const JSON_NUMBER_SUFFIX = String.raw`(?:\.\d+)?(?:[eE][+-]?\d+)?`;
+const JSON_NUMBER = String.raw`-?\d+${JSON_NUMBER_SUFFIX}`;
+const JSON_SCALAR = `true|false|null|${JSON_NUMBER}`;
+const VALID_JSON_SCALAR = new RegExp(String.raw`^(?:true|false|null|-?(?:0|[1-9]\d*)${JSON_NUMBER_SUFFIX})$`);
+const JSON_VALUE = new RegExp(`${JSON_STRING_TOKEN}|${JSON_SCALAR}`, 'y');
+// Scan malformed strings and numbers for redaction. The grammar validates prefixes.
+const JSON_CONTAINER_STRING = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*"?`;
+const JSON_CONTAINER_TOKEN = new RegExp(String.raw`${JSON_CONTAINER_STRING}|${JSON_SCALAR}|[ \t\r\n]+|[\[\]{},:]`, 'y');
+const AUTH_HEADER = String.raw`(?<![A-Za-z0-9_@:/.-])proxy-authorization[ \t]*[:=][ \t]*`;
+const BASIC_AUTH_PREFIX = /^basic(?:[ \t]+|$)/i;
+const AUTH_FOLD = new RegExp(String.raw`(?:${DIAGNOSTIC_LINE_BREAK})[ \t]+([^\r\n\u2028\u2029]*)`, 'y');
+const DIAGNOSTIC_BOUNDARY = new RegExp(
+  String.raw`${OPEN_PROXY_ARGUMENT}|(?<field>${JSON_STRING_TOKEN})${JSON_COLON.source}|(?<header>${AUTH_HEADER})|(?<![^\s:=])(?:(?<container>[\[{])|(?<quoted>${JSON_STRING_TOKEN}))`, 'gim');
+const TEXT_PROXY_LABEL = new RegExp(
+  String.raw`((?<![A-Za-z0-9_@:/.-])proxy-authorization(?:[ \t]*[:=][ \t]*|[ \t]+)|(?:(?<![A-Za-z0-9_@:/.-])proxy[ -]+(?:user(?:name)?|credentials?)|代理(?:用户(?:名)?|凭据))(?:[ \t]*[:=：][ \t]*|[ \t]+(?=["']|\[redacted\]|[\w.%+@-]+:(?!\/\/))))${PROXY_LABEL_VALUE}`, 'gi');
+
+function noteDiagnosticEdit(text, start, end, replacement, edit) {
+  if (!edit) return;
+  let left = 0;
+  let right = replacement.length;
+  while (start < end && left < right && text[start] === replacement[left]) { start++; left++; }
+  while (start < end && left < right && text[end - 1] === replacement[right - 1]) { end--; right--; }
+  if (start !== end || left !== right) edit(start, end, replacement.slice(left, right));
+}
+
+function labelRedactor(pattern, onAmbiguous) {
+  return (text, edit) => text.replace(pattern, (match, label, argument, closed, offset) => {
+    if (closed === undefined) onAmbiguous?.();
+    if (argument === '[redacted]') return match;
+    const closing = (label.startsWith('[') ? /\][ \t]*$/.exec(argument)?.[0] : '') ?? '';
+    noteDiagnosticEdit(text, offset + label.length, offset + match.length - closing.length, '[redacted]', edit);
+    return label + '[redacted]' + closing;
+  });
+}
+
+function diagnosticUrlRedactor(text, edit) {
+  const safe = redactProxyCredentials(text);
+  if (!edit || safe === text) return safe;
+  const spans = [];
+  let cursor = 0;
+  let removed = 0;
+  // The shared matcher yields through the endpoint, which cannot contain an @.
+  for (const url of findCredentialedProxyUrls(text)) {
+    const userStart = url.indexOf('://') + 3;
+    const endpointStart = url.lastIndexOf('@') + 1;
+    let at = text.indexOf(url, cursor);
+    while (at !== -1 && safe.startsWith(url.slice(userStart), at + userStart - removed)) {
+      at = text.indexOf(url, at + 1);
+    }
+    if (at === -1) break;
+    spans.push([at + userStart, at + endpointStart, '']);
+    removed += endpointStart - userStart;
+    cursor = at + endpointStart;
+  }
+  if (renderDiagnosticEdits(text, undefined, spans) === safe) {
+    for (const span of spans) edit(...span);
+  } else {
+    noteDiagnosticEdit(text, 0, text.length, safe, edit);
+  }
+  return safe;
+}
+
+function sourceSlice(text, view, start, end) {
+  return view ? view.copy(start, end) : text.slice(start, end);
+}
+
+function shiftDiagnosticView(view, offset) {
+  return view && { encode: view.encode, copy: (start, end) => view.copy(offset + start, offset + end) };
+}
+
+function renderDiagnosticEdits(text, view, edits, start = 0, end = text.length) {
+  const parts = [];
+  for (const [from, to, replacement] of edits) {
+    parts.push(sourceSlice(text, view, start, from), view ? view.encode(replacement) : replacement);
+    start = to;
+  }
+  parts.push(sourceSlice(text, view, start, end));
+  return parts.join('');
+}
+
+function editDiagnosticView(view, edits, length) {
+  // Each stage edits decoded coordinates. Carry the earlier source slices forward
+  // so a later stage can still copy the original JSON escapes in untouched spans.
+  const spans = [];
+  let source = 0;
+  let cursor = 0;
+  function keep(until) {
+    const offset = source - cursor;
+    if (source < until) spans.push({ start: cursor, end: cursor + until - source,
+      copy: (start, end) => view.copy(start + offset, end + offset) });
+    cursor += until - source;
+  }
+  for (const [start, end, replacement] of edits) {
+    keep(start);
+    const offset = cursor;
+    if (replacement) spans.push({ start: cursor, end: cursor + replacement.length,
+      copy: (from, to) => view.encode(replacement.slice(from - offset, to - offset)) });
+    cursor += replacement.length;
+    source = end;
+  }
+  keep(length);
+  return {
+    encode: view.encode,
+    copy(start, end) {
+      let low = 0;
+      let high = spans.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (spans[mid].end <= start) low = mid + 1;
+        else high = mid;
+      }
+      const parts = [];
+      for (let i = low; i < spans.length && spans[i].start < end; i++) {
+        const span = spans[i];
+        parts.push(span.copy(Math.max(start, span.start), Math.min(end, span.end)));
+      }
+      return parts.join('');
+    },
+  };
+}
+
+function transformDiagnostic(text, view, transforms) {
+  for (const transform of transforms) {
+    const edits = view && [];
+    const safe = transform(text, edits && ((...edit) => edits.push(edit)));
+    if (edits && safe !== text) {
+      if (!edits.length) noteDiagnosticEdit(text, 0, text.length, safe, (...edit) => edits.push(edit));
+      view = editDiagnosticView(view, edits, text.length);
+    }
+    text = safe;
+  }
+  return { text, view };
+}
+
+function redactPlainDiagnostic(text, diagnostics, { view, options, onAmbiguous, skipProxy = false } = {}) {
+  return transformDiagnostic(text, view, [
+    labelRedactor(CLI_PROXY_LABEL, onAmbiguous),
+    labelRedactor(TEXT_PROXY_LABEL, onAmbiguous),
+    ...(skipProxy ? [] : [(text, edit) => diagnostics.redactProxies?.(text, undefined, edit) ?? text]),
+    diagnosticUrlRedactor,
+    (text, edit) => diagnostics.redactHomes(text, { ...options, edit }),
+  ]);
+}
+
+function redactCodexDiagnostic(value, diagnostics, options) {
+  return redactDiagnosticText(String(value), (text, options, view) => {
+    const safe = redactPlainDiagnostic(text, diagnostics, { view, options });
+    return sourceSlice(safe.text, safe.view, 0, safe.text.length);
+  }, options);
+}
+
+function jsonFieldValueStart(text, tokenEnd) {
+  JSON_COLON.lastIndex = tokenEnd;
+  return JSON_COLON.test(text) ? JSON_COLON.lastIndex : undefined;
+}
+
+function redactJsonToken(text, start, end, value, redact, view) {
+  const token = text.slice(start, end);
+  const offsets = [start + 1];
+  const escapes = /\\(?:u[\da-fA-F]{4}|.)/g;
+  let traversed = start + 1;
+  for (const match of token.matchAll(escapes)) {
+    const escapeStart = start + match.index;
+    while (traversed < escapeStart) offsets.push(++traversed);
+    traversed += match[0].length;
+    offsets.push(traversed);
+  }
+  while (traversed < end - 1) offsets.push(++traversed);
+  const nested = {
+    copy: (from, to) => sourceSlice(text, view, offsets[from], offsets[to]),
+    encode: replacement => {
+      const encoded = JSON.stringify(replacement).slice(1, -1);
+      return view ? view.encode(encoded) : encoded;
+    },
+  };
+  return sourceSlice(text, view, start, start + 1) + redactDiagnosticText(value, redact, undefined, nested)
+    + sourceSlice(text, view, end - 1, end);
+}
+
+function jsonValueTransitions(afterValue) {
+  return { '{': [afterValue, 'objectStart'], '[': [afterValue, 'arrayStart'], string: [afterValue], scalar: [afterValue] };
+}
+
+const JSON_CONTAINER_GRAMMAR = {
+  root: { '{': ['objectStart'], '[': ['arrayStart'] },
+  objectStart: { string: ['objectColon'], '}': [] },
+  objectKey: { string: ['objectColon'] },
+  objectColon: { ':': ['objectValue'] },
+  objectValue: jsonValueTransitions('objectSeparator'),
+  objectSeparator: { ',': ['objectKey'], '}': [] },
+  arrayStart: { ...jsonValueTransitions('arraySeparator'), ']': [] },
+  arrayValue: jsonValueTransitions('arraySeparator'),
+  arraySeparator: { ',': ['arrayValue'], ']': [] },
+};
+
+function advanceJsonGrammar(grammar, token) {
+  const first = token[0];
+  let kind;
+  if ('[{]},:'.includes(first)) kind = first;
+  else if (first === '"') kind = VALID_JSON_STRING.test(token) ? 'string' : 'invalid';
+  else kind = VALID_JSON_SCALAR.test(token) ? 'scalar' : 'invalid';
+  const next = JSON_CONTAINER_GRAMMAR[grammar.at(-1)][kind];
+  if (next) grammar.splice(-1, 1, ...next);
+  else grammar.length = 0;
+}
+
+function scanJsonTokens(text, start, depth = 0, grammar) {
+  JSON_CONTAINER_TOKEN.lastIndex = start;
+  let end = start;
+  let canStartString = true;
+  for (let match; (match = JSON_CONTAINER_TOKEN.exec(text)); ) {
+    const token = match[0];
+    // A quote adjacent to a scalar cannot open a JSON string.
+    if (token[0] === '"' && !canStartString) break;
+    end = JSON_CONTAINER_TOKEN.lastIndex;
+    if (!/^[ \t\r\n]/.test(token)) {
+      canStartString = token.length === 1 && '[{,:'.includes(token);
+      // An invalid prefix can still contain credential strings that need lexical shielding.
+      if (grammar?.length) advanceJsonGrammar(grammar, token);
+    }
+    if (token === '[' || token === '{') depth++;
+    else if ((token === ']' || token === '}') && --depth === 0) return { end, depth, complete: true };
+  }
+  return { end, depth, pending: end === text.length };
+}
+
+function validJsonContainer(text, start, end) {
+  try { JSON.parse(text.slice(start, end)); return true; }
+  catch { return false; }
+}
+
+function scanJsonContainer(text, start, grammar) {
+  const result = scanJsonTokens(text, start, 0, grammar);
+  if (result.complete) result.complete = validJsonContainer(text, start, result.end);
+  return result;
+}
+
+function quotedProxyEnd(text, start, quote, { continuation = false, header = false } = {}) {
+  const boundaries = new RegExp(String.raw`\\(?:${DIAGNOSTIC_LINE_BREAK}|[\s\S])|(?<line>${DIAGNOSTIC_LINE_BREAK})|${quote}|(?<container>${DIAGNOSTIC_CONTAINER_START})`, 'g');
+  boundaries.lastIndex = start;
+  let lineStart = continuation ? 0 : undefined;
+  let separator = 0;
+  let folded = header && (!continuation || AUTH_FOLD_START.test(text));
+  let independent;
+  for (let match; (match = boundaries.exec(text)); ) {
+    if (match[0] === quote) return { end: boundaries.lastIndex, closed: true };
+    if (match.groups.line || /[\r\n\u2028\u2029]$/.test(match[0])) {
+      if (independent) return independent;
+      if (header && match.groups.line && match.index === lineStart) {
+        return { end: separator, lineStart, resume: lineStart, interrupted: true };
+      }
+      lineStart = boundaries.lastIndex;
+      separator = lineStart - (match[0].endsWith('\r\n') ? 2 : 1);
+      folded = folded && AUTH_FOLD_START.test(text.slice(lineStart, lineStart + 1));
+    } else if (match.groups.container && lineStart !== undefined && !folded) {
+      const scan = scanJsonContainer(text, match.index);
+      if (!independent && scan.complete && /^(?:[\s,.;:!?)]|$)/.test(text.slice(scan.end, scan.end + 1))) {
+        const prefix = text.slice(lineStart, match.index);
+        // Keep indentation and the existing standalone diagnostic lead.
+        const resume = /^[ \t]*(?:failed with[ \t]+)?$/.test(prefix) ? lineStart : match.index;
+        // A real closing quote after the container on that line still ends the credential.
+        independent = { end: separator, lineStart, resume, interrupted: true };
+      }
+      // Skip JSON string tokens, including those in malformed candidates.
+      boundaries.lastIndex = Math.max(boundaries.lastIndex, scan.end);
+      for (const line of text.slice(match.index, scan.end).matchAll(PHYSICAL_LINE_BREAKS)) {
+        separator = match.index + line.index;
+        lineStart = separator + line[0].length;
+      }
+    }
+  }
+  return independent ?? { end: text.length };
+}
+
+function quotedProxyEdits(result, start, field = false) {
+  const edits = [[start + Number(field), result.end - Number(field && result.closed), '[redacted]']];
+  if (result.resume > result.lineStart) edits.push([result.lineStart, result.resume, '']);
+  return edits;
+}
+
+function scanAuthorizationOpening(value, pendingBasic = true) {
+  if (!value) return { pendingBasic };
+  const prefix = pendingBasic ? BASIC_AUTH_PREFIX.exec(value)?.[0] : undefined;
+  const offset = prefix?.length ?? 0;
+  if (offset === value.length) return { pendingBasic: false };
+  if (value[offset] === '"' || value[offset] === "'") return { quoteOffset: offset };
+  return {};
+}
+
+function diagnosticLineEnd(text, start) {
+  PHYSICAL_LINE_BREAKS.lastIndex = start;
+  const end = PHYSICAL_LINE_BREAKS.exec(text)?.index ?? text.length;
+  PHYSICAL_LINE_BREAKS.lastIndex = 0;
+  return end;
+}
+
+function scanAuthorizationHeader(text, start) {
+  let end = diagnosticLineEnd(text, start);
+  let value = text.slice(start, end);
+  let pendingBasic = true;
+  AUTH_FOLD.lastIndex = end;
+  for (;;) {
+    const opening = scanAuthorizationOpening(value, pendingBasic);
+    if (opening.quoteOffset !== undefined) return { quoteStart: end - value.length + opening.quoteOffset };
+    pendingBasic = opening.pendingBasic;
+    const fold = pendingBasic !== undefined && AUTH_FOLD.exec(text);
+    if (!fold) return { pendingBasic };
+    value = fold[1];
+    end = AUTH_FOLD.lastIndex;
+  }
+}
+
+function redactAuthorizationValue(text, start, { field = false, header = false, quoteStart = start } = {}) {
+  const first = text[start];
+  if (first === '[' || first === '{') {
+    const { end, complete } = scanJsonContainer(text, start);
+    const last = text[end] === '"' ? text.slice(end).search(/[\r\n\u2028\u2029]/) : 0;
+    const cutoff = last < 0 ? text.length : end + last;
+    const container = text.slice(start, cutoff);
+    const values = new RegExp(String.raw`${JSON_STRING_TOKEN}|${JSON_NUMBER}|"(?:\\[^\r\n]|[^"\\\r\n])*(?=$)`, 'gm');
+    const edits = [];
+    for (const match of container.matchAll(values)) {
+      const token = match[0];
+      const from = start + match.index;
+      const to = from + token.length;
+      if (!token.startsWith('"')) edits.push([from, to, '"[redacted]"']);
+      else if (jsonFieldValueStart(text, to) === undefined) {
+        const closed = token.length > 1 && token.endsWith('"');
+        edits.push([from + 1, to - Number(closed), '[redacted]']);
+      }
+    }
+    if (field || complete || edits.length) return { end: cutoff, edits };
+    return undefined;
+  }
+  const quote = text[quoteStart];
+  if (quote === '"' || (!field && quote === "'")) {
+    const result = quotedProxyEnd(text, quoteStart + 1, quote, { header });
+    // Keep masking the entire value of a single-line Basic header.
+    if (quoteStart !== start && result.closed && !/[\r\n\u2028\u2029]/.test(text.slice(quoteStart, result.end))) {
+      return undefined;
+    }
+    return { ...result, end: result.resume ?? result.end, edits: quotedProxyEdits(result, start, field), quote };
+  }
+  if (header && (first === undefined || /[\r\n\u2028\u2029]/.test(first))) {
+    return { end: start, edits: [[start, start, '[redacted]']] };
+  }
+  if (!field) return undefined;
+  JSON_VALUE.lastIndex = start;
+  const scalar = JSON_VALUE.exec(text)?.[0];
+  if (scalar !== undefined) {
+    const end = JSON_VALUE.lastIndex;
+    return { end, edits: ['null', 'false', 'true'].includes(scalar) ? [] : [[start, end, '"[redacted]"']] };
+  }
+  const remainder = /^[^\r\n\u2028\u2029]+/.exec(text.slice(start))?.[0];
+  if (remainder) return { end: start + remainder.length, edits: [[start, start + remainder.length, '"[redacted]"']] };
+}
+
+function redactJsonStrings(text, redact, view) {
+  const strings = new RegExp(JSON_STRING_TOKEN, 'g');
+  let start = 0;
+  let safe = '';
+  for (let match; (match = strings.exec(text)); ) {
+    const token = match[0];
+    const value = JSON.parse(token);
+    const valueStart = jsonFieldValueStart(text, strings.lastIndex);
+    if (valueStart !== undefined && value.toLowerCase() === 'proxy-authorization') {
+      const { end, edits } = redactAuthorizationValue(text, valueStart, { field: true });
+      safe += renderDiagnosticEdits(text, view, edits, start, end);
+      start = strings.lastIndex = end;
+    } else {
+      safe += sourceSlice(text, view, start, match.index) + redactJsonToken(text, match.index, strings.lastIndex, value, redact, view);
+      start = strings.lastIndex;
+    }
+  }
+  return safe + sourceSlice(text, view, start, text.length);
+}
+
+function foldedAuthorizationEdit(text, start) {
+  const lineEnd = diagnosticLineEnd(text, start);
+  AUTH_FOLD.lastIndex = lineEnd;
+  let end = lineEnd;
+  while (AUTH_FOLD.test(text)) end = AUTH_FOLD.lastIndex;
+  return { lineEnd, end };
+}
+
+function redactDiagnosticText(text, redact, options, view) {
+  const boundaries = new RegExp(DIAGNOSTIC_BOUNDARY);
+  const continued = options?.raw;
+  let start = 0;
+  let safe = '';
+  if (continued?.quote) {
+    const { quote, header } = continued.quote;
+    const ending = quotedProxyEnd(text, 0, quote, { continuation: true, header });
+    if (!ending.closed && !ending.interrupted) return '';
+    delete continued.quote;
+    if (header && ending.closed) continued.header = {};
+    if (ending.interrupted) safe = sourceSlice(text, view, ending.end, ending.lineStart);
+    start = boundaries.lastIndex = ending.resume ?? ending.end;
+  }
+  for (let match; (match = boundaries.exec(text)); ) {
+    const { field, header, container, quoted } = match.groups;
+    const valueStart = boundaries.lastIndex;
+    let replacement;
+    if (match[1] !== undefined) {
+      const ending = quotedProxyEnd(text, valueStart, match[2]);
+      const end = ending.resume ?? ending.end;
+      const edits = quotedProxyEdits(ending, match.index + match[1].length);
+      replacement = { ...ending, end, quote: match[2], safe: renderDiagnosticEdits(text, view, edits, match.index, end) };
+    } else if (container) {
+      const { end, complete } = scanJsonContainer(text, match.index);
+      if (complete) replacement = { end, safe: redactJsonStrings(text.slice(match.index, end), redact, shiftDiagnosticView(view, match.index)) };
+    } else if (quoted) {
+      const value = JSON.parse(quoted);
+      if (value.includes('"')) {
+        const safe = redactJsonToken(text, match.index, valueStart, value, redact, view);
+        if (safe !== sourceSlice(text, view, match.index, valueStart)) replacement = { end: valueStart, safe };
+      }
+    } else if (header || JSON.parse(field).toLowerCase() === 'proxy-authorization') {
+      const opening = header && scanAuthorizationHeader(text, valueStart);
+      const value = redactAuthorizationValue(text, valueStart, {
+        field: Boolean(field), header: Boolean(header), quoteStart: opening?.quoteStart,
+      });
+      const fold = header && foldedAuthorizationEdit(text, value?.end ?? valueStart);
+      const initialFold = header && value?.closed && foldedAuthorizationEdit(text, valueStart);
+      const closedInFold = initialFold && value.end > initialFold.lineEnd && value.end <= initialFold.end;
+      if (fold && continued && fold.end === text.length && !value?.interrupted) {
+        continued.header = { pendingBasic: opening.pendingBasic };
+      }
+      if (fold && (fold.end > fold.lineEnd || closedInFold) && !value?.interrupted) {
+        const edits = closedInFold || !value ? [[valueStart, fold.lineEnd, '[redacted]']] : value.edits;
+        if (fold.end > fold.lineEnd) edits.push([fold.lineEnd, fold.end, '']);
+        replacement = { end: fold.end, safe: renderDiagnosticEdits(text, view, edits, match.index, fold.end) };
+      } else if (value) {
+        replacement = { ...value, safe: renderDiagnosticEdits(text, view, value.edits, match.index, value.end) };
+      }
+    }
+    if (!replacement) {
+      if (container) boundaries.lastIndex = match.index + 1;
+      continue;
+    }
+    safe += redact(text.slice(start, match.index), undefined, shiftDiagnosticView(view, start)) + replacement.safe;
+    start = boundaries.lastIndex = replacement.end;
+    if (continued && replacement.quote && !replacement.closed && !replacement.interrupted) {
+      continued.quote = { quote: replacement.quote, header: Boolean(header) };
+    }
+  }
+  return safe + redact(text.slice(start), options, shiftDiagnosticView(view, start));
+}
+
+function redactLegacySnapshotText(text, diagnostics, options) {
+  let omitted = false;
+  const redactLines = (value, options, view) => {
+    const prepared = transformDiagnostic(value, view, [
+      (text, edit) => options?.allowTruncatedProxy
+        ? text.replace(/(\b(?:https?|socks(?:4a?|5h?)?):\/\/)[^/\\?#\r\n\u2028\u2029]*$/i, (match, scheme, at) => {
+          const replacement = '[redacted]' + (options.truncationSuffix ?? '');
+          noteDiagnosticEdit(text, at + scheme.length, at + match.length, replacement, edit);
+          return scheme + replacement;
+        })
+        : text,
+      (text, edit) => diagnostics.redactProxies(text, undefined, edit),
+    ]);
+    const lines = prepared.text.split(/(\r\n|[\r\n\u2028\u2029])/);
+    let offset = 0;
+    for (let index = 0; index < lines.length; index += 2) {
+      const line = lines[index];
+      let ambiguous = false;
+      const safe = redactPlainDiagnostic(line, diagnostics, {
+        view: shiftDiagnosticView(prepared.view, offset),
+        options: index === lines.length - 1 ? options : undefined,
+        onAmbiguous: () => { ambiguous = true; },
+        skipProxy: true,
+      });
+      offset += line.length;
+      if (ambiguous || hasUnresolvedProxyCredentials(safe.text)) {
+        omitted = true;
+        lines[index] = prepared.view?.encode(LEGACY_DIAGNOSTIC_OMITTED) ?? LEGACY_DIAGNOSTIC_OMITTED;
+      } else {
+        lines[index] = sourceSlice(safe.text, safe.view, 0, safe.text.length);
+      }
+      if (index + 1 < lines.length) {
+        const separator = lines[index + 1];
+        lines[index + 1] = sourceSlice(prepared.text, prepared.view, offset, offset + separator.length);
+        offset += separator.length;
+      }
+    }
+    return lines.join('');
+  };
+  const safe = redactDiagnosticText(text, redactLines, options);
+  return { text: safe, omitted };
+}
+
+function redactSnapshotText(value, diagnostics, options, prefix = '') {
+  if (typeof value !== 'string') return value;
+  if (!diagnostics.checkLegacyCredentials) {
+    return redactCodexDiagnostic(value, diagnostics, options);
+  }
+  return prefix + redactLegacySnapshotText(value.slice(prefix.length), diagnostics, options).text;
+}
+
+function redactSnapshotDiagnostic(value, diagnostics, options) {
+  if (typeof value !== 'string') return value;
+  return diagnostics.omitLegacyDiagnostics ? LEGACY_DIAGNOSTIC_OMITTED : redactSnapshotText(value, diagnostics, options);
+}
+
+function redactActivity(value, diagnostics) {
+  const hasEllipsis = typeof value === 'string' && value.endsWith('...');
+  return redactSnapshotDiagnostic(value, diagnostics, {
+    allowTruncated: hasEllipsis && value.length >= MAX_LAST_STEP_CHARS,
+    allowTruncatedProxy: hasEllipsis && value.length === MAX_LAST_STEP_CHARS && value.startsWith('shell: '),
+    truncationSuffix: '...',
+  });
+}
+
+function redactToolName(value, diagnostics) {
+  if (typeof value !== 'string') return value;
+  const prefix = value.startsWith('shell:') ? 'shell:' : '';
+  return redactSnapshotText(value, diagnostics, {
+    allowTruncated: prefix !== '' && value.length >= prefix.length + MAX_SHELL_TOOL_COMMAND_CHARS,
+    allowTruncatedProxy: prefix !== '' && value.length === prefix.length + MAX_SHELL_TOOL_COMMAND_CHARS,
+  }, prefix);
+}
+
+function redactMessages(messages, diagnostics) {
+  return messages.map(message => {
+    const tool = typeof message?.tool === 'string';
+    const text = typeof message?.text === 'string';
+    if (!tool && !text) return message;
+    const safe = { ...message };
+    if (tool) safe.tool = redactToolName(message.tool, diagnostics);
+    if (text) safe.text = redactSnapshotText(message.text, diagnostics, {
+      allowTruncated: message.textTruncated === true,
+      allowTruncatedProxy: message.textTruncated === true,
+    });
+    return safe;
+  });
+}
+
+function redactSnapshotError(error, diagnostics) {
+  if (!error || !Object.hasOwn(error, 'message')) return error;
+  if (diagnostics.omitLegacyDiagnostics && error.code) {
+    return { ...error, message: `Legacy diagnostic omitted (${error.code}).` };
+  }
+  const message = diagnostics.omitLegacyDiagnostics ? LEGACY_DIAGNOSTIC_OMITTED : redactSnapshotDiagnostic(error.message, diagnostics);
+  return { ...error, message };
+}
+
+function redactCodexSnapshot(snapshot, diagnostics) {
+  const safe = { ...snapshot, diagnosticsRedacted: DIAGNOSTICS_REDACTION_VERSION };
+  if (typeof safe.workspace === 'string') safe.workspace = diagnostics.redactHomes(safe.workspace);
+  delete safe.codexAccount;
+  delete safe.codexProxyRoute;
+  delete safe.observedThreadId;
+  const diagnostic = value => redactSnapshotDiagnostic(value, diagnostics);
+  const withMessage = entry => entry && { ...entry, message: diagnostic(entry.message) };
+  for (const key of ['lastStep', 'lastActivity']) {
+    if (Object.hasOwn(safe, key)) safe[key] = redactActivity(safe[key], diagnostics);
+  }
+  if (Object.hasOwn(safe, 'failureMessage')) safe.failureMessage = diagnostic(safe.failureMessage);
+  if (Object.hasOwn(safe, 'error')) safe.error = redactSnapshotError(safe.error, diagnostics);
+  if (Object.hasOwn(safe, 'rawQuota')) safe.rawQuota = withMessage(safe.rawQuota);
+  if (safe.rawTail) safe.rawTail = safe.rawTail.map(diagnostic);
+  if (safe.warnings) safe.warnings = safe.warnings.map(withMessage);
+  if (safe.toolCalls) safe.toolCalls = safe.toolCalls.map(call => ({ ...call, name: redactToolName(call.name, diagnostics) }));
+  if (safe.messages) safe.messages = redactMessages(safe.messages, diagnostics);
+  if (safe.route) {
+    safe.route = { ...safe.route };
+    if (safe.route.error) safe.route.error = diagnostic(safe.route.error);
+    // The executable route still lives in turn.json.
+    if (safe.route.proxyUrl) safe.route.proxyUrl = redactConfiguredProxyUrl(safe.route.proxyUrl);
+    if (typeof safe.route.codexHome === 'string') safe.route.codexHome = diagnostics.redactHomes(safe.route.codexHome);
+  }
+  return safe;
+}
+
+export function codexStateDiagnostic(value, state, diagnostics = codexAttemptState.getStore()?.diagnostics, options) {
+  return redactCodexDiagnostic(value, diagnostics ?? codexDiagnosticContext(state), options);
+}
+
+function resolveCodexHomesStatePath(codexHome, configFile, statePath) {
+  const root = configFile ? path.dirname(path.resolve(configFile)) : path.join(codexHome, 'futureaide-control');
+  return path.resolve(statePath ?? path.join(root, CODEX_HOMES_STATE));
+}
+
+export function codexLaunchEnvironment({ workspace, route, reportConfig, callerEnv, codexHomePool }, env, directory) {
+  const launchEnv = buildCliProxyEnv(env, route, reportConfig?.callerEnv, callerEnv, reportConfig?.env);
+  const windows = process.platform === 'win32';
+  // Node passes the first lexically sorted spelling of a Windows environment key.
+  const keys = windows ? Object.keys(launchEnv).sort() : [];
+  const value = name => launchEnv[windows ? keys.find(key => key.toUpperCase() === name) : name];
+  const home = (codexHomePool && route?.codexHome) || value('CODEX_HOME');
+  const profile = value(windows ? 'USERPROFILE' : 'HOME') || homedir();
+  const selected = typeof home === 'string' && home.trim() ? home : path.join(profile, '.codex');
+  for (const key of keys) {
+    if (key !== 'CODEX_HOME' && key.toUpperCase() === 'CODEX_HOME') delete launchEnv[key];
+  }
+  launchEnv.CODEX_HOME = path.resolve(workspace || directory || process.cwd(), selected);
+  return launchEnv;
+}
+
+async function codexHomePool(entries, { route, env, directory, config, statePath, explicitHomes, allowPartial = false }) {
+  if (entries === undefined) return undefined;
+  const noEnabledHomes = () => fail('codex-cli-no-enabled-home',
+    'No enabled Codex Home is available.', { terminal: true, notSent: true });
+  const hasEnabledEntries = entries.some(entry => entry.enabled !== false);
+  if (explicitHomes && !hasEnabledEntries) throw noEnabledHomes();
+  let validationError;
+  const validHome = async (home, requireAuth = true) => {
+    let resolved;
+    try {
+      resolved = await realpath(home);
+      const stat = await lstat(requireAuth ? path.join(resolved, 'auth.json') : resolved);
+      return (requireAuth ? stat.isFile() : stat.isDirectory()) ? resolved : undefined;
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes(error.code)) return undefined;
+      error.message = redactCodexDiagnostic(error.message, { redactHomes: compileHomeRedactor(resolved ? [home, resolved] : [home]) });
+      if (!allowPartial) throw error;
+      validationError ??= error;
+      return undefined;
+    }
+  };
+  const defaultPath = path.resolve(directory, resolveCodexHome({ route, env }));
+  const [authenticatedHome, ...configured] = await Promise.all([
+    validHome(defaultPath),
+    ...entries.map(async entry => ({ ...entry, codexHome: await validHome(entry.codexHome) })),
+  ]);
+  let defaultHome = authenticatedHome;
+  if (!defaultHome && !explicitHomes) {
+    defaultHome = entries.length === 0 ? defaultPath : await validHome(defaultPath, false);
+  }
+  const unique = new Map();
+  for (const entry of configured) {
+    const key = codexHomeKey(entry.codexHome);
+    if (key && !unique.has(key)) unique.set(key, entry);
+  }
+  const primaryKey = codexHomeKey(defaultHome);
+  const configuredPrimary = unique.get(primaryKey);
+  const primary = !explicitHomes && defaultHome && (!configuredPrimary || configuredPrimary.enabled === false)
+    ? { codexHome: defaultHome } : configuredPrimary;
+  unique.delete(primaryKey);
+  const homes = [primary, ...unique.values()].filter(entry => entry && entry.enabled !== false);
+  if (!homes.length) throw validationError ?? noEnabledHomes();
+  const configFile = config.configFile || env.FUTUREAIDE_CONFIG;
+  return {
+    homes,
+    validationError,
+    defaultHome: defaultHome ?? defaultPath,
+    baseRoute: route,
+    cooldownMs: resolveCodexHomeCooldownMs(config),
+    statePath: resolveCodexHomesStatePath(defaultHome ?? defaultPath, configFile, statePath),
+  };
+}
+
+async function readCodexHomesState(filename) {
+  const saved = await readJson(filename);
+  return { activeHome: null, exhaustedHomes: {}, threadHomes: {}, ...saved };
+}
+
+function hasCodexHomeSwitched(state, codexHome) {
+  const isOtherHome = candidate => candidate && codexHomeKey(candidate) !== codexHomeKey(codexHome);
+  return state.hasSwitched || isOtherHome(state.activeHome)
+    || Object.keys(state.exhaustedHomes).some(isOtherHome) || Object.values(state.threadHomes).some(isOtherHome);
+}
+
+async function updateCodexHomeFile(filename, read, update) {
+  const directory = path.dirname(filename);
+  await mkdir(directory, { recursive: true });
+  // Hold an interprocess lock across the JSON read/modify/write. SQLite releases
+  // its lock even if a detached worker is killed while updating the file.
+  const lock = new DatabaseSync(filename + '.lock');
+  try {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      try { lock.exec('BEGIN IMMEDIATE'); break; }
+      catch (error) {
+        if (![5, 6].includes(error.errcode) || Date.now() >= deadline) throw error;
+        await delay(30);
+      }
+    }
+    const state = await read(filename);
+    const result = update(state);
+    await writeJsonFile(directory, path.basename(filename), state, { retryMs: 3000, mode: 0o600 });
+    return result;
+  } finally { lock.close(); }
+}
+
+function updateCodexHomesState(filename, update) {
+  return updateCodexHomeFile(filename, readCodexHomesState, update);
+}
+
+function ownedCodexThreadsPath(codexHome) {
+  return path.join(codexHome, 'futureaide-control', CODEX_OWNED_THREADS);
+}
+
+async function readOwnedCodexThreads(filename) {
+  const saved = await readJson(filename);
+  if (saved === undefined) return [];
+  if (!Array.isArray(saved) || saved.some(threadId => typeof threadId !== 'string' || !threadId.trim())) {
+    throw new Error('Invalid Codex thread ownership record.');
+  }
+  return saved;
+}
+
+function recordOwnedCodexThreads(codexHome) {
+  let recordedThread;
+  let ownershipWarning;
+  return async snapshot => {
+    const threadId = snapshot.observedThreadId;
+    const isNewThread = snapshot.sessionStarted && threadId && threadId !== recordedThread;
+    if (isNewThread) {
+      recordedThread = threadId;
+      if (!ownershipWarning) {
+        try {
+          await updateCodexHomeFile(ownedCodexThreadsPath(codexHome), readOwnedCodexThreads, owned => {
+            const previous = owned.indexOf(threadId);
+            if (previous !== -1) owned.splice(previous, 1);
+            owned.push(threadId);
+            if (owned.length > CODEX_THREAD_HOME_LIMIT) owned.splice(0, owned.length - CODEX_THREAD_HOME_LIMIT);
+          });
+        } catch {
+          ownershipWarning = {
+            code: 'codex-thread-ownership-unavailable', message: 'Could not record this Codex thread in its Home.',
+            time: new Date().toISOString(),
+          };
+        }
+      }
+    }
+    // Exit grace can publish a clone taken before the running snapshot was written.
+    if (ownershipWarning && !snapshot.warnings?.some(warning => warning.code === ownershipWarning.code)) {
+      snapshot.warnings = [...(snapshot.warnings ?? []), ownershipWarning];
+    }
+    return isNewThread ? threadId : undefined;
+  };
+}
+
+async function hasNativeCodexThread(directory, threadId) {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.isFile() && CODEX_ROLLOUT_NAME.exec(entry.name)?.[1] === threadId) return true;
+    if (entry.isDirectory() && await hasNativeCodexThread(path.join(directory, entry.name), threadId)) return true;
+  }
+  return false;
+}
+
+async function canResumeCodexThread(codexHome, threadId, threadHomes) {
+  if (Object.hasOwn(threadHomes ?? {}, threadId) && typeof threadHomes[threadId] === 'string'
+      && codexHomeKey(threadHomes[threadId]) === codexHomeKey(codexHome)) return true;
+  const owned = await readOwnedCodexThreads(ownedCodexThreadsPath(codexHome)).catch(() => []);
+  return owned.includes(threadId) || hasNativeCodexThread(path.join(codexHome, 'sessions'), threadId);
+}
+
+function selectCodexHome(pool, state, { attempted = new Set(), allowCooling = false, preferredHome } = {}) {
+  const now = Date.now();
+  const available = pool.homes.filter(({ codexHome }) => !attempted.has(codexHome));
+  const healthy = available.filter(({ codexHome }) => !(state.exhaustedHomes[codexHome]?.cooldownUntil > now));
+  const preferred = healthy.find(({ codexHome }) => codexHomeKey(codexHome) === codexHomeKey(preferredHome))
+    ?? healthy.find(({ codexHome }) => codexHomeKey(codexHome) === codexHomeKey(state.activeHome));
+  if (preferred || healthy.length || !allowCooling) return preferred ?? healthy[0];
+  return available.sort((a, b) =>
+    state.exhaustedHomes[a.codexHome].exhaustedAt - state.exhaustedHomes[b.codexHome].exhaustedAt)[0];
+}
+
+async function resolveCodexHomeRoute(home, baseRoute, { config = {}, env = process.env, resolveRoute = resolveCliRoute } = {}) {
+  const override = home.proxy ?? home.proxyPort;
+  const route = override === undefined ? baseRoute : await resolveRoute({
+    target: 'codex-cli',
+    client: 'codex',
+    config: { ...config, cliRoutes: { ...config.cliRoutes, 'codex-cli': override } },
+    env: Object.fromEntries(Object.entries(env).filter(([key]) => !CODEX_ROUTE_ENV.test(key))),
+    requireProxy: true,
+  });
+  return { ...route, codexHome: home.codexHome };
+}
+
+async function validateInheritedCodexProxy(route, env) {
+  if (route.mode !== 'inherit' || route.ok === false) return route;
+  const proxies = new Set(Object.entries(env).filter(([key, value]) =>
+    INHERITED_PROXY_ENV.test(key) && typeof value === 'string' && value.trim()).map(([, value]) => value.trim()));
+  for (const proxy of proxies) {
+    const checked = await checkProxyReachable(proxy);
+    if (!checked.ok) {
+      return { ...route, ok: false, code: 'proxy-unavailable', proxyReachable: false,
+        error: 'Inherited Codex CLI proxy is unreachable: ' + redactProxyCredentials(checked.error) };
+    }
+  }
+  return route;
 }
 
 function parseTopLevelTomlString(content, key) {
@@ -269,7 +1291,7 @@ function parseTopLevelTomlString(content, key) {
  * Read available Codex models and default selection from `$CODEX_HOME/models_cache.json`
  * and `$CODEX_HOME/config.toml` with zero model turns and zero subprocess overhead.
  */
-export async function readCodexCliModels({ codexHome, read = readFile } = {}) {
+export async function readCodexCliModels({ codexHome, read = readFile, configuredModels = [] } = {}) {
   const home = codexHome || path.join(homedir(), '.codex');
   let defaultModel = null;
   let defaultEffort = null;
@@ -284,8 +1306,10 @@ export async function readCodexCliModels({ codexHome, read = readFile } = {}) {
   catch { cache = null; }
 
   const rawModels = Array.isArray(cache?.models) ? cache.models : [];
+  const configured = new Set(configuredModels.map(id => id.toLowerCase()));
   const visible = rawModels.filter(item => item && typeof item.slug === 'string'
-    && (item.visibility === undefined || item.visibility === 'list' || item.slug === defaultModel));
+    && (item.visibility === undefined || item.visibility === 'list' || item.slug === defaultModel
+      || configured.has(item.slug.toLowerCase())));
 
   const models = visible.map(item => {
     const efforts = Array.isArray(item.supported_reasoning_levels) && item.supported_reasoning_levels.length
@@ -310,6 +1334,11 @@ export async function readCodexCliModels({ codexHome, read = readFile } = {}) {
       name: defaultModel,
       reasoning: { efforts: CODEX_CLI_EFFORTS.map(id => ({ id })) },
     });
+  }
+  for (const id of configuredModels) {
+    if (!models.some(model => model.id.toLowerCase() === id.toLowerCase())) {
+      models.push({ id, name: id, reasoningEfforts: CODEX_CLI_EFFORTS });
+    }
   }
 
   return {
@@ -345,6 +1374,43 @@ async function runCliCommand(cliSpec, args, { cwd, env, exec = execFileAsync, ti
   }
 }
 
+export async function resolveCodexProbeRoute({ config = {}, env = process.env, resolveRoute = resolveCliRoute } = {}) {
+  return resolveRoute({
+    target: 'codex-cli',
+    client: 'codex',
+    config,
+    env,
+    ...(config?.requireProxy === true ? { requireProxy: true } : {}),
+  });
+}
+
+function codexProbeHomePool({ route, config, workspace, env, codexHomesStatePath, allowPartial }) {
+  const configFile = config.configFile || env.FUTUREAIDE_CONFIG;
+  const entries = resolveCodexFallbackHomes(config, env, configFile ? path.dirname(path.resolve(configFile)) : workspace);
+  return codexHomePool(entries, {
+    route, env, directory: workspace, config, statePath: codexHomesStatePath,
+    explicitHomes: usesExplicitCodexHomes(config, env), allowPartial,
+  });
+}
+
+export async function resolveCodexPoolHome({
+  route, config = {}, workspace = config.workspace ?? process.cwd(), env = process.env, threadId, ownedOnly = false,
+} = {}) {
+  const pool = await codexProbeHomePool({
+    route: route?.[BASE_CODEX_ROUTE] ?? route, config, workspace, env, allowPartial: Boolean(threadId),
+  });
+  if (!pool) return undefined;
+  const state = await readCodexHomesState(pool.statePath).catch(() => undefined);
+  const threadHomes = state?.threadHomes ?? {};
+  const threadHome = threadId && Object.hasOwn(threadHomes, threadId) ? threadHomes[threadId] : undefined;
+  const owned = threadHome && pool.homes.find(({ codexHome }) => codexHomeKey(codexHome) === codexHomeKey(threadHome));
+  if (owned) return owned.codexHome;
+  if (pool.validationError) throw pool.validationError;
+  if (ownedOnly) return undefined;
+  const home = state ? selectCodexHome(pool, state, { allowCooling: true }) : pool.homes[0];
+  return home.codexHome;
+}
+
 /**
  * Probe Codex CLI readiness:
  *   1. Resolve and verify network route (manual bind or FAswitch active profile) FAIL-CLOSED.
@@ -355,30 +1421,66 @@ export async function probeCodexCli({
   cliPath,
   cli,
   config = {},
+  workspace = config.workspace ?? process.cwd(),
   env = process.env,
   findCli = findCodexCli,
   resolveRoute = resolveCliRoute,
   exec = execFileAsync,
   read = readFile,
   timeoutMs = PROBE_TIMEOUT_MS,
+  codexHomesStatePath,
 } = {}) {
-  const route = await resolveRoute({ target: 'codex-cli', client: 'codex', config, env });
+  const baseRoute = await resolveCodexProbeRoute({ config, env, resolveRoute });
+  let pool;
+  try {
+    pool = await codexProbeHomePool({ route: baseRoute, config, workspace, env, codexHomesStatePath });
+  } catch (error) {
+    if (error.code !== 'codex-cli-no-enabled-home') throw error;
+    return { ok: false, code: error.code, error: error.message, cli: null, version: null };
+  }
+  let spec = normalizeCliSpec(cli ?? cliPath);
+  const getSpec = async () => spec ??= normalizeCliSpec(await findCli({
+    explicitPath: typeof cliPath === 'string' ? cliPath : undefined, env,
+  }));
+  const probeRoute = route => probeCodexRoute(route, { pool, workspace, env, getSpec, exec, read, timeoutMs });
+  if (!pool) return probeRoute(baseRoute);
+
+  const homesState = await readCodexHomesState(pool.statePath);
+  const attempted = new Set();
+  let sharedRoute;
+  let firstFailure;
+  while (attempted.size < pool.homes.length) {
+    const home = selectCodexHome(pool, homesState, { attempted, allowCooling: true });
+    attempted.add(home.codexHome);
+    const usesSharedRoute = (home.proxy ?? home.proxyPort) === undefined;
+    if (usesSharedRoute) sharedRoute ??= await validateInheritedCodexProxy(baseRoute, env);
+    let route = await resolveCodexHomeRoute(home, usesSharedRoute ? sharedRoute : baseRoute, { config, env, resolveRoute });
+    if (!usesSharedRoute) route = await validateInheritedCodexProxy(route, env);
+    route[BASE_CODEX_ROUTE] = baseRoute;
+    const result = await probeRoute(route);
+    if (result.ok || result.code === 'codex-cli-not-found') return result;
+    firstFailure ??= result;
+  }
+  return firstFailure;
+}
+
+async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, read, timeoutMs }) {
+  const launch = { route, workspace, codexHomePool: pool };
+  const diagnostics = codexDiagnosticContext(launch, env);
+  const diagnostic = value => redactCodexDiagnostic(value, diagnostics);
   if (!route.ok) {
+    const error = diagnostic(route.error || 'Codex CLI proxy route is unavailable.');
     return {
       ok: false,
       code: route.code || 'proxy-unavailable',
-      error: route.error || 'Codex CLI proxy route is unavailable.',
-      route,
+      error,
+      route: { ...route, error },
       cli: null,
       version: null,
     };
   }
 
-  let spec = normalizeCliSpec(cli ?? cliPath);
-  if (!spec) {
-    const found = await findCli({ explicitPath: typeof cliPath === 'string' ? cliPath : undefined, env });
-    spec = normalizeCliSpec(found);
-  }
+  const spec = await getSpec();
   if (!spec) {
     return {
       ok: false,
@@ -390,23 +1492,24 @@ export async function probeCodexCli({
     };
   }
 
-  const childEnv = buildCliProxyEnv(env, route);
+  const childEnv = codexLaunchEnvironment(launch, env);
   const ver = await runCliCommand(spec, ['--version'], { env: childEnv, exec, timeoutMs });
   if (ver.code !== 0 || !ver.stdout.trim()) {
     return {
       ok: false,
       code: 'codex-cli-probe-failed',
-      error: `codex --version failed (code ${ver.code}): ${(ver.stderr || ver.stdout || 'no output').trim().slice(0, 400)}`,
+      error: `codex --version failed (code ${ver.code}): ${diagnostic(ver.stderr || ver.stdout || 'no output').trim().slice(0, 400)}`,
       route,
       cli: spec.command,
       version: null,
+      codexHome: childEnv.CODEX_HOME,
     };
   }
-  const version = ver.stdout.trim().split(/\r?\n/).find(line => line.trim())?.trim() ?? null;
+  const version = diagnostic(ver.stdout).trim().split(/\r?\n/).find(line => line.trim())?.trim() ?? null;
 
   const auth = await runCliCommand(
     spec,
-    ['login', 'status', ...CODEX_DISABLE_APP_TOOLS_ARGS],
+    ['login', 'status'],
     { env: childEnv, exec, timeoutMs },
   );
   const authText = `${auth.stdout}\n${auth.stderr}`.trim();
@@ -420,14 +1523,10 @@ export async function probeCodexCli({
         version,
         auth: { loggedIn: true, detail: 'env:OPENAI_API_KEY' },
         route,
+        codexHome: childEnv.CODEX_HOME,
       };
     }
-    const configPath = path.join(resolveCodexHome({ route, env: childEnv }), 'config.toml');
-    let tomlContent = null;
-    try {
-      tomlContent = await read(configPath, 'utf8');
-    } catch { /* config.toml optional */ }
-    const customProvider = detectCustomModelProviderAuth(tomlContent, childEnv);
+    const customProvider = await readCustomModelProviderAuth(childEnv.CODEX_HOME, childEnv, read);
     if (customProvider) {
       return {
         ok: true,
@@ -437,15 +1536,17 @@ export async function probeCodexCli({
         version,
         auth: { loggedIn: true, detail: `model_provider:${customProvider.provider}` },
         route,
+        codexHome: childEnv.CODEX_HOME,
       };
     }
     return {
       ok: false,
       code: 'codex-cli-auth-required',
-      error: `Codex CLI is not signed in (${authText.slice(0, 300) || 'run codex login'}).`,
+      error: `Codex CLI is not signed in (${diagnostic(authText).slice(0, 300) || 'run codex login'}).`,
       route,
       cli: spec.command,
       version,
+      ...(childEnv.CODEX_HOME ? { codexHome: childEnv.CODEX_HOME } : {}),
     };
   }
 
@@ -455,8 +1556,9 @@ export async function probeCodexCli({
     cli: spec.command,
     spec,
     version,
-    auth: { loggedIn: true, detail: authText.split(/\r?\n/)[0]?.trim() ?? 'Logged in' },
+    auth: { loggedIn: true, detail: diagnostic(authText).split(/\r?\n/)[0]?.trim() ?? 'Logged in' },
     route,
+    codexHome: childEnv.CODEX_HOME,
   };
 }
 
@@ -646,6 +1748,13 @@ function readNonEmptyEnv(env, key) {
   return '';
 }
 
+async function readCustomModelProviderAuth(home, env, read) {
+  let content;
+  try { content = await read(path.join(home, 'config.toml'), 'utf8'); }
+  catch { return null; }
+  return detectCustomModelProviderAuth(content, env);
+}
+
 function detectCustomModelProviderAuth(content, env) {
   const source = Buffer.isBuffer(content) ? content.toString('utf8') : String(content ?? '');
   if (!source.trim()) return null;
@@ -802,87 +1911,46 @@ function globalCodexMcpServers(codexHome) {
   return scanCodexMcpServers(content);
 }
 
-const MCP_LIST_CACHE_LIMIT = 32;
-const MCP_LIST_CACHE_MS = 60000;
-const mcpLists = new Map();
-
-async function listCodexMcpServers(spec, { cwd, env }, configuredNames = new Set()) {
-  const result = await runCliCommand(
-    spec,
-    ['mcp', 'list', '--json'],
-    { cwd, env, timeoutMs: 5000 },
-  );
-  if (result.code !== 0) return;
-  let entries;
-  try { entries = JSON.parse(result.stdout); } catch { return; }
-  if (!Array.isArray(entries) || entries.some(entry => typeof entry?.name !== 'string')) return;
-  const rows = [];
-  for (const { name, transport } of entries) {
-    const scripts = (Array.isArray(transport?.args) ? transport.args : [])
-      .filter(arg => typeof arg === 'string' && /\.mjs$/i.test(arg));
-    // Plugin-synthesized MCP servers (e.g. codex_app, cua_repl) have no [mcp_servers.<name>]
-    // table in config.toml; emitting `-c mcp_servers.<name>.enabled=false` synthesizes an
-    // incomplete table and crashes `codex exec` with `invalid transport in mcp_servers.<name>`.
-    if (transport && !configuredNames.has(name) && !isFutureaideRegistration(scripts)) continue;
-    rows.push([name, scripts]);
-  }
-  return rows;
-}
-
-async function readManagedMcpServers(spec, workspace, env) {
-  const codexHome = path.resolve(workspace, resolveCodexHome({ env }));
-  let content;
-  try { content = await readFile(path.join(codexHome, 'config.toml')); }
-  catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw unreadableMcpConfig();
-  }
-  const parsed = scanCodexMcpServers(content);
-  const configuredNames = new Set(parsed.map(([name]) => name));
-  // Inspect global configuration from CODEX_HOME. Keep the launch cwd for
-  // wrappers whose own command or prefix arguments can be relative.
-  const cwd = path.isAbsolute(spec.command) && !spec.prefixArgs.length ? codexHome : workspace;
-  const key = JSON.stringify([codexHome, cwd, spec, env.PATH ?? env.Path]);
-  const digest = createHash('sha256').update(content).digest('hex');
-  const cached = mcpLists.get(key);
-  if (cached?.digest === digest && cached.expiresAt > Date.now()) return cached.result;
-
-  const result = listCodexMcpServers(spec, { cwd, env: { ...env, CODEX_HOME: codexHome } }, configuredNames)
-    .then(servers => servers ?? parsed)
-    .catch(error => {
-      if (mcpLists.get(key)?.result === result) mcpLists.delete(key);
-      throw error;
-    });
-  mcpLists.delete(key);
-  mcpLists.set(key, { digest, expiresAt: Date.now() + MCP_LIST_CACHE_MS, result });
-  if (mcpLists.size > MCP_LIST_CACHE_LIMIT) mcpLists.delete(mcpLists.keys().next().value);
-  return result;
-}
-
 const hasCallbackCommand = config => typeof config?.command === 'string' && Boolean(config.command.trim());
-const reportCaller = config => config?.callerEnv ?? config?.env;
-const isManagedReport = config => reportCaller(config)?.FUTUREAIDE_MANAGED_CLI === '1';
-
 const isFutureaideRegistration = (scripts, reportScript) => scripts.some(script => script === reportScript
-  || /(?:^|[\\/])futureaide-control[\\/]src[\\/](?:mcp-server|cli-callback-bridge)\.mjs$/i.test(script));
-
-function usesManagedBrowser(role) {
-  return /^(?:前端|界面|交互设计|视觉设计|产品设计|设计|浏览器)|^(?:front[- ]?end|ui|ux|design(?:er)?|browser)(?:[\s/_-]|$)/iu.test(String(role ?? '').trim());
-}
+  || /(?:^|[\\/])futureaide-control(?:[\\/][^\\/]+)?[\\/]src[\\/](?:mcp-server|cli-callback-bridge)\.mjs$/i.test(script));
 
 /** Build concise callback instructions prepended to the first managed turn. */
 export function codexCallbackPrompt({ serverName = DEFAULT_CODEX_CALLBACK_SERVER, name, message, isResume = false } = {}) {
   if (isResume) return String(message ?? '');
   const server = String(serverName || DEFAULT_CODEX_CALLBACK_SERVER);
-  const header = [
-    `[FutureAide Managed Codex CLI Helper${name ? ` — ${name}` : ''}]`,
-    'Another agent assigned this task and is waiting for your explicit MCP callback.',
-    `- If you need a decision from your parent, call ask_parent (MCP server ${server}) and stop.`,
-    `- When you finish, deliver your final result by calling report_parent(message, final=true) (MCP server ${server}).`,
-    `- Record plugin problems or friction with feedback (MCP server ${server}); this does not notify your parent.`,
-    '- Ordinary text replies do not reach your parent; only ask_parent and report_parent do.',
+  return [
+    name ? 'Managed task for ' + name + '.' : 'Managed task.',
+    'Use ' + server + ' ask_parent for decisions and report_parent with final=true when done.',
+    '',
+    String(message ?? ''),
   ].join('\n');
-  return `${header}\n\n${String(message ?? '')}`;
+}
+
+/**
+ * Resolve the Codex CLI `service_tier` override for a managed turn.
+ * Precedence: explicit `serviceTier` > `env.FUTUREAIDE_CODEX_SERVICE_TIER` > `config`.
+ * The default and an explicit `false` leave the service tier to Codex CLI.
+ */
+export function resolveCodexServiceTier({ serviceTier, config, env = process.env } = {}) {
+  const behavior = config?.behavior && typeof config.behavior === 'object' ? config.behavior : undefined;
+  const candidates = [
+    serviceTier,
+    readNonEmptyEnv(env, CODEX_SERVICE_TIER_ENV),
+    config?.codexServiceTier,
+    config?.codexCliServiceTier,
+    config?.serviceTier,
+    behavior?.codexServiceTier,
+    behavior?.codexCliServiceTier,
+    behavior?.serviceTier,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === false) return null;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim().toLowerCase();
+    }
+  }
+  return DEFAULT_CODEX_SERVICE_TIER;
 }
 
 /**
@@ -897,20 +1965,20 @@ export function buildCodexCliArgs({
   resume = false,
   model,
   effort,
+  serviceTier,
+  config,
+  env = process.env,
   reportConfig,
-  readOnly = false,
   turnDir,
   codexHome = resolveCodexHome(),
   mcpServers,
+  compactSwitch,
 } = {}) {
   const args = ['exec'];
   if (resume && threadId) {
     args.push('resume');
   }
-  args.push('--json', '--skip-git-repo-check', ...CODEX_DISABLE_APP_TOOLS_ARGS);
-  if (readOnly) {
-    args.push(...(resume && threadId ? ['-c', 'sandbox_mode="read-only"'] : ['--sandbox', 'read-only']));
-  }
+  args.push('--json', '--skip-git-repo-check');
   if (!resume && workspace) {
     args.push('--cd', String(workspace));
   }
@@ -921,11 +1989,14 @@ export function buildCodexCliArgs({
     const normalized = effort.trim().toLowerCase();
     args.push('-c', `model_reasoning_effort=${tomlString(normalized)}`);
   }
+  const resolvedServiceTier = resolveCodexServiceTier({ serviceTier, config, env });
+  if (resolvedServiceTier) {
+    args.push('-c', `service_tier=${tomlString(resolvedServiceTier)}`);
+  }
   if (hasCallbackCommand(reportConfig)) {
     const serverName = (typeof reportConfig.serverName === 'string' && reportConfig.serverName.trim())
       || DEFAULT_CODEX_CALLBACK_SERVER;
     const serverArgs = Array.isArray(reportConfig.args) ? reportConfig.args.map(String) : [];
-    const managed = isManagedReport(reportConfig);
     const dottedOverrides = [], tableOverrides = [];
     const override = (name, settings) => {
       if (bareTomlKey(name)) {
@@ -936,18 +2007,12 @@ export function buildCodexCliArgs({
         tableOverrides.push([name, tomlTable(settings)]);
       }
     };
-    if (managed) {
-      const keep = new Set([serverName, 'futureaide', DEFAULT_CODEX_CALLBACK_SERVER]);
-      if (usesManagedBrowser(reportCaller(reportConfig).FUTUREAIDE_CALLER_ROLE)) keep.add('faswitch-work-browser');
+    if (reportConfig.disableGlobalFutureaide !== false) {
       for (const [name, scripts] of mcpServers ?? globalCodexMcpServers(codexHome)) {
-        if (!keep.has(name) && !isFutureaideRegistration(scripts, serverArgs[0])) {
+        if (name !== serverName && isFutureaideRegistration(scripts, serverArgs[0])) {
           override(name, [['enabled', 'false']]);
         }
       }
-    }
-    if (serverName !== 'futureaide' && (reportConfig.disableGlobalFutureaide === true
-        || (!managed && reportConfig.disableGlobalFutureaide !== false))) {
-      override('futureaide', [['enabled', 'false']]);
     }
     const mergedServerEnv = new Map();
     for (const sourceEnv of [reportConfig.callerEnv, reportConfig.env]) {
@@ -973,6 +2038,12 @@ export function buildCodexCliArgs({
       } else injection.push(['env', tomlTable([...mergedServerEnv])]);
     }
     override(serverName, injection);
+    if (compactSwitch) override(COMPACT_SWITCH_SERVER, [
+      ['command', tomlString(compactSwitch.command)],
+      ['args', `[${compactSwitch.args.map(tomlString).join(',')}]`],
+      ['env', tomlTable(Object.entries(compactSwitch.env).map(([key, value]) => [key, tomlString(value)]))],
+      ['enabled', 'true'],
+    ]);
     if (tableOverrides.length) args.push('-c', `mcp_servers=${tomlTable(tableOverrides)}`);
     for (const value of dottedOverrides) args.push('-c', value);
   }
@@ -1000,9 +2071,12 @@ function clipLastStep(value) {
     : normalized;
 }
 
-function pushMessage(state, message) {
+function pushMessage(state, message, diagnostics) {
+  const { text, truncated } = bounded(codexStateDiagnostic(message.text, state, diagnostics));
   state.messages ??= [];
-  state.messages.push({ time: new Date().toISOString(), ...message });
+  state.messages.push({ time: new Date().toISOString(), ...message, text,
+    ...(truncated ? { textTruncated: true } : {}),
+  });
   const overflow = state.messages.length - MAX_STORED_MESSAGES;
   if (overflow > 0) {
     state.messages.splice(0, overflow);
@@ -1010,10 +2084,95 @@ function pushMessage(state, message) {
   }
 }
 
-function recordRawLine(state, line) {
-  const value = String(line ?? '').trim();
-  if (!value) return;
-  state.rawTail = [...(state.rawTail ?? []), value.slice(0, 500)].slice(-20);
+const rawDiagnosticContexts = new WeakMap();
+const RAW_DIAGNOSTIC_CHARS = 500;
+const RAW_JSON_START = new RegExp(DIAGNOSTIC_CONTAINER_START, 'g');
+
+function startRawJson(text) {
+  for (const match of text.matchAll(RAW_JSON_START)) {
+    const grammar = ['root'];
+    const scan = scanJsonContainer(text, match.index, grammar);
+    if (scan.complete || scan.pending) return { ...scan, grammar };
+  }
+}
+
+function previewRawDiagnostic(value) {
+  return value.split(/(\r\n|[\r\n\u2028\u2029])/)
+    .map((part, index) => index % 2 ? part : part.slice(0, RAW_DIAGNOSTIC_CHARS))
+    .join('').slice(0, MAX_MESSAGE_TEXT);
+}
+
+function buffersEventLine(raw, line) {
+  if (raw?.header && AUTH_FOLD_START.test(line)) return true;
+  const expected = raw?.json?.grammar.at(-1);
+  // A Codex event is a complete object. Buffer it only in a JSON value slot.
+  return expected !== undefined && Boolean(JSON_CONTAINER_GRAMMAR[expected]['{']);
+}
+
+function recordRawLine(state, text, separator) {
+  const raw = rawDiagnosticContexts.get(state) ?? {};
+  if (raw.header) {
+    const indent = AUTH_FOLD_START.exec(text)?.[0].length;
+    if (indent) {
+      if (indent === text.length) return;
+      let start = 0;
+      let quote = raw.quote?.quote;
+      if (!quote && raw.header.pendingBasic !== undefined) {
+        const opening = scanAuthorizationOpening(text.slice(indent), raw.header.pendingBasic);
+        raw.header.pendingBasic = opening.pendingBasic;
+        if (opening.quoteOffset !== undefined) {
+          start = indent + opening.quoteOffset + 1;
+          quote = text[start - 1];
+        }
+      }
+      if (quote) {
+        if (quotedProxyEnd(text, start, quote).closed) delete raw.quote;
+        else raw.quote = { quote, header: true };
+      }
+      return;
+    }
+    delete raw.header;
+  }
+  if (!text && raw.quote?.header) delete raw.quote;
+  let value = text;
+  if (raw.json) {
+    const { lines, depth, grammar } = raw.json;
+    const scan = scanJsonTokens(text, 0, depth, grammar);
+    lines.push(raw.json.separator, text);
+    if (scan.pending) {
+      raw.json.depth = scan.depth;
+      raw.json.separator = separator;
+      return;
+    }
+    value = lines.join('');
+    delete raw.json;
+  } else {
+    const json = startRawJson(text);
+    if (json?.pending) {
+      raw.json = { depth: json.depth, grammar: json.grammar, lines: [text], separator };
+      rawDiagnosticContexts.set(state, raw);
+      return;
+    }
+  }
+  appendRawDiagnostic(state, value, raw);
+}
+
+function appendRawDiagnostic(state, value, raw) {
+  const output = codexStateDiagnostic(value, state, undefined, { raw });
+  const first = output.search(/\S/);
+  const indentedJson = first > 0 && /[\[{]/.test(output[first]) && scanJsonContainer(output, first).complete;
+  const safe = indentedJson ? output.trimEnd() : output.trim();
+  if (raw.quote || raw.header) rawDiagnosticContexts.set(state, raw);
+  else rawDiagnosticContexts.delete(state);
+  if (!safe) return;
+  if (!state.rawQuota && CODEX_QUOTA_PATTERN.test(safe)) state.rawQuota = quotaTurnError(undefined, safe);
+  state.rawTail = [...(state.rawTail ?? []), previewRawDiagnostic(safe)].slice(-20);
+}
+
+function flushRawJson(state, raw) {
+  const { lines } = raw.json;
+  delete raw.json;
+  appendRawDiagnostic(state, lines.join(''), raw);
 }
 
 export function createCodexTurnState({
@@ -1027,7 +2186,7 @@ export function createCodexTurnState({
   requestedModel,
   requestedEffort,
   route,
-} = {}) {
+} = {}, diagnostics) {
   const time = new Date().toISOString();
   const state = {
     version: 1,
@@ -1044,6 +2203,8 @@ export function createCodexTurnState({
     heartbeatAt: time,
     lastEventAt: time,
     lastStep: null,
+    waitingInFlight: false,
+    inFlightWaits: [],
     endedAt: null,
     model: null,
     requestedModel: requestedModel ?? null,
@@ -1066,13 +2227,7 @@ export function createCodexTurnState({
     error: null,
   };
   if (typeof message === 'string' && message) {
-    const text = bounded(message);
-    pushMessage(state, {
-      role: 'user',
-      kind: 'dispatch',
-      text: text.text,
-      ...(text.truncated ? { textTruncated: true } : {}),
-    });
+    pushMessage(state, { role: 'user', kind: 'dispatch', text: message }, diagnostics);
   }
   return state;
 }
@@ -1082,13 +2237,23 @@ export function createCodexTurnState({
  * Unknown or non-JSON lines never throw and are kept in `rawTail`.
  */
 export function applyCodexLine(state, line) {
-  let value;
-  try { value = JSON.parse(line); }
-  catch { recordRawLine(state, line); return { kind: 'raw' }; }
-  if (!value || typeof value !== 'object' || typeof value.type !== 'string') {
-    recordRawLine(state, line);
+  line = String(line ?? '');
+  const separator = line.endsWith('\r') ? '\r\n' : '\n';
+  if (separator === '\r\n') line = line.slice(0, -1);
+  const raw = rawDiagnosticContexts.get(state);
+  if (buffersEventLine(raw, line)) {
+    recordRawLine(state, line, separator);
     return { kind: 'raw' };
   }
+  let value;
+  try { value = JSON.parse(line); }
+  catch { /* Raw diagnostics may span physical lines. */ }
+  if (!value || typeof value !== 'object' || typeof value.type !== 'string') {
+    recordRawLine(state, line, separator);
+    return { kind: 'raw' };
+  }
+  if (raw?.json) flushRawJson(state, raw);
+  if (raw) rawDiagnosticContexts.delete(state);
   state.updatedAt = new Date().toISOString();
   state.lastEventAt = state.updatedAt;
   const type = value.type;
@@ -1098,7 +2263,10 @@ export function applyCodexLine(state, line) {
     if (state.phase === 'starting') state.phase = 'streaming';
     state.lastActivity ??= state.lastStep ??= '会话已启动';
     const tid = value.thread_id ?? value.threadId ?? value.session_id;
-    if (typeof tid === 'string' && tid.trim()) state.threadId = tid.trim();
+    if (typeof tid === 'string' && tid.trim()) {
+      state.threadId = tid.trim();
+      state.observedThreadId = state.threadId;
+    }
     const model = value.model ?? value.config?.model;
     if (typeof model === 'string' && model.trim()) state.model = model.trim();
     const effort = value.reasoning_effort ?? value.effort ?? value.config?.model_reasoning_effort;
@@ -1120,31 +2288,35 @@ export function applyCodexLine(state, line) {
   if (type === 'item.completed' || type === 'item.updated' || type === 'item.started') {
     const item = value.item && typeof value.item === 'object' ? value.item : value;
     const itemType = item.type ?? '';
+    // A process or MCP call may already have made changes before its result arrives.
+    if (/^(?:command_execution|file_change|.*_tool_call)$/.test(itemType)) state.toolMayHaveSideEffects = true;
     if (itemType === 'agent_message' || itemType === 'assistant_message') {
+      removeInFlightWait(state, ANONYMOUS_WAIT_ID);
       state.lastActivity = state.lastStep = '输出回复中';
       if (type === 'item.completed') {
         const text = typeof item.text === 'string' ? item.text
           : Array.isArray(item.content) ? item.content.map(c => c?.text ?? '').join('') : '';
-        if (text.trim()) {
-          const clipped = bounded(text);
-          pushMessage(state, {
-            role: 'assistant',
-            text: clipped.text,
-            ...(clipped.truncated ? { textTruncated: true } : {}),
-          });
-        }
+        if (text.trim()) pushMessage(state, { role: 'assistant', text });
         return { kind: 'assistant' };
       }
       return { kind: 'item' };
     }
     if (itemType === 'reasoning') {
+      removeInFlightWait(state, ANONYMOUS_WAIT_ID);
       state.lastActivity = state.lastStep = '思考推理中';
       return { kind: 'item' };
     }
     if (itemType === 'mcp_tool_call' || itemType === 'command_execution' || itemType === 'file_change') {
+      const isWaitItem = itemType === 'command_execution'
+        ? isWaitInvocation({ command: item.command })
+        : itemType === 'mcp_tool_call'
+          ? isWaitInvocation({ tool: item.tool ?? item.name, arguments: item.arguments ?? item.args ?? item.input })
+          : false;
+      let command;
       if (itemType === 'command_execution') {
-        const cmd = String(item.command ?? '').replace(/\s+/g, ' ').trim();
-        state.lastActivity = state.lastStep = clipLastStep(cmd ? `shell: ${cmd}` : 'shell');
+        command = codexStateDiagnostic(item.command ?? '', state);
+        const cmd = command.replace(/\s+/g, ' ').trim();
+        state.lastActivity = state.lastStep = clipLastStep(cmd ? 'shell: ' + cmd : 'shell');
       } else if (itemType === 'mcp_tool_call') {
         state.lastActivity = state.lastStep = clipLastStep(`mcp: ${item.tool ?? item.name ?? 'mcp'}`);
       } else {
@@ -1155,11 +2327,27 @@ export function applyCodexLine(state, line) {
       const toolName = itemType === 'mcp_tool_call'
         ? `${item.server ? `mcp_${item.server}_` : ''}${item.tool ?? 'mcp'}`
         : itemType === 'command_execution'
-          ? `shell:${String(item.command ?? '').slice(0, 80)}`
+          ? 'shell:' + command.slice(0, MAX_SHELL_TOOL_COMMAND_CHARS)
           : 'file_change';
       state.toolCalls ??= [];
       const existing = item.id ? state.toolCalls.find(call => call.id === item.id) : undefined;
       const callStatus = item.status ?? (type === 'item.completed' ? 'completed' : 'in_progress');
+      const isTerminalCall = type === 'item.completed'
+        || /^(?:completed|complete|done|failed|error|cancelled|canceled|aborted|declined)$/i.test(String(callStatus));
+      if (isTerminalCall) {
+        if (item.id !== undefined && item.id !== null && String(item.id).trim() !== '') {
+          removeInFlightWait(state, String(item.id));
+        } else {
+          removeInFlightWait(state, ANONYMOUS_WAIT_ID);
+        }
+      } else if (isWaitItem) {
+        const key = item.id !== undefined && item.id !== null && String(item.id).trim() !== ''
+          ? String(item.id)
+          : ANONYMOUS_WAIT_ID;
+        addInFlightWait(state, key);
+      } else if (item.id === undefined || item.id === null || String(item.id).trim() === '') {
+        removeInFlightWait(state, ANONYMOUS_WAIT_ID);
+      }
       if (!existing) {
         state.toolCalls.push({ ...(item.id ? { id: item.id } : {}), name: toolName, state: String(callStatus) });
         if (state.toolCalls.length > 200) state.toolCalls.splice(0, state.toolCalls.length - 200);
@@ -1172,12 +2360,10 @@ export function applyCodexLine(state, line) {
           : itemType === 'mcp_tool_call'
             ? (typeof item.result === 'string' ? item.result : JSON.stringify(item.result ?? item.error ?? `[${toolName}]`))
             : JSON.stringify(item.changes ?? `[${toolName}]`);
-        const clipped = bounded(summary);
         pushMessage(state, {
           role: 'tool',
           tool: toolName,
-          text: clipped.text,
-          ...(clipped.truncated ? { textTruncated: true } : {}),
+          text: summary,
           ...(item.error || item.status === 'failed' ? { isError: true } : {}),
         });
       }
@@ -1195,6 +2381,7 @@ export function applyCodexLine(state, line) {
   }
 
   if (type === 'turn.completed' || type === 'task_complete') {
+    clearInFlightWaits(state);
     state.turnCompleted = true;
     state.lastStep = '回合已完成';
     const rawUsage = value.usage ?? value.token_usage ?? value.info?.total_token_usage;
@@ -1210,12 +2397,14 @@ export function applyCodexLine(state, line) {
   }
 
   if (type === 'turn.failed' || type === 'error') {
+    clearInFlightWaits(state);
     const message = typeof value.error === 'string'
       ? value.error
       : (typeof value.error?.message === 'string' ? value.error.message : (typeof value.message === 'string' ? value.message : 'Codex turn failed.'));
     if (type === 'turn.failed') state.turnFailed = true;
-    state.failureMessage = message.slice(0, 1200);
     state.failureQuota ??= quotaTurnError(value.error?.code ?? value.code, message);
+    if (CODEX_AUTH_FAILURE.test(value.error?.code ?? value.code) || CODEX_AUTH_FAILURE.test(message)) state.failureAuth = true;
+    state.failureMessage = codexStateDiagnostic(message, state).slice(0, 1200);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     return { kind: 'error' };
   }
@@ -1223,25 +2412,40 @@ export function applyCodexLine(state, line) {
   return { kind: 'other' };
 }
 
+// Blank physical lines update the raw parser without producing a reader event.
+applyCodexLine.onBlankLine = applyCodexLine;
+applyCodexLine.onWhitespaceLine = (state, line) => {
+  const raw = rawDiagnosticContexts.get(state);
+  if (raw?.json || (raw?.header && AUTH_FOLD_START.test(line))) applyCodexLine(state, line);
+};
+// A cloned state does not carry the context used to classify folds or JSON continuations.
+applyCodexLine.canReadLiveLine = (state, line) => !buffersEventLine(rawDiagnosticContexts.get(state), line);
+
 function tailText(state, stderrTail) {
   return [
     ...(state.rawTail ?? []).slice(-2),
-    String(stderrTail ?? '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' '),
-  ].filter(Boolean).join(' | ').slice(0, 700);
+    codexStateDiagnostic(stderrTail ?? '', state).trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' '),
+  ].filter(Boolean).join(' | ');
 }
 
 export function codexTurnOutcome({ state, exitCode = null, cancelled = false, stderrTail = '' } = {}) {
   if (cancelled) return { state: 'cancelled' };
-  const tail = tailText(state, stderrTail);
+  const pending = rawDiagnosticContexts.get(state);
+  if (pending?.json) flushRawJson(state, pending);
+  if (state.turnFailed || (exitCode !== 0 && !state.turnCompleted)) {
+    state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail);
+  }
   if (state.failureQuota && (state.turnFailed || !state.turnCompleted)) {
     return { state: 'failed', error: state.failureQuota };
   }
+  const tail = codexStateDiagnostic(tailText(state, stderrTail), state).slice(0, 700);
+  const failure = state.failureMessage && codexStateDiagnostic(state.failureMessage, state);
   if (state.turnFailed) {
     return {
       state: 'failed',
       error: {
         code: 'codex-cli-turn-failed',
-        message: (state.failureMessage || 'Codex CLI reported turn failure.') + (tail ? ` Output: ${tail}` : ''),
+        message: (failure || 'Codex CLI reported turn failure.') + (tail ? ` Output: ${tail}` : ''),
       },
     };
   }
@@ -1251,7 +2455,7 @@ export function codexTurnOutcome({ state, exitCode = null, cancelled = false, st
       error: {
         code: 'codex-cli-exit-nonzero',
         message: `Codex CLI exited with code ${exitCode ?? 'unknown'}.`
-          + (state.failureMessage ? ` It reported: ${state.failureMessage}` : '')
+          + (failure ? ` It reported: ${failure}` : '')
           + (tail ? ` Output: ${tail}` : ''),
       },
     };
@@ -1281,6 +2485,198 @@ function defaultSpawnWorker(turnDir, { priority, ...options } = {}) {
   );
 }
 
+function rememberCodexThread(state, threadId, home) {
+  const entries = Object.entries(state.threadHomes).filter(([id]) => id !== threadId);
+  entries.push([threadId, home]);
+  state.threadHomes = Object.fromEntries(entries.slice(-CODEX_THREAD_HOME_LIMIT));
+}
+
+async function readTurnCancellation(directory) {
+  return readJson(path.join(directory, CODEX_TURN_FILES.cancel));
+}
+
+function withoutCodexRouteEnv(env, route) {
+  if (!env) return env;
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !/^CODEX_HOME$/i.test(key)
+    && !(route.mode !== 'inherit' && /^(?:http|https|all|no)_proxy$/i.test(key))));
+}
+
+async function prepareCodexSnapshot(directory, snapshot) {
+  if (snapshot.phase === 'exited' && ['codex-cli-turn-failed', 'codex-cli-exit-nonzero', 'codex-cli-no-events']
+    .includes(snapshot.error?.code)) {
+    // The worker supplies a bounded stderr tail. Classify and redact with the
+    // full text so earlier quota evidence and complete URLs are available.
+    const stderr = await readFile(path.join(directory, CODEX_TURN_FILES.stderr), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return '';
+    });
+    snapshot.error = codexTurnOutcome({ state: snapshot, exitCode: snapshot.exitCode, stderrTail: stderr }).error;
+    if (CODEX_AUTH_FAILURE.test(stderr)) snapshot.failureAuth = true;
+  }
+}
+
+async function runCodexHomeTurn(directory, turn, runCodexTurn) {
+  const pool = turn.codexHomePool;
+  const deadline = turn.timeoutMs ? Date.now() + turn.timeoutMs : Infinity;
+  const attempted = new Set();
+  const initial = await updateCodexHomesState(pool.statePath, state => {
+    const home = selectCodexHome(pool, state, { allowCooling: true, preferredHome: turn.route?.ok ? turn.route.codexHome : undefined });
+    const switched = hasCodexHomeSwitched(state, pool.defaultHome)
+      || codexHomeKey(home.codexHome) !== codexHomeKey(pool.defaultHome);
+    if (switched) state.hasSwitched = true;
+    state.activeHome = home.codexHome;
+    return { home, threadHomes: state.threadHomes };
+  });
+  let home = initial.home;
+  let resume = Boolean(turn.resume && turn.threadId
+    && await canResumeCodexThread(home.codexHome, turn.threadId, initial.threadHomes));
+  let anyLaunched = false;
+  for (;;) {
+    const codexHome = home.codexHome;
+    let route = await resolveCodexHomeRoute(home, pool.baseRoute);
+    const diagnostics = codexDiagnosticContext({ ...turn, route });
+    const reportConfig = turn.reportConfig && {
+      ...turn.reportConfig,
+      callerEnv: withoutCodexRouteEnv(turn.reportConfig.callerEnv, route),
+      env: withoutCodexRouteEnv(turn.reportConfig.env, route),
+    };
+    const callerEnv = withoutCodexRouteEnv(turn.callerEnv, route);
+    let cancelled = await readTurnCancellation(directory);
+    if (!cancelled && Date.now() < deadline && route.mode === 'inherit') {
+      const proxyEnv = { ...process.env };
+      for (const extra of [reportConfig?.callerEnv, callerEnv, reportConfig?.env]) {
+        for (const [key, value] of Object.entries(extra ?? {})) {
+          if (INHERITED_PROXY_ENV.test(key) && value != null) proxyEnv[key] = String(value);
+        }
+      }
+      route = await validateInheritedCodexProxy(route, proxyEnv);
+      cancelled = await readTurnCancellation(directory);
+    }
+    if (route.ok === false && !cancelled && Date.now() < deadline) {
+      attempted.add(codexHome);
+      const next = await updateCodexHomesState(pool.statePath, state => {
+        const selected = selectCodexHome(pool, state, { attempted });
+        if (selected) {
+          state.activeHome = selected.codexHome;
+          if (codexHomeKey(selected.codexHome) !== codexHomeKey(pool.defaultHome)) state.hasSwitched = true;
+        }
+        return selected;
+      });
+      if (next) {
+        home = next;
+        resume = false;
+        continue;
+      }
+    }
+    if (route.error) route = { ...route, error: redactCodexDiagnostic(route.error, diagnostics) };
+    const threadId = resume ? turn.threadId : null;
+    const state = createCodexTurnState({ ...turn, threadId, message: turn.rawMessage, route,
+      requestedModel: turn.model, requestedEffort: turn.effort }, diagnostics);
+    state.startedAt = turn.startedAt;
+    state.workerPid = process.pid;
+    if (route.ok === false || cancelled || Date.now() >= deadline) {
+      const now = new Date().toISOString();
+      await writeJsonFile(directory, CODEX_TURN_FILES.state, {
+        ...state, phase: 'exited', state: cancelled ? 'cancelled' : 'failed', endedAt: now, updatedAt: now,
+        ...(cancelled ? {} : { error: route.ok === false
+          ? { code: route.code ?? 'proxy-unavailable', message: route.error, notSent: !anyLaunched }
+          : { code: 'turn-timeout', message: 'Codex CLI turn exceeded its timeout.' } }),
+      }, { retryMs: 3000, diagnostics });
+      return;
+    }
+
+    const args = buildCodexCliArgs({ ...turn, threadId, resume, codexHome, reportConfig,
+      turnDir: directory, serviceTier: turn.serviceTier ?? false });
+    const prompt = codexCallbackPrompt({
+      serverName: reportConfig?.serverName, name: turn.name, message: turn.rawMessage, isResume: resume,
+    });
+    const attemptStarted = Date.now();
+    const isRetry = anyLaunched;
+    attempted.add(codexHome);
+    if (isRetry) {
+      // The worker's reader starts at byte zero on each attempt.
+      await writeFile(path.join(directory, CODEX_TURN_FILES.stdout), '');
+      await writeFile(path.join(directory, CODEX_TURN_FILES.stderr), '');
+    }
+    await writeJsonFile(directory, CODEX_TURN_FILES.turn, {
+      ...turn, workerPid: process.pid, args, route, threadId, resume, prompt, reportConfig,
+      callerEnv,
+      // The initial attempt already claimed the one-shot compact-switch grant.
+      ...(isRetry ? { compactSwitchFrom: undefined } : {}),
+    }, { retryMs: 3000 });
+    await writeJsonFile(directory, CODEX_TURN_FILES.state, state, { retryMs: 3000, diagnostics });
+
+    const launchEnv = codexLaunchEnvironment({ ...turn, route, callerEnv, reportConfig }, process.env, directory);
+    const recordOwnedThread = recordOwnedCodexThreads(launchEnv.CODEX_HOME);
+    let nextHome;
+    let deferredState;
+    let cageStopped = false;
+    const beforePublish = async snapshot => {
+      const newThread = await recordOwnedThread(snapshot);
+      const terminal = snapshot.phase === 'exited';
+      await prepareCodexSnapshot(directory, snapshot);
+      const notSent = snapshot.notSent === true || snapshot.error?.notSent === true;
+      if (terminal && !notSent) anyLaunched = true;
+      const quota = terminal && snapshot.error?.code === 'insufficient_quota';
+      const succeeded = terminal && snapshot.state === 'ended';
+      const authFailed = terminal && snapshot.state === 'failed' && (snapshot.failureAuth
+        || snapshot.error?.code === 'codex-cli-auth-required' || CODEX_AUTH_FAILURE.test(snapshot.error?.message));
+      const proxyNotSent = terminal && snapshot.state === 'failed' && snapshot.error?.code === 'proxy-unavailable'
+        && notSent && !snapshot.sessionStarted;
+      const canRetry = (quota || authFailed || proxyNotSent) && !snapshot.toolMayHaveSideEffects && Date.now() < deadline
+        && !(await readTurnCancellation(directory));
+      if (terminal && notSent && anyLaunched) {
+        if (snapshot.notSent === true) snapshot.notSent = false;
+        if (snapshot.error?.notSent === true) snapshot.error = { ...snapshot.error, notSent: false };
+      }
+      if (!newThread && !quota && !succeeded && !canRetry) return false;
+      nextHome = await updateCodexHomesState(pool.statePath, state => {
+        if (newThread) rememberCodexThread(state, newThread, codexHome);
+        if (succeeded && state.exhaustedHomes[codexHome]?.exhaustedAt <= attemptStarted) {
+          delete state.exhaustedHomes[codexHome];
+        }
+        if (quota) {
+          const now = Date.now();
+          state.exhaustedHomes[codexHome] = {
+            exhaustedAt: now, cooldownUntil: now + pool.cooldownMs, code: snapshot.error.code,
+          };
+        }
+        const next = canRetry ? selectCodexHome(pool, state, { attempted }) : undefined;
+        const active = next ?? (quota ? selectCodexHome(pool, state) : undefined);
+        if (active) {
+          state.activeHome = active.codexHome;
+          if (codexHomeKey(active.codexHome) !== codexHomeKey(pool.defaultHome)) state.hasSwitched = true;
+        }
+        return next;
+      });
+      if (nextHome) deferredState = snapshot;
+      return Boolean(nextHome);
+    };
+
+    await codexAttemptState.run({ directory, diagnostics, beforePublish }, () => runCodexTurn({
+      directory, launchEnv,
+      timeoutMs: Number.isFinite(deadline) ? Math.max(1, deadline - Date.now()) : 0,
+      killCage: async options => {
+        const result = await killProcessCage(options);
+        cageStopped = result.ok === true;
+        return result;
+      },
+    }));
+    if (!nextHome) return;
+    if (await readTurnCancellation(directory)) {
+      await writeJsonFile(directory, CODEX_TURN_FILES.state, { ...deferredState, state: 'cancelled', error: null },
+        { retryMs: 3000, diagnostics });
+      return;
+    }
+    if (!cageStopped) {
+      await writeJsonFile(directory, CODEX_TURN_FILES.state, deferredState, { retryMs: 3000, diagnostics });
+      return;
+    }
+    home = nextHome;
+    resume = false;
+  }
+}
+
 export function startCodexTurn(input = {}, deps = {}) {
   const priority = input?.priority ?? deps?.priority;
   const admissionInput = priority === undefined ? input : { ...input, priority };
@@ -1293,26 +2689,29 @@ async function startCodexTurnWithSlot({
   directory,
   workspace,
   name,
-  threadId,
-  resume = false,
+  resumeThreadId,
+  threadId = resumeThreadId,
+  resume = Boolean(resumeThreadId),
   message,
   model,
   effort,
+  serviceTier,
   reportConfig,
   callerEnv,
-  readOnly = false,
   requestId,
+  compactSwitchFrom,
   agentId,
   taskId,
   sessionId,
-  route,
+  route: inputRoute,
   config,
-  timeoutMs,
-  timeoutMinutes,
+  codexHomesStatePath,
+  timeout, timeoutMs, timeoutMinutes,
   managedResources,
   priority,
   writeBlockReason,
-} = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission, priority: depsPriority } = {}) {
+} = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission, priority: depsPriority,
+  codexHomesStatePath: depsStatePath, resolveRoute = resolveCliRoute, checkProxy } = {}) {
   const spec = normalizeCliSpec(cli);
   if (!spec) throw fail('invalid-cli', 'A Codex CLI path is required.');
   if (!directory || !path.isAbsolute(directory)) throw fail('invalid-turn-dir', 'Turn directory must be an absolute path.');
@@ -1324,27 +2723,55 @@ async function startCodexTurnWithSlot({
   };
   checkWrite();
 
-  const fullPrompt = codexCallbackPrompt({
+  const promptInput = {
     serverName: reportConfig?.serverName ?? DEFAULT_CODEX_CALLBACK_SERVER,
     name,
     message,
-    isResume: resume,
-  });
+  };
+  const requestedPrompt = codexCallbackPrompt({ ...promptInput, isResume: resume });
   const resolvedCallerEnv = callerEnv ?? reportConfig?.callerEnv ?? null;
-  const workerEnv = headlessWorkerEnvironment(buildCliProxyEnv(managedCliEnv(env), route));
-  const launchEnv = { ...workerEnv, ...reportConfig?.callerEnv, ...resolvedCallerEnv, ...reportConfig?.env };
-  let mcpServers;
-  if (hasCallbackCommand(reportConfig) && isManagedReport(reportConfig)) {
-    mcpServers = await readManagedMcpServers(spec, workspace, launchEnv);
-    checkWrite();
-  }
-  const args = buildCodexCliArgs({ workspace, threadId, resume: Boolean(resume && threadId), model, effort,
-    reportConfig, readOnly, turnDir: directory, mcpServers });
-  const fingerprint = createHash('sha256').update(JSON.stringify({
-    workspace, fullPrompt, model: model ?? null, effort: effort ?? null,
-    threadId: threadId ?? null, resume, readOnly, command: spec,
-  })).digest('hex');
+  const route = inputRoute ?? await resolveRoute({
+    target: 'codex-cli', config, env, requireProxy: config?.requireProxy === true,
+    ...(checkProxy ? { checkProxy } : {}),
+  });
+  const baseRoute = route[BASE_CODEX_ROUTE] ?? route;
+  const configFile = config?.configFile || env.FUTUREAIDE_CONFIG;
+  const entries = resolveCodexFallbackHomes(config, env, configFile ? path.dirname(path.resolve(configFile)) : workspace);
+  const routeFailure = failed => fail(failed.code || 'proxy-unavailable',
+    failed.error || 'Codex CLI proxy route is unavailable.',
+    { terminal: true, notSent: true, route: publicRouteSummary(failed) });
+  if (entries === undefined && route.ok === false) throw routeFailure(route);
 
+  const baseWorkerEnv = headlessWorkerEnvironment(managedCliEnv(env));
+  const extraEnv = { ...reportConfig?.callerEnv, ...resolvedCallerEnv, ...reportConfig?.env };
+  const launchEnv = codexLaunchEnvironment({ workspace, route, reportConfig, callerEnv: resolvedCallerEnv }, baseWorkerEnv);
+  const codexHome = launchEnv.CODEX_HOME;
+  const resolvedServiceTier = resolveCodexServiceTier({ serviceTier, config, env: launchEnv });
+  if (baseRoute.ok === false && entries?.every(home => home.enabled === false || (home.proxy ?? home.proxyPort) === undefined)) {
+    throw routeFailure(baseRoute);
+  }
+  const pool = await codexHomePool(entries, { route: baseRoute, env: { ...baseWorkerEnv, ...extraEnv }, directory: workspace,
+    config: config ?? {}, statePath: codexHomesStatePath ?? depsStatePath, explicitHomes: usesExplicitCodexHomes(config, env) });
+  if (baseRoute.ok === false && pool?.homes.every(home => (home.proxy ?? home.proxyPort) === undefined)) {
+    throw routeFailure(baseRoute);
+  }
+  const fingerprint = createHash('sha256').update(JSON.stringify({
+    workspace, fullPrompt: requestedPrompt, model: model ?? null, effort: effort ?? null,
+    threadId: threadId ?? null, resume, command: spec,
+  })).digest('hex');
+  resume = Boolean(resume && threadId);
+  if (!pool && resume) {
+    const statePath = resolveCodexHomesStatePath(codexHome, configFile, codexHomesStatePath ?? depsStatePath);
+    const state = await readJson(statePath).catch(() => undefined);
+    resume = await canResumeCodexThread(codexHome, threadId, state?.threadHomes);
+  }
+  if (!resume) threadId = null;
+  const fullPrompt = codexCallbackPrompt({ ...promptInput, isResume: resume });
+  const compactSwitch = managedCompactSwitchServer(config, resolvedCallerEnv, directory, env);
+  const args = pool ? [] : buildCodexCliArgs({ workspace, threadId, resume: Boolean(resume && threadId), model, effort,
+    serviceTier: resolvedServiceTier ?? false,
+    reportConfig, turnDir: directory, codexHome,
+    compactSwitch });
   await mkdir(directory, { recursive: true });
   const startedAt = new Date().toISOString();
   const ownerPath = path.join(directory, CODEX_TURN_FILES.owner);
@@ -1367,28 +2794,26 @@ async function startCodexTurnWithSlot({
     return { accepted: existing ? existing.state === 'running' : true, duplicate: true, workerPid: existing?.workerPid ?? null };
   }
 
-  const state = createCodexTurnState({
-    requestId, agentId, taskId, sessionId, threadId, workspace,
-    message, requestedModel: model ?? null, requestedEffort: effort ?? null, route,
-  });
   const turn = {
     version: 1,
     requestId: requestId ?? null,
+    ...(compactSwitchFrom ? { compactSwitchFrom } : {}),
     agentId: agentId ?? null,
     taskId: taskId ?? null,
     sessionId: sessionId ?? null,
     workspace,
+    ...(pool ? { name, codexHomePool: pool, compactSwitch } : {}),
     prompt: fullPrompt,
     rawMessage: message,
     threadId: threadId ?? null,
     resume: Boolean(resume && threadId),
     model: model ?? null,
     effort: effort ?? null,
-    timeoutMs: resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config }),
+    serviceTier: resolvedServiceTier,
+    timeoutMs: resolveTurnTimeoutMs({ timeout, timeoutMs, timeoutMinutes, config }),
     reportConfig: reportConfig ?? null,
     args,
     callerEnv: resolvedCallerEnv,
-    readOnly,
     route: route ?? null,
     command: spec.command,
     prefixArgs: spec.prefixArgs,
@@ -1396,26 +2821,43 @@ async function startCodexTurnWithSlot({
     workerPid: null,
   };
 
+  const diagnostics = codexDiagnosticContext(turn, env);
+  const state = createCodexTurnState({
+    requestId, agentId, taskId, sessionId, threadId, workspace,
+    message, requestedModel: model ?? null, requestedEffort: effort ?? null, route,
+  }, diagnostics);
   await writeFile(path.join(directory, CODEX_TURN_FILES.prompt), fullPrompt, 'utf8');
   await writeJsonFile(directory, CODEX_TURN_FILES.turn, turn);
-  await writeJsonFile(directory, CODEX_TURN_FILES.state, state);
+  await writeJsonFile(directory, CODEX_TURN_FILES.state, state, { diagnostics });
 
   const effectivePriority = priority ?? depsPriority;
-  const worker = await spawnWorker(directory, {
-    env: workerEnv,
-    route,
-    config,
-    managedResources,
-    admission,
-    writeBlockReason,
-    ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
-  });
+  let worker;
+  try {
+    worker = await spawnWorker(directory, {
+      env: pool ? baseWorkerEnv : buildCliProxyEnv(baseWorkerEnv, route),
+      route,
+      config,
+      managedResources,
+      admission,
+      writeBlockReason,
+      ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
+    });
+  } catch (error) {
+    error.message = redactCodexDiagnostic(error.message, diagnostics);
+    if (!error.notSent && (error.syscall?.startsWith('spawn') || error.code === 'ENOENT')) {
+      Object.assign(state, { state: 'failed', phase: 'exited', endedAt: new Date().toISOString(),
+        error: { code: 'codex-cli-spawn-failed', message: 'The detached Codex CLI worker did not start: '
+          + String(error.message).slice(0, 400) } });
+      await writeJsonFile(directory, CODEX_TURN_FILES.state, state, { diagnostics });
+    }
+    throw error;
+  }
   const claimedTurn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
   const workerPid = (Number.isSafeInteger(claimedTurn?.workerPid) && claimedTurn.workerPid > 0)
     ? claimedTurn.workerPid
     : (Number.isSafeInteger(worker?.pid) ? worker.pid : null);
   turn.workerPid = workerPid;
-  await writeJsonFile(directory, CODEX_TURN_FILES.turn, { ...(claimedTurn ?? {}), ...turn, workerPid }).catch(() => undefined);
+  if (!pool) await writeJsonFile(directory, CODEX_TURN_FILES.turn, { ...(claimedTurn ?? {}), ...turn, workerPid }).catch(() => undefined);
 
   return { accepted: true, duplicate: false, workerPid };
 }
@@ -1444,10 +2886,85 @@ async function readTurnState(directory, turn, { checkTerminal = false } = {}) {
   return state;
 }
 
-async function workerLostError(directory, message) {
+function collectDiagnosticProxies(value, proxies) {
+  if (typeof value === 'string') {
+    for (const proxy of findCredentialedProxyUrls(value)) {
+      if (splitProxyUrlUserInfo(proxy)) proxies.add(proxy);
+    }
+  } else if (value && typeof value === 'object') {
+    for (const entry of Object.values(value)) collectDiagnosticProxies(entry, proxies);
+  }
+}
+
+async function readDiagnosticLogProxies(directory) {
+  const [stderr, stdout] = await Promise.all([CODEX_TURN_FILES.stderr, CODEX_TURN_FILES.stdout]
+    .map(name => readFile(path.join(directory, name), 'utf8').catch(() => '')));
+  const logProxies = new Set();
+  collectDiagnosticProxies(stderr, logProxies);
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.includes('://') || !line.includes('@')) continue;
+    let event;
+    try { event = JSON.parse(line); }
+    catch { event = line; }
+    collectDiagnosticProxies(event, logProxies);
+  }
+  return logProxies;
+}
+
+async function snapshotDiagnosticContext(directory, turn, state) {
+  const version = state.diagnosticsRedacted;
+  if (version === DIAGNOSTICS_REDACTION_VERSION) return codexDiagnosticContext(turn, null);
+
+  const published = Number.isInteger(version) && version >= 2 && version < DIAGNOSTICS_REDACTION_VERSION;
+  const logProxies = await readDiagnosticLogProxies(directory);
+  const snapshotProxies = new Set();
+  collectDiagnosticProxies(state, snapshotProxies);
+
+  const hasTurnInheritedProxy = turnProxyEnvironments(turn ?? {}).some(env =>
+    Object.entries(env ?? {}).some(([key, value]) => INHERITED_PROXY_ENV.test(key)
+      && typeof value === 'string' && splitProxyUrlUserInfo(value.trim())));
+  const needsEvidence = Boolean(turn?.route?.mode && turn.route.mode !== 'inherit') && !hasTurnInheritedProxy;
+  const turnProxies = diagnosticProxies(turn ?? {}, published || needsEvidence ? undefined : process.env);
+  const attributableProxies = [...turnProxies, ...logProxies];
+  const diagnostics = {
+    redactProxies: compileProxyRedactor([...attributableProxies, ...snapshotProxies]),
+    redactHomes: compileHomeRedactor(codexDiagnosticHomes(turn)),
+    checkLegacyCredentials: true,
+  };
+  if (needsEvidence && !published) {
+    const rawSnapshotTexts = [state.error?.message, state.lastStep, state.lastActivity, state.failureMessage, ...(state.rawTail ?? [])]
+      .filter(text => typeof text === 'string');
+    const redactAttributed = compileProxyRedactor(attributableProxies);
+    diagnostics.omitLegacyDiagnostics = !rawSnapshotTexts.some(text => redactAttributed(text) !== text)
+      || rawSnapshotTexts.some(text => redactLegacySnapshotText(text, diagnostics).omitted);
+  }
+  return diagnostics;
+}
+
+function hasUnresolvedProxyCredentials(text) {
+  // A mixed legacy diagnostic can contain bare userinfo from a second proxy.
+  // Recognize ordinary URL, email, drive-path and TLS alert syntax first.
+  if (/(?:^|[\s<>"'|()[\]{},;=])(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')[ \t]*:[ \t]*[^\s]/.test(text)) return true;
+  if (/(?:^|[\s<>"'|()[\]{},;=])[\w.%+@-]+:'/.test(text)) return true;
+  const prose = text.replace(/\bTLS alert:[a-z_]+\b/gi, '')
+    .replace(/(?<![A-Za-z0-9_@:/.-])(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![A-Za-z0-9_@:/.-])/g, ' ');
+  for (const [token] of prose.matchAll(/[^\s<>"'|()[\]{},;]+/g)) {
+    if (!token.includes(':')) continue;
+    const candidate = /(?:^|[^\w.%+@-])([\w.%+@-]+:.+)/.exec(token)?.[1];
+    if (!candidate) continue;
+    if (/^[a-z][a-z\d+.-]*:\/\//i.test(candidate)) {
+      if (redactConfiguredProxyUrl(candidate) !== candidate) return true;
+    } else if (!/^[a-z]:[/\\]/i.test(candidate) && !/^[\w-]+:[\w.+-]+@[\w.-]+\.[a-z]+$/i.test(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function workerLostError(directory, message, diagnostics) {
   const stderr = await readFile(path.join(directory, CODEX_TURN_FILES.workerStderr), 'utf8').catch(() => '');
-  const diagnostic = stderr.split(/\r?\n/).find(line => line.startsWith(CODEX_WORKER_ERROR_PREFIX))
-    ?.slice(CODEX_WORKER_ERROR_PREFIX.length, CODEX_WORKER_ERROR_PREFIX.length + 400);
+  const line = stderr.split(/\r?\n/).find(line => line.startsWith(CODEX_WORKER_ERROR_PREFIX));
+  const diagnostic = line && redactCodexDiagnostic(line.slice(CODEX_WORKER_ERROR_PREFIX.length), diagnostics).slice(0, 400);
   return { code: 'codex-turn-worker-lost', message: diagnostic ? `${message} Worker error: ${diagnostic}` : message };
 }
 
@@ -1471,13 +2988,16 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
       messagesDropped: 0,
       sessionStarted: false,
       ...(alive ? {} : {
-        error: await workerLostError(directory, 'The detached Codex CLI worker exited before writing state.json.'),
+        error: await workerLostError(directory, 'The detached Codex CLI worker exited before writing state.json.',
+          codexDiagnosticContext(turn)),
       }),
       workerPid: turn.workerPid ?? null,
       codexPid: null,
+      waitingInFlight: false,
       lastStep: null,
       lastEventAt: turn.startedAt ?? null,
       startedAt: turn.startedAt ?? null,
+      ...(alive ? { executionPending: true } : {}),
       endedAt: null,
     };
   }
@@ -1497,6 +3017,7 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
     if (TERMINAL_STATES.includes(latest?.state)) state = latest;
   }
 
+  const diagnostics = await snapshotDiagnosticContext(directory, turn, state);
   let reported = state.state === undefined ? 'running' : state.state;
   let error = state.error ?? undefined;
   if (!TERMINAL_STATES.includes(reported)) {
@@ -1508,14 +3029,15 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
     } else if (owned.length) {
       reported = 'failed';
       error = await workerLostError(directory,
-        'The detached Codex CLI worker exited without recording a final state, and no owned process remains.');
+        'The detached Codex CLI worker exited without recording a final state, and no owned process remains.', diagnostics);
     } else if (!fresh) {
       reported = 'failed';
       error = await workerLostError(directory,
-        'The detached Codex CLI worker missed its heartbeat window and is treated as gone.');
+        'The detached Codex CLI worker missed its heartbeat window and is treated as gone.', diagnostics);
     }
   }
 
+  const lastActivity = state.lastActivity ?? previousTurnActivity(state.lastStep);
   return {
     directory,
     state: reported === 'completed' ? 'ended' : reported,
@@ -1526,17 +3048,20 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
     requestedModel: state.requestedModel ?? turn?.model ?? null,
     actualEffort: state.actualEffort ?? state.requestedEffort ?? turn?.effort ?? null,
     usage: state.usage ?? null,
-    messages: state.messages ?? [],
+    messages: redactMessages(state.messages ?? [], diagnostics),
     messagesDropped: state.messagesDropped ?? 0,
-    ...(error ? { error } : {}),
+    ...(error ? { error: redactSnapshotError(error, diagnostics) } : {}),
     sessionStarted: state.sessionStarted === true,
     notSent: state.notSent === true || state.error?.notSent === true,
     workerPid,
     codexPid,
-    lastStep: state.lastStep ?? null,
-    lastActivity: state.lastActivity ?? previousTurnActivity(state.lastStep),
+    waitingInFlight: reported === 'running' && state.waitingInFlight === true,
+    lastStep: state.lastStep ? redactActivity(String(state.lastStep), diagnostics) : null,
+    lastActivity: redactActivity(lastActivity, diagnostics),
     lastEventAt: state.lastEventAt ?? state.updatedAt ?? state.startedAt ?? turn?.startedAt ?? null,
     startedAt: state.startedAt ?? turn?.startedAt ?? null,
+    executionStartedAt: state.executionStartedAt ?? null,
+    ...(reported === 'running' && state.phase === 'starting' ? { executionPending: true } : {}),
     endedAt: state.endedAt ?? null,
   };
 }
@@ -1613,7 +3138,7 @@ function ownsTurnProcess(identity, { directory, threadId, requestId, startedAt }
   return markers.some(marker => text.includes(marker.toLowerCase()));
 }
 
-async function markCancelled(directory, state) {
+async function markCancelled(directory, turn, state) {
   const time = new Date().toISOString();
   await writeJsonFile(directory, CODEX_TURN_FILES.state, {
     ...state,
@@ -1623,7 +3148,7 @@ async function markCancelled(directory, state) {
     heartbeatAt: time,
     endedAt: state.endedAt ?? time,
     error: null,
-  });
+  }, { diagnostics: await snapshotDiagnosticContext(directory, turn, state) });
 }
 
 export async function cancelCodexTurn(directory, { expectedRequestId,
@@ -1637,15 +3162,6 @@ export async function cancelCodexTurn(directory, { expectedRequestId,
   if (expectedRequestId !== undefined && turn?.requestId !== expectedRequestId) {
     return { ok: false, stopped: false, note: 'The original turn request does not match.' };
   }
-  // A native session survives multiple turns. Only use this turn's directory
-  // and request ID when preempting, including for orphan discovery.
-  const stopCage = async options => {
-    const result = await killCage(expectedRequestId === undefined ? options : { ...options, sessionId: undefined });
-    if (expectedRequestId !== undefined && result?.ok === false) {
-      throw fail('preempt-cage-still-running', 'The original process cage could not be reaped.');
-    }
-    return result;
-  };
   const state = await readTurnState(directory, turn, { checkTerminal: true });
   const pids = {
     worker: recordedWorkerPid(turn, state),
@@ -1655,109 +3171,161 @@ export async function cancelCodexTurn(directory, { expectedRequestId,
     return { ok: true, cancelled: false, stopped: true, state: null, pids, remaining: [] };
   }
   const recorded = [...new Set([pids.worker, pids.codex].filter(pid => Number.isSafeInteger(pid) && pid > 0))];
-  const alive = () => recorded.filter(pid => isAlive(pid));
+  const exited = new Set();
+  const reused = [];
+  const markReused = pid => { if (!reused.includes(pid)) reused.push(pid); };
+  const blocking = (pids = recorded) => pids.filter(pid => {
+    if (!isAlive(pid)) { exited.add(pid); return false; }
+    if (exited.has(pid)) markReused(pid);
+    return !exited.has(pid) && !reused.includes(pid);
+  });
   const requestedAt = new Date().toISOString();
   const requestId = state?.requestId ?? turn?.requestId ?? null;
   const sessionId = state?.sessionId ?? turn?.sessionId ?? null;
+  // A session survives multiple turns. Scope preemption to the original request.
+  const cageMarkers = { turnDir: directory, runId: requestId,
+    sessionId: expectedRequestId === undefined ? sessionId : undefined };
+  const stopCage = async () => {
+    blocking();
+    const result = await killCage({ pids: [], ...cageMarkers });
+    if (result?.ok !== false) return;
+    const note = 'The original process cage could not be reaped.';
+    if (expectedRequestId !== undefined) throw fail('preempt-cage-still-running', note);
+    return { ok: false, cancelled: false, stopped: false, cleanupPending: true, state: state?.state ?? 'running',
+      pids, remaining: blocking(), reusedPids: reused, note };
+  };
   const markers = {
     directory,
     threadId: expectedRequestId === undefined ? state?.threadId ?? turn?.threadId ?? null : undefined,
     requestId,
     startedAt: state?.startedAt ?? turn?.startedAt ?? null,
   };
-
-  if (TERMINAL_STATES.includes(state?.state)) {
-    const surviving = alive();
-    if (surviving.length) {
-      const identities = await commandLines(surviving);
-      const ours = [];
-      const reused = [];
-      for (const pid of surviving) {
-        const identity = identities?.get?.(pid) ?? { text: null, creationDate: null, ok: false };
-        if (!identity.ok || !identity.text) continue;
-        if (ownsTurnProcess(identity, markers)) ours.push(pid);
-        else reused.push(pid);
-      }
-      if (ours.length) {
-        for (const pid of ours) await killTree(pid);
-        await stopCage({ pids: ours, turnDir: directory, runId: requestId, sessionId });
-        const deadline = Date.now() + confirmMs;
-        let stillOurs = ours.filter(pid => isAlive(pid));
-        while (stillOurs.length && Date.now() < deadline) {
-          await delay(100);
-          stillOurs = ours.filter(pid => isAlive(pid));
+  const killOwnedTrees = async ours => {
+    const firstPid = ours.keys().next().value;
+    for (const [pid, initialIdentity] of ours) {
+      if (!blocking([pid]).length) continue;
+      let identity = initialIdentity;
+      if (pid !== firstPid) {
+        // Killing an earlier tree can free this pid before the next kill.
+        try { identity = (await commandLines([pid]))?.get?.(pid); } catch { identity = null; }
+        if (!blocking([pid]).length) continue;
+        if (!identity?.ok || !identity.text) continue;
+        if (!ownsTurnProcess(identity, markers) || (initialIdentity.creationDate && identity.creationDate
+            && initialIdentity.creationDate !== identity.creationDate)) {
+          markReused(pid);
+          continue;
         }
-        if (stillOurs.length) {
-          return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining: stillOurs,
-            note: `Processes still alive after terminal cleanup: ${stillOurs.join(', ')}.` };
-        }
-        return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
       }
-      await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
-      const nonReused = surviving.filter(pid => isAlive(pid) && !reused.includes(pid));
-      if (nonReused.length) {
-        return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining: nonReused,
-          note: 'Turn already ended; recorded processes are still alive and will not be killed by recycled pid.' };
+      if (killTree !== killProcessTree) {
+        await killTree(pid);
+      } else {
+        const result = await killVerifiedProcessTree(pid, { ...cageMarkers, creationDate: identity.creationDate });
+        if (result.reused) markReused(pid);
+        if (result.exited) exited.add(pid);
       }
-      return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
     }
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
-    return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
-  }
-
-  if (!recorded.length) {
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+  };
+  const terminal = TERMINAL_STATES.includes(state?.state);
+  if (!terminal && !recorded.length) {
+    const pending = await stopCage();
+    if (pending) return pending;
     return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining: [],
       note: 'Worker has not recorded any pid yet; retry cancel shortly.' };
   }
 
-  await writeJsonFile(directory, CODEX_TURN_FILES.cancel, { requestId, requestedAt, stopped: null, pids });
-  const targets = alive();
-  if (!targets.length) {
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
-    const latest = await readTurnState(directory, turn, { checkTerminal: true });
-    const current = TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled';
-    if (!TERMINAL_STATES.includes(latest?.state) && (latest ?? state)) {
-      await markCancelled(directory, latest ?? state);
+  if (!terminal) {
+    await writeJsonFile(directory, CODEX_TURN_FILES.cancel, { requestId, requestedAt, stopped: null, pids });
+  }
+  const targets = blocking();
+  const ours = new Map();
+  if (targets.length) {
+    let identities;
+    try { identities = await commandLines(targets); } catch { /* ownership remains unknown */ }
+    for (const pid of blocking(targets)) {
+      const identity = identities?.get?.(pid);
+      if (!identity?.ok || !identity.text) continue;
+      if (ownsTurnProcess(identity, markers)) ours.set(pid, identity);
+      else markReused(pid);
     }
-    await writeJsonFile(directory, CODEX_TURN_FILES.cancel, { requestId, requestedAt, stopped: true, remaining: [], pids });
-    return { ok: true, cancelled: current === 'cancelled', stopped: true, state: current, pids, remaining: [] };
   }
+  await killOwnedTrees(ours);
+  const pending = await stopCage();
+  if (pending) return pending;
 
-  const identities = await commandLines(targets);
-  const ours = [];
-  const reused = [];
-  for (const pid of targets) {
-    const identity = identities?.get?.(pid) ?? { text: null, creationDate: null, ok: false };
-    if (!identity.ok || !identity.text) continue;
-    if (ownsTurnProcess(identity, markers)) ours.push(pid);
-    else reused.push(pid);
-  }
-  if (!ours.length && !reused.length) {
-    await writeJsonFile(directory, CODEX_TURN_FILES.cancel, { requestId, requestedAt, stopped: false, remaining: targets, pids });
-    return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining: targets,
-      note: `Process identity for (${targets.join(', ')}) could not be verified, so nothing was killed.` };
-  }
-
-  for (const pid of ours) await killTree(pid);
-  await stopCage({ pids: ours, turnDir: directory, runId: requestId, sessionId });
-  const blocking = () => recorded.filter(pid => isAlive(pid) && !reused.includes(pid));
   const deadline = Date.now() + confirmMs;
   let remaining = blocking();
-  while (remaining.length && Date.now() < deadline) {
+  const shouldWait = () => terminal ? remaining.some(pid => ours.has(pid))
+    : remaining.length > 0 && (ours.size > 0 || reused.length > 0);
+  while (shouldWait() && Date.now() < deadline) {
     await delay(100);
     remaining = blocking();
   }
+  const toRecheck = remaining.filter(pid => ours.has(pid));
+  if (toRecheck.length) {
+    try {
+      const identities = await commandLines(toRecheck);
+      for (const pid of toRecheck) {
+        const identity = identities?.get?.(pid);
+        const initial = ours.get(pid);
+        if (identity?.ok && identity.text && (!ownsTurnProcess(identity, markers)
+            || (initial.creationDate && identity.creationDate && initial.creationDate !== identity.creationDate))) {
+          markReused(pid);
+        }
+      }
+    } catch { /* ownership remains unknown */ }
+    remaining = blocking();
+  }
+  if (terminal) {
+    if (remaining.length) {
+      return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining, reusedPids: reused,
+        note: `Processes still alive after terminal cleanup: ${remaining.join(', ')}.` };
+    }
+    return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [], reusedPids: reused };
+  }
   if (remaining.length) {
     await writeJsonFile(directory, CODEX_TURN_FILES.cancel, { requestId, requestedAt, stopped: false, remaining, pids });
-    return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining,
-      note: `Processes still alive after kill attempt: ${remaining.join(', ')}.` };
+    const note = ours.size || reused.length ? `Processes still alive after kill attempt: ${remaining.join(', ')}.`
+      : `Process identity for (${remaining.join(', ')}) could not be verified. Retry cancel shortly.`;
+    return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining, reusedPids: reused, note };
   }
 
   const latest = await readTurnState(directory, turn, { checkTerminal: true });
+  const current = TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled';
   await writeJsonFile(directory, CODEX_TURN_FILES.cancel, { requestId, requestedAt, stopped: true, remaining: [], pids });
   if (!TERMINAL_STATES.includes(latest?.state) && (latest ?? state)) {
-    await markCancelled(directory, latest ?? state);
+    await markCancelled(directory, turn, latest ?? state);
   }
-  return { ok: true, cancelled: true, stopped: true, state: TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled', pids, remaining: [] };
+  return { ok: true, cancelled: targets.length > 0 || current === 'cancelled', stopped: true, state: current,
+    pids, remaining: [], reusedPids: reused };
+}
+
+export async function runDetachedCodexTurn(directory, runSingleTurn) {
+  await attachCurrentProcessToJobCage().catch(() => undefined);
+  let turn;
+  try {
+    turn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
+    if (turn.codexHomePool) {
+      turn.workerPid = process.pid;
+      await writeJsonFile(directory, CODEX_TURN_FILES.turn, turn, { retryMs: 3000 });
+      await runCodexHomeTurn(directory, turn, runSingleTurn);
+    } else {
+      const launchEnv = codexLaunchEnvironment(turn, process.env, directory);
+      const recordOwnedThread = recordOwnedCodexThreads(launchEnv.CODEX_HOME);
+      await codexAttemptState.run({
+        directory, diagnostics: codexDiagnosticContext(turn), beforePublish: async snapshot => {
+          await recordOwnedThread(snapshot);
+          await prepareCodexSnapshot(directory, snapshot);
+        },
+      }, () => runSingleTurn({ directory, launchEnv }));
+    }
+    process.exit(0);
+  } catch (error) {
+    await killProcessCage({ pids: [], turnDir: directory }).catch(() => undefined);
+    const diagnostics = codexDiagnosticContext(turn, process.env);
+    const diagnostic = CODEX_WORKER_ERROR_PREFIX + redactCodexDiagnostic(error?.message ?? error, diagnostics);
+    await appendFile(path.join(directory, CODEX_TURN_FILES.workerStderr), diagnostic + '\n', { mode: 0o600 })
+      .catch(() => undefined);
+    console.error(diagnostic);
+    process.exit(1);
+  }
 }

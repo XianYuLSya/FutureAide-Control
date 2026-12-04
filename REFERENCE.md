@@ -1,13 +1,57 @@
-# FutureAide Control v2.6 reference
+# FutureAide Control v2.7 reference
 
 ## Dispatch and answers
 
-- Choose `codex-cli` (default), `claude-cli`, or `agy-cli` to run headlessly. Use `codex-desktop` for a configured desktop integration. Omit model and effort to use the target CLI's configured defaults.
-- Role labels are stateless: they auto-number member names (for example `backend` -> `backend1`), infer brand targets when the role is a CLI name (`codex`, `claude`, `agy`), and classify generic English managed tiers (`lead`, `reviewer`, `scout`, or `base`).
-- `futureaide_run({ role, message, workdir, worktree: true })` numbers members by their role. Omit `message` and `tasks` to reserve. For `tasks`, give 1–20 items with one message per item. An item can override the common `workdir`. Relative paths start at the direct caller's authorized workspace, and absolute paths must stay within it. An explicit `workdir` with `worktree: true` selects a Git checkout within that workspace. A new worktree can use a full `baseSha` in that checkout. Existing members keep their backend and worktree binding, and an explicit `workdir` must match their recorded source. Omitting `workdir` retains the workspace's existing checkout selection.
-- New names default to `once` unless an explicit lifetime chooses otherwise. For a busy member, `queue` adds work after current inputs. Use `urgent` or `steer` to prioritize an input. The backend may refuse when it cannot verify that the active turn can be stopped safely.
-- `futureaide_answer({ name, message })` answers the oldest pending question. Use `question_id` for a specific question or `questionIds` for several distinct questions.
-- The compact dispatch receipt carries the member `name`, effective `spec` and `timeoutMinutes`, a copyable `wakeCmd`, and the original `taskKey` when available. Copy the answer receipt's `wakeCmd` to wait for continued work. Batch receipts keep each item's success or failure, task key when available, and error details on failure. Use `detail: true` for the expanded receipt.
+- `futureaide_run({ name, message })` starts or continues a member. A batch uses `tasks` with 1–20 items, each with its own name and message. Give distinct names to parallel members.
+- Use `worktree: true` to isolate edits. Relative `workdir` starts at the caller’s authorized workspace. An absolute path must stay within it. An explicit `workdir` with `worktree: true` selects a Git checkout inside that workspace, and `baseSha` can pin a new worktree to a full commit SHA. If you supply a working directory for an existing worktree member, it must match that member’s binding.
+- New members default to `once`. For a busy member, `queue` adds work after current inputs. `urgent` prioritizes the input. Existing integrations may also specify `steer`. The backend may refuse when it cannot verify that the active turn can be stopped safely.
+- `futureaide_answer({ name, message })` answers the oldest pending question. Integrations that select exact questions can pass `question_id` or `questionIds`.
+- A successful dispatch returns `name`, `taskKey`, and `wakeCmd`. A batch returns `items` with the individual outcomes and a combined `wakeCmd`.
+- On the CLI, use `futureaide team run NAME --message TEXT` with `--target`, `--model`, `--effort`, or `--workdir` as needed. Run `futureaide team run --help` for the available options. For an out-of-scope `workdir`, select a directory within the caller workspace or ask the parent to dispatch from an authorized workspace.
+
+## Dispatch presets
+
+Set `presets` in the base JSON config or a named profile. Each key is a nonempty, case-sensitive name prefix without slashes or control characters. A profile inherits the base entries, replaces the entire entry for each prefix it defines, and removes an inherited entry by setting that prefix to `null`.
+
+```json
+{
+  "presets": {
+    "check": { "target": "codex-cli" },
+    "check-deep": { "target": "claude-cli", "worktree": true, "timeout": 60 }
+  }
+}
+```
+
+Each entry supplies at least one of `target` (`codex-cli`, `claude-cli`, or `agy-cli`), `model` or `effort` (nonempty strings), `lifetime` (`once` or `persistent`), `worktree` (boolean), and `timeout` (a tier or a positive integer in minutes).
+
+For a new member, the longest matching prefix of its leaf name (the last segment) provides the only preset. In the example, `check-deep-1` uses `check-deep`. Explicit dispatch values fill fields first, with per-task values taking precedence over shared batch values. The matching preset fills omitted fields, and runtime defaults fill any remaining fields. An explicit `worktree: false` or CLI `--no-worktree` overrides `worktree: true` in a preset.
+
+When both the request and the matching preset leave `target` unset, dispatch uses the default `codex-cli` if enabled. If `codex-cli` is disabled, dispatch asks for an explicit target and lists configured prefixes when available. Supply an enabled target or choose a name matching a preset with an enabled target.
+
+An existing member keeps its backend, lifetime, and worktree binding. Presets apply only to new names. A continuation can set `model`, `effort`, and `timeout` explicitly.
+
+## Visible models
+
+Set ordered arrays for `codex-cli`, `claude-cli`, or `agy-cli` in `~/.config/futureaide-control/models.json`. A custom FutureAide config can supply the arrays under `models` or point to a file with `modelsConfigPath`, relative to that config. FutureAide uses the first available source in this order. The `FUTUREAIDE_MODELS_CONFIG` file, inline `models`, the file at `modelsConfigPath`, then the default user file for the default runtime.
+
+An omitted backend uses its native catalog. An empty array allows no models. A configured backend uses the first model unless the user's native default is in its list. Status and dispatch read the current lists.
+
+For agy, use `gemini-4-carbon` with `low`, `medium`, or `high`, and `gemini-4-neon` with those tiers or `xhigh`. Both default to `high`. Listing a family enables its supported tier IDs and shows the family in status. Listing a full tier ID by itself allows that tier only. Neon maps `max` to `xhigh`.
+
+The owner can update one list with `futureaide models set <target> m1,m2` or restore native discovery with `futureaide models reset [target]`. Running `futureaide models` shows the effective lists. In `futureaide_status`, `modelCatalog[target]` gives the configured backend’s `models` and `defaultModel`.
+
+## Turn time limits
+
+| `timeout` | Default limit |
+| --- | --- |
+| `"low"` or omitted for a new member | 30 minutes |
+| `"medium"` | 120 minutes |
+| `"max"` | Unlimited |
+| Positive integer | That many minutes |
+
+Set `timeoutTiers` in the configuration or profile to override individual limits. Each value is a positive integer in minutes, or `0` or `null` for unlimited. For example, `{"timeoutTiers":{"low":45,"medium":180}}` sets the short and medium tiers and retains unlimited `max`. Set `timeout` on `futureaide_run`, a `tasks` entry, or `futureaide_team` with `resume` or `adopt`. Same-name dispatch, resume, and adoption inherit the member’s saved time limit if `timeout` is omitted. Same-name dispatch and resume also inherit model and effort when omitted.
+
+After `turn-timeout`, resume the member with `futureaide team resume NAME --timeout LIMIT` or `futureaide_team({ action: "resume", name, timeout })`. Choose a limit that gives the remaining work enough time.
 
 ## Worker resource limits
 
@@ -15,52 +59,51 @@ Set these numeric JSON fields in the base configuration or a named profile. A pr
 
 | Field | Default | Range and effect |
 | --- | ---: | --- |
-| `cpuHardCapPercent` | 85 | Integer from 1 to 100. Aggregate CPU hard cap for workers assigned to the shared Windows Job Object. |
-| `maxGlobalRunning` | 64 | Positive safe integer. New worker starts wait when the shared running count across owners and windows has reached this limit. |
-| `minFreePhysicalMemoryMB` | 4096 | Nonnegative integer in MiB (1,048,576 bytes). New worker starts wait when available physical memory falls below this amount. Equality meets the threshold. Use `0` to disable this check. |
+| `cpuHardCapPercent` | 85 | Integer from 1 to 100. The shared Windows Job Object caps aggregate worker CPU at the configured percentage or 85%, whichever is lower. |
+| `maxGlobalRunning` | `min(192, max(32, floor(total physical memory in GiB × 3)))` | Positive safe integer. New worker starts wait when the shared running count across owners and windows has reached this limit. |
+| `minFreePhysicalMemoryMB` | 2048 | Nonnegative integer baseline in MiB (1,048,576 bytes). The threshold is the baseline for `normal` (default 2048 MiB), baseline + 1024 MiB for `low` (default 3072 MiB), and `max(512, baseline - 768)` MiB for `high` (default 1280 MiB). New worker starts wait while available physical memory is below the applicable threshold. Available memory equal to the threshold permits the start. A baseline of `0` disables the check for all three priorities. |
 | `workerActiveProcessLimit` | 48 | Integer from 1 to 4,294,967,295. Maximum active processes in one worker's Windows job, including the worker itself. |
 | `workerMemoryLimitMB` | 4096 | Positive integer in MiB. Maximum total committed memory in one worker's Windows job. |
 
 Both memory settings accept up to 8,589,934,591 MiB so conversion to bytes remains exact. The shared Windows job sets CPU rate and `IDLE_PRIORITY_CLASS`. Process count and committed memory limits apply to the individual worker jobs. Node workers and their descendants inherit `UV_THREADPOOL_SIZE=2` when the environment leaves it unset. An explicit value is preserved.
 
-If the shared Windows job cannot be applied, including under an enclosing host job, the worker waits for other executing workers to exit and lowers the shared admission limit to one while it holds its slot. If an individual Windows job accepts CPU rate control, its hard cap is the configured percentage divided by the configured worker count, rounded down to a hundredth of a percentage point with a minimum of 0.01%. The defaults give 1.32% in this mode. If the host declines further job controls, the worker runs with the controls Windows accepted. The available-memory check still applies to new worker starts.
+If the shared Windows job cannot be applied, including under an enclosing host job, the worker waits for other executing workers to exit and lowers the shared admission limit to one while it holds its slot. If an individual Windows job accepts CPU rate control, its hard cap in percent is `max(1, floor(min(cpuHardCapPercent, 85) × 100 / maxGlobalRunning)) / 100`. The formula uses the effective slot setting before admission drops to one, rounds down to a hundredth of a percentage point, and has a minimum of 0.01%. If the host declines further job controls, the worker runs with the controls Windows accepted. The available-memory check still applies to new worker starts.
 
 ## Wait and inspect
 
-- Run `futureaide-wait` or call `futureaide_wait({})` to wait for the work and unclaimed final reports visible to the caller when the wait begins. The default barrier is `all`. A pending question or a failed round whose descendants have stopped can return before other rounds settle. Call wait again to collect the rest. A managed helper waiting on its own children can receive a `parentAnswers` entry for its current round.
-- Use the returned `wakeCmd` to select the correct session. In Claude, it can include `-c` with an unambiguous session prefix. If several sessions match a workspace, rerun with `-c` (alias `--conv`) and a unique prefix of at least eight characters or the full ID.
-- Each final report of up to 25,000 Unicode code points is returned verbatim. Longer reports return `reportFile` and `submissionRef`. Open the file to read the full text. Progress reports are available in member history.
-- To choose specific work, use `futureaide_wait({ taskKeys, followChain: true })` to follow the chain of the original receipts. `taskKeys` without `followChain` selects those rounds. `names` binds member identities when the wait starts. MCP returns a `nextCursor` for `after`. On the CLI, include `--raw` to get the cursor and resume with `futureaide-wait --raw --after CURSOR`.
-- `futureaide_list({ scope: "agent", name })` returns one member. `scope: "team"` shows active users of the team and `scope: "all"` is owner-only. The default task summary is at most 80 Unicode code points. Activity can include the last meaningful step, round, pending supplements, and the latest progress report.
-- `futureaide_inspect({ name })` opens the active member, or the latest archived once member of that name if there is no active match. Use `view: "summary"` for the report index (`reports.items`, with `submission_ref`, `final`, and `characters`). Use `view: "messages"` for conversation and input receipts, with optional `node` and `max_messages`. Use `view: "changes"` to read paths from the latest task (`task: 0`) or earlier tasks. An authorized read of a failed member includes the member's error.
-- `futureaide_inspect({ name, view: "report" })` reads the latest report. To read an exact submission or continue a long report, use `futureaide_inspect({ view: "report", task_key, submission_ref, offset, limit })`. The page's `offset`, `limit`, `characters`, and `nextOffset` count UTF-16 code units. The default page size is 8,000.
+- Run the receipt’s `wakeCmd` once in the background with the host timeout disabled. For a wait that covers several receipts, select the pending names or task keys in one `futureaide-wait` command. The default barrier for multiple members is `all`. A pending question or failed round can return while other work remains. A managed helper can receive a `parentAnswers` entry while waiting on its children.
+- Startup and execution failures, timeouts, and a CLI worker exiting without a parent callback wake the direct parent. Read the failure in `events` as `{ name, type: "failed", taskKey, error }`. The error identifies the problem and how to proceed.
+- CLI waits follow the selected tasks’ time limits, including unlimited tasks, and continue through progress-only updates while work remains in flight. For a snapshot call `futureaide_wait({ timeout_seconds: 0 })`. For a single short wait use up to 45 seconds, then use a background CLI wait for any pending work.
+- In Claude, the receipt can include `-c` to pick the conversation. When several sessions match the workspace, use a unique prefix of at least eight characters or the full ID with `-c` (alias `--conv`).
+- Use `taskKeys` to wait for specific rounds and `followChain: true` to include their continuations. Use `names` to select members when the wait starts. To continue from an MCP result, pass its `nextCursor` as `after`. For CLI cursor handling, use `futureaide-wait --raw --after CURSOR`.
+- Final reports up to 25,000 Unicode code points are returned verbatim. Longer reports supply `reportFile` and a submission reference. The inspect report view can also read the report. The inspect history includes progress reports.
+- `futureaide_list({ scope: "agent", name })` selects one member. `scope: "team"` selects the visible team and `scope: "all"` is owner-only.
+- `futureaide_inspect({ name })` selects the active member or the most recent archived once member. Use `view: "summary"` for status and report history, `view: "messages"` for conversation and input receipts, `view: "changes"` for changed paths, and `view: "report"` for the latest report. Report offsets and lengths count UTF-16 code units.
 
 ## Board and team
 
-Read with `futureaide_board({ limit, after_seq })`. Supply `message` to post. A post can route text mentions such as `@backend1` or an explicit `mentions` array. `urgent: true` requires authority over every target.
-
-Inspect, answer, stop, kick, merge, resume, and reparent accept a member selector through `name`, `target`, or `task_key`. Select by member name, team path, agent ID, or original task key. Where `taskKey` is already accepted, it remains an alias. A member and key supplied together must refer to the same member and applicable round. Use `parent` for the destination of reparenting.
+Read with `futureaide_board({ limit, after_seq })`. Supply `message` to post. A post can route text mentions such as `@parser1`. An urgent post requires authority over every target.
 
 | `futureaide_team` action | Arguments and effect |
 | --- | --- |
-| `stop` | Stops the member and its descendants while retaining context and worktrees. |
-| `merge` | With one eligible worktree round, a member name selects that round. If several rounds are eligible, supply the original `taskKey` of the reviewed round. The receipt records apply, tree removal, member closure, and any retained recovery path. |
-| `kick` | Removes a member. The default `keep_children: true` promotes the children. Explicit `discard_worktree` requires authority. |
-| `reparent` | Moves a member under `parent`. Owners can use `parent: null` for the team root. |
-| `adopt` | Recover a same-project team and optionally supply a continuation message. |
-| `resume` | Resume an interrupted member with an optional continuation `message`, `model`, and `effort`. A managed lead can select options allowed by its `run` permissions for a member in its own subtree. Overrides must be supported by the member's bound backend and also apply when resuming through an account handoff. |
+| `stop` | Stops the named member and its descendants while retaining context and worktrees. |
+| `merge` | Selects the reviewed round by `name` when one worktree is eligible. If several are eligible, pass its original dispatch `taskKey`. The receipt records apply, tree removal, member closure, and any retained recovery path. |
+| `kick` | Removes the named member. The default `keep_children: true` promotes children. Explicit `discard_worktree` requires authority. |
+| `reparent` | Moves the named member under `parent`. Owners can use `parent: null` for the team root. |
+| `adopt` | Recovers the selected member or, with `name: "auto"`, eligible same-project teams. Owners can send a continuation `message` to a named member. An explicit `timeout` applies to that continuation for an archived member, or is saved for its next dispatch when `message` is omitted. Team recovery saves the limit for the recovered members. Any running round keeps its original limit. |
+| `resume` | Resumes the named member with an optional continuation message. Supported overrides for model, effort, and time limit also apply through an account handoff. |
 | `strays`, `sweep` | List or clean up unclaimed members. Owner-only. |
-| `proxy` | Set `proxy` to a port, URL, `"faswitch"`, or `"direct"`. `target` defaults to `all` and can select one headless backend. |
-| `feedback` | Supply `kind` (`problem` or `friction`) and `message`, with optional `severity` and `name`. |
 
-`futureaide_status({ detail: true })` reads caller context, return-channel readiness, models, and routes. If a connection closes before you receive a definitive receipt, treat the write as `write-outcome-unknown` and check the original operation. Use its member name or original task key to inspect the task and input receipts, or read the board for a board post. Confirm the outcome before retrying the same write.
+`futureaide_status({})` reports readiness, active backends, and capacity. If a connection closes before giving a definitive write receipt, treat it as `write-outcome-unknown` and check the original operation by member name, task key, or board history before retrying.
 
 ## Managed callers
 
-Headless helpers can ask, report, send feedback, and post ordinary board messages. Leads can manage their authorized descendants. Reviewers can dispatch fresh read-only once Codex scouts, read their reports, answer questions, and stop their scouts. Reviewer urgent posts are restricted to eligible scouts they directly own. Proxy writes and aggregate team views require an owner.
+Managed CLI helpers have the same eight main tools plus `ask_parent`, `report_parent`, and `feedback`. They can manage their own subtrees, and ownership still controls access to other teams and owner operations. Send progress to the direct parent with `report_parent({ message, final: false })` and close the assigned task with `report_parent({ message, final: true })`. Use `ask_parent` for a decision and `futureaide_answer` to reply to a helper’s question.
 
 ## Compatibility
 
-Current desktop discovery exposes `futureaide_run`, `futureaide_wait`, `futureaide_answer`, `futureaide_list`, `futureaide_board`, `futureaide_team`, `futureaide_status`, and `futureaide_inspect`. The v2.5 HTTP surface without the 2.6 contract retains its original argument and receipt formats, including both references for `view: "report"`. Frozen managed bridges retain their role-specific names and Claude allowlists. [Legacy scoped calls](skills/futureaide-control/references/legacy-workflows.md)
+Existing integrations can still use the legacy callable aliases, including `futureaide_run_agent`, `futureaide_wait_agents`, `futureaide_answer_agent`, `futureaide_read_report`, and `futureaide_cli_proxy`. `futureaide_run` and `futureaide_team` with `resume` or `adopt` also accept `timeout_minutes`. Existing member selectors and report pagination accept the applicable legacy keys, such as `target`, `task_key`, `taskKey`, and `submission_ref`. Legacy HTTP clients retain their negotiated receipt formats. DSH and peer commands return retirement errors.
 
-On the CLI, `--keys` retains the original fixed wait. Use `--task-keys KEY --follow-chain` with the original conversation binding to follow a chain. `--names` accepts comma-separated names or a JSON string array for names that contain commas.
+For low-frequency operations, the compatible team `proxy` action sets a port, URL, `"faswitch"`, or `"direct"` for a headless backend or `all`. The `feedback` action accepts `kind` (`problem` or `friction`), `message`, and optional `severity` and `name`. Existing callers can request expanded receipts with `detail: true` where supported.
+
+On the CLI, `--keys` selects fixed rounds. Use `--task-keys KEY --follow-chain` with the original conversation binding to follow a chain. `--names` accepts comma-separated names or a JSON string array for names that contain commas. Run `futureaide --help` for available commands.

@@ -57,7 +57,7 @@ test('v2.6 MCP wait keeps two full reports, cursor and parent answers in both vi
   for (const detail of [false, true]) {
     const result = await call(client, 'futureaide_wait', { detail });
     assert.deepEqual(result.data.events.map(event => event.message), [longBody, longBody]);
-    assert.deepEqual(result.data.parentAnswers, parentAnswers);
+    assert.deepEqual(result.data.parentAnswers, [{ message: parentAnswers[0].message }]);
     assert.equal(result.data.nextCursor, 'continue');
   }
 });
@@ -90,16 +90,32 @@ test('v2.6 inspect forwards selectors, publishes full report and returns failed 
   assert.equal(legacy.data.error.code, 'invalid-arguments');
 });
 
-test('v2.6 short receipts preserve the original key and effective timeout', async t => {
+test('v2.7 short receipts keep named dispatch keys and one wake command', async t => {
+  const received = [];
+  const item = (name, taskKey) => ({ name, taskKey, spec: 'codex-cli model (high)', timeoutMinutes: 120,
+    wakeCmd: 'futureaide-wait', worktreePath: 'worktree', delivery: 'local-pending' });
   const client = await connect(t, {
-    run(_args, extra) {
+    run(args, extra) {
       assert.equal(extra.contract, '2.6');
-      return { name: '甲', role: 'lead', spec: 'codex-cli · model', timeoutMinutes: 90,
-        wakeCmd: 'futureaide-wait', taskKey: 'original', worktreePath: 'worktree', delivery: 'local-pending' };
+      received.push(args);
+      return args.tasks
+        ? { batch: true, items: args.tasks.map(({ name }, index) => item(name, 'key-' + index)), wakeCmd: 'futureaide-wait' }
+        : item(args.name, 'original');
     },
   });
-  assert.deepEqual((await call(client, 'futureaide_run', { role: 'lead', message: 'work' })).data,
-    { name: '甲', spec: 'codex-cli · model', timeoutMinutes: 90, wakeCmd: 'futureaide-wait', taskKey: 'original' });
+  const run = await call(client, 'futureaide_run', { name: 'member', message: 'work', timeout: 'medium' });
+  assert.deepEqual(run.data, { name: 'member', wakeCmd: 'futureaide-wait', taskKey: 'original' });
+  const tasks = [{ name: 'first', message: 'one' }, { name: 'second', message: 'two', timeout: 'max' }];
+  const batch = await call(client, 'futureaide_run', { tasks, timeout: 'medium' });
+  assert.deepEqual(batch.data, { items: [{ name: 'first', taskKey: 'key-0' }, { name: 'second', taskKey: 'key-1' }],
+    wakeCmd: 'futureaide-wait' });
+  for (const args of [{ name: 'missing-message' }, { message: 'missing name' },
+    { tasks: [{ name: 'valid', message: 'yes' }, { name: 'empty-message', message: ' ' }] }]) {
+    assert.equal((await call(client, 'futureaide_run', args)).data.error.code, 'invalid-arguments');
+  }
+  assert.equal(received.length, 2);
+  assert.equal(received[0].timeout, 'medium');
+  assert.deepEqual(received[1].tasks, tasks);
 });
 
 test('forwarder uses the advertised older schema for lossless aliases and rejects latest-report requests', () => {
@@ -187,7 +203,7 @@ test('CLI selects an active owner without flags and preserves the bounded servic
     !/^(FUTUREAIDE_|CODEX_|ANTIGRAVITY_|CLAUDE_|AGY_|NODE_OPTIONS)/i.test(name)));
   const run = async args => JSON.parse((await promisify(execFile)(process.execPath,
     ['--no-warnings', '--import', pathToFileURL(preload).href, command, 'wait', '--config', config, '--timeout', '0', ...args],
-    { cwd: workspace, env, encoding: 'utf8', timeout: 10000 })).stdout);
+    { cwd: workspace, env, encoding: 'utf8', timeout: 10000, windowsHide: true })).stdout);
   const hints = { reportFile: path.join(workspace, 'report.md'), submissionRef: 'later-report' };
   const parentAnswers = [{ answerId: 'parent-answer', message: 'Parent answer:\ncontinue' }];
   await writeFile(resultFile, JSON.stringify({ nextCursor: 'page-token', reason: 'event', parentAnswers,
@@ -373,7 +389,7 @@ test('P0-R2 managed bridge releases terminal and cancelled waits and offline SQL
   assert.deepEqual(samples.map(sample => sample.waits), [0, 1, 1, 1, 0, 0, 0, 0]);
   assert.deepEqual(samples.map(sample => sample.sockets), [0, 1, 1, 1, 0, 0, 0, 0]);
   assert.equal(closedWait, true);
-  assert.equal(JSON.parse(board.content[0].text).rootOwnerId, ownerId);
+  assert.deepEqual(JSON.parse(board.content[0].text), { messages: [], latestSeq: 0 });
   assert.equal(JSON.parse(report.content[0].text).accepted, true);
   assert.equal(store.submissions('lead', 'task-lead').length, 1);
   assert.equal(afterClose.isError, true);
@@ -410,7 +426,7 @@ async function reviewFixture(t) {
 
 test('v2.6 bare CLI finds a sole unclaimed failure in its workspace', { timeout: 10000 }, async t => {
   const fixture = await reviewFixture(t);
-  fixture.seed('ended', 'failed', { code: 'turn-failed', message: 'fixture failure' });
+  const { key } = fixture.seed('ended', 'failed', { code: 'turn-failed', message: 'fixture failure' });
   const run = async (...args) => {
     const { stdout } = await promisify(execFile)(process.execPath, [
       '--no-warnings', surfaceEntry('cli'), 'wait', '--timeout', '0', ...args,
@@ -422,6 +438,9 @@ test('v2.6 bare CLI finds a sole unclaimed failure in its workspace', { timeout:
   const explicit = await run('-c', surfaceThread);
   t.diagnostic(JSON.stringify({ first: initial.results, repeated: repeated.results, explicit: explicit.results }));
   assert.deepEqual(initial.results.map(item => [item.name, item.type, item.reason?.code]), [['ended', 'failed', 'turn-failed']]);
+  const { reason } = initial.results[0];
+  assert.equal(initial.results[0].error, undefined);
+  assert.deepEqual(initial.events, [{ name: 'ended', type: 'failed', taskKey: key, error: reason }]);
   assert.deepEqual(repeated, { done: true, results: [], timedOut: false });
   assert.deepEqual(explicit.results, []);
 });

@@ -1,7 +1,6 @@
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { resolveRoleDefaults } from './team-config-defaults.mjs';
 import {
   isUnavailableStoredTarget, normalizeTarget as normalizeBackendTarget, REMOVED_TARGETS, removedTarget,
   invalidTarget, hostLabel,
@@ -35,28 +34,6 @@ const INACTIVE_STATES = new Set(['completed', 'failed', 'cancelled', 'cleanup_fa
 const STALE_IDLE_MS = 5 * 60 * 1000;
 
 const isPullOwner = owner => owner?.source === 'antigravity' || owner?.source === 'managed-cli';
-
-function normalizeRole(role, { teamConfigPath } = {}) {
-  if (role === undefined || role === null || role === '') return undefined;
-  if (typeof role !== 'string' || !role.trim() || role.length > 40 || /[\x00-\x1f\x7f]/.test(role)) {
-    throw Object.assign(new Error('role must be a non-empty string of at most 40 characters without slashes or control characters.'), { code: 'invalid-role' });
-  }
-  if (role.includes('/')) {
-    const resolved = resolveRoleDefaults(role, { teamConfigPath });
-    if (!resolved.matched || !resolved.roleKey || resolved.roleKey.includes('/')) {
-      throw Object.assign(new Error('role must be a non-empty string of at most 40 characters without slashes or control characters.'), { code: 'invalid-role' });
-    }
-    return resolved.roleKey;
-  }
-  return role.trim();
-}
-
-function inferRoleFromName(name) {
-  if (typeof name !== 'string' || !name.trim()) return undefined;
-  const match = /^(.+?)-?\d+$/u.exec(name.trim());
-  const prefix = match?.[1]?.trim();
-  return prefix ? prefix : undefined;
-}
 
 const TREE_PROTOCOL = 1;
 
@@ -122,6 +99,50 @@ function terminalRound(record) {
   return undefined;
 }
 
+const failedOrCancelledRound = record => ['failed', 'cancelled'].includes(terminalRound(record));
+
+// A helper's round that can still call its own wait.
+const READING_STATES = new Set(['creating', 'running', 'awaiting_input', 'awaiting_report', 'reconnecting']);
+
+/**
+ * The managed helper that reads this member's questions and final reports itself, if
+ * there is one. A member created by a headless CLI helper answers to that helper: the
+ * helper has no chat of its own and reads its children with its own wait, so their
+ * notices are left for that wait instead of being pushed into the session at the top
+ * of the team, and that session's wait does not claim them either. Once the helper can
+ * no longer read them, because it is gone or closing or its own round has ended or has
+ * already submitted its final report, there is no reader below the session and the
+ * notices go up to the session that owns the member, as they always did.
+ * @param {object} store Roster store.
+ * @param {object} record Member whose notices are being routed.
+ * @returns {object|undefined} The direct parent that reads them.
+ */
+function managedReader(store, record, taskId = record?.task?.taskId) {
+  const parentId = record?.parentAgentId;
+  if (!taskId || record.task?.taskId !== taskId || typeof parentId !== 'string' || !parentId) return undefined;
+  const parent = store.get(parentId);
+  const task = parent?.task;
+  const dispatch = task?.dispatches?.findLast(item => !isReminder(item));
+  const observation = parent?.observation;
+  if (!parent || parent.closed || parent.ownerId !== record.ownerId || !isHeadlessCli(targetOf(parent)) || !task?.taskId
+      || !READING_STATES.has(parent.state) || terminalRound(parent) || isCancelledRound(parent)
+      || ['completed', 'failed', 'cancelled', 'blocked'].includes(dispatch?.state)
+      || (Number.isSafeInteger(dispatch?.endSeq) && observation?.running === false && !observation.stale
+        && (!observation.taskId || observation.taskId === task.taskId))
+      || task.reports?.some(report => report.final)
+      || store.submissions(parent.agentId, task.taskId).some(report => report.kind === 'report' && report.final)) return undefined;
+  return parent;
+}
+
+function readsMemberNotices(store, owner, record, taskId, legacy = false) {
+  const reader = managedReader(store, record, taskId);
+  if (legacy) return (!owner.callerAgentId || record.parentAgentId === owner.callerAgentId)
+    && (!reader || reader.agentId === owner.callerAgentId);
+  return owner.callerAgentId
+    ? reader?.agentId === owner.callerAgentId && (!owner.callerTaskId || reader.task.taskId === owner.callerTaskId)
+    : !reader;
+}
+
 /** Local-only identity of the process that read a receipt; never a chat address. */
 function receiptProcessIdentity() {
   const leaseIndex = process.argv.indexOf('--lease');
@@ -162,6 +183,7 @@ function normalizeTarget(value) {
 const HEADLESS_CLI_TARGETS = ['codex-cli', 'claude-cli', 'agy-cli'];
 
 const isHeadlessCli = target => HEADLESS_CLI_TARGETS.includes(target);
+const isReminder = dispatch => dispatch.reminder || dispatch.kind === 'reminder';
 
 const modelProviderFor = target => ({ 'claude-cli': 'claude-cli', 'agy-cli': 'antigravity' })[target] ?? 'openai';
 
@@ -175,26 +197,6 @@ function sumTwoUsages(a, b) {
     totalTokens: Math.round(valid.reduce((s, u) => s + (Number(u.totalTokens) || 0), 0)),
     durationSec: Math.round(valid.reduce((s, u) => s + (Number(u.durationSec) || 0), 0) * 100) / 100,
   };
-}
-
-function normalizeTurnTimeoutOptions({ timeoutMs, timeoutMinutes } = {}) {
-  let resolvedMs;
-  let resolvedMinutes;
-  if (timeoutMs !== undefined && timeoutMs !== null) {
-    const n = Number(timeoutMs);
-    if (!Number.isFinite(n) || n <= 0) {
-      throw Object.assign(new Error('timeoutMs must be a positive number.'), { code: 'invalid-timeout' });
-    }
-    resolvedMs = Math.max(1, Math.round(n));
-  }
-  if (timeoutMinutes !== undefined && timeoutMinutes !== null) {
-    const m = Number(timeoutMinutes);
-    if (!Number.isFinite(m) || m <= 0) {
-      throw Object.assign(new Error('timeoutMinutes must be a positive number.'), { code: 'invalid-timeout' });
-    }
-    resolvedMinutes = m;
-  }
-  return { timeoutMs: resolvedMs, timeoutMinutes: resolvedMinutes };
 }
 
 function effectiveTrustedCaller(extra) {
@@ -219,8 +221,7 @@ function effectiveTrustedCaller(extra) {
   }
   if (caller?.source === "managed-cli") {
     const binding = extra?.[Symbol.for("futureaide.trustedCaller")];
-    return { ...caller, callerTaskId: binding?.callerTaskId, callerRequestId: binding?.callerRequestId,
-      readOnlyScout: binding?.readOnlyScout === true };
+    return { ...caller, callerTaskId: binding?.callerTaskId, callerRequestId: binding?.callerRequestId };
   }
   return caller;
 }
@@ -297,13 +298,34 @@ function runningChildCounts(records) {
   return counts;
 }
 
+function activeChildCount(store, agentId) {
+  if (typeof store?.childrenOf !== 'function') return 0;
+  return runningChildCounts(store.childrenOf(agentId)).get(agentId) ?? 0;
+}
+
+function hasRunningDescendants(store, record) {
+  const id = typeof record === 'string' ? record : record?.agentId;
+  if (!id || typeof store?.descendantsOf !== 'function') return activeChildCount(store, id) > 0;
+  return store.descendantsOf([id]).some(child => !child.closed
+    && (child.observation?.running === true
+      || child.observation?.tree?.running === true
+      || ['creating', 'running', 'awaiting_input', 'awaiting_report', 'reconnecting', 'cleaning'].includes(child.state)));
+}
+
+// A member with running helpers, or one blocked in an in-flight futureaide-wait,
+// is waiting on others: its silence is expected and must never read as a stall.
+const WAITING_ON_CHILDREN = '等待下属收工';
+function isWaitingOnHelpers(record, view, runningChildren = 0) {
+  return record?.state === 'running' && (runningChildren > 0 || view?.waitingInFlight === true);
+}
+
 function listActivity(record, { lastStep, activity }, projection, runningChildren, answeredPendingDelivery) {
   const task = record.task;
   if (!task && !runningChildren) return {};
   const step = lastStep ?? (activity !== record.state && activity !== 'Waiting for a task' ? activity : undefined);
   const round = new Set((task?.dispatches ?? []).filter(dispatch =>
     (dispatch.accepted === true || dispatch.state === 'running')
-    && !dispatch.reminder && dispatch.delivery !== 'current-turn'
+    && !isReminder(dispatch) && dispatch.delivery !== 'current-turn'
     && (dispatch.kind !== 'answer' || dispatch.delivery === 'new-turn')).map(dispatch => dispatch.requestId)).size;
   const milestone = projection?.milestone;
   return {
@@ -446,17 +468,28 @@ function attributedChanges(record, view, workspace = record.task?.workspace) {
   return withWorkspaceChanges(changes, workspace, record.name);
 }
 
-function publicTree(record, view) {
+function publicTree(record, view, { runningChildren = 0 } = {}) {
   const { nodes, complete } = ownedTree(record, view);
   const observationError = view.tree?.observationError ?? view.observationError;
+  const busyParents = new Set(nodes.filter(({ node }) => node.status === 'running' && node.parentSessionId != null)
+    .map(({ node }) => node.parentSessionId));
   return { settled: complete && view.tree?.settled === true && view.tree.running === false,
     running: view.tree?.running ?? view.running ?? false,
     ...(observationError ? { observationError: safeError(observationError) } : {}),
-    nodes: nodes.map(({ node, agentPath, depth }) => ({ name: agentPath.at(-1),
-      parentName: depth ? agentPath.at(-2) : null, agentPath, depth, status: node.status,
-      activity: node.activity, ...(node.stalled === true ? { stalled: true } : {}),
-      changes: (node.changes ?? []).slice(0, 12).map(change => fileSummary({ ...change, agentPath })),
-      coverage: node.coverage ?? 'Not observed' })) };
+    nodes: nodes.map(({ node, agentPath, depth }) => {
+      // Store-level helpers belong to the root member; nested native helpers and
+      // in-flight wait calls show the waiting state and clear stall on that node.
+      const rootRunning = !record?.state || record.state === 'running';
+      const rootWaits = depth === 0 && rootRunning && (runningChildren > 0 || view.waitingInFlight === true);
+      const waits = node.status === 'running'
+        && (rootWaits || busyParents.has(node.sessionId) || node.waitingInFlight === true);
+      return { name: agentPath.at(-1),
+        parentName: depth ? agentPath.at(-2) : null, agentPath, depth, status: node.status,
+        activity: waits ? WAITING_ON_CHILDREN : node.activity,
+        ...(node.stalled === true && !waits ? { stalled: true } : {}),
+        changes: (node.changes ?? []).slice(0, 12).map(change => fileSummary({ ...change, agentPath })),
+        coverage: node.coverage ?? 'Not observed' };
+    }) };
 }
 
 function treeCoverage(record, view, workspace) {
@@ -472,14 +505,15 @@ function treeCoverage(record, view, workspace) {
     : { ...own, workspace: covered };
 }
 
-function publicResult(record, { fullResult = false } = {}) {
+function publicResult(record, { fullResult = false, runningChildren = 0 } = {}) {
   const task = record.task;
-  const lastDispatch = task?.dispatches?.at(-1);
-  const activeDispatch = [...(task?.dispatches ?? [])].reverse().find(item => item.accepted === true);
-  const visibleSelection = activeDispatch?.deliverySelection ?? activeDispatch?.model ?? (!task ? record.creationSelection : task.modelSelection);
+  const lastDispatch = task?.dispatches?.findLast(item => !isReminder(item));
+  const activeDispatch = task?.dispatches?.findLast(item => item.accepted === true && !isReminder(item));
+  const plannedSelection = task ? taskSelection(task, activeDispatch) : record.creationSelection;
   const error = record.error ?? task?.cancelError ?? (lastDispatch?.state === 'failed' ? lastDispatch.failure : undefined)
     ?? (!['completed', 'cancelled'].includes(lastDispatch?.state) ? lastDispatch?.error : undefined);
   const view = record.observation ?? {};
+  const waitingOnHelpers = isWaitingOnHelpers(record, view, runningChildren);
   const changes = attributedChanges(record, view);
   const explicitReports = (task?.reports ?? []).filter(report => !report.failure);
   // `codex-report-not-ready` comes from a read-only registration preflight on a
@@ -494,17 +528,12 @@ function publicResult(record, { fullResult = false } = {}) {
   const publicError = error?.code === 'codex-report-not-ready'
     && hasDeliveredReport(record) && !blockedInputPreflight ? undefined : error;
   return {
-    name: record.name, ...(record.role ? { role: record.role } : {}),
+    name: record.name,
     ...(record.priority ? { priority: record.priority } : {}),
     ...(record.workspaceMode && record.workspaceMode !== 'inherit' ? { workspaceMode: record.workspaceMode } : {}),
     lifetime: record.lifetime, target: targetOf(record), state: record.state,
-    requestedEffort: visibleSelection?.requestedEffort ?? null,
-    effortSource: visibleSelection?.effortSource ?? null,
-    selectedEffort: visibleSelection?.selectedEffort ?? null,
-    actualEffort: activeDispatch?.actualEffort ?? null,
-    actualEffortSource: activeDispatch?.actualEffort != null ? activeDispatch.actualEffortSource ?? null : null,
+    ...dispatchEffort(record, activeDispatch, plannedSelection),
     ...(['current-turn', 'new-turn'].includes(activeDispatch?.delivery) ? { inputDelivery: activeDispatch.delivery } : {}),
-    ...((activeDispatch?.effortAdjustment ?? visibleSelection?.effortAdjustment) ? { effortAdjustment: activeDispatch?.effortAdjustment ?? visibleSelection.effortAdjustment } : {}),
     // The full ID the target actually uses, never the caller's substring. The
     // explicit pin is a separate value and is only reported by a dispatch receipt;
     // list/wait must not present an intended selection as an observed model. An
@@ -522,9 +551,9 @@ function publicResult(record, { fullResult = false } = {}) {
         ...(fullResult ? { reply: task.result.reply } : { summary: compactText(task.result.reply, 800) }),
         files: (task.result.changes ?? []).slice(0, 12).map(fileSummary), coverage: task.result.coverage } } : {}) } : null,
     ...(record.usage || task?.usage ? { usage: record.usage ?? task.usage } : {}),
-    activity: view.activity ?? (record.state === 'idle' ? 'Waiting for a task' : record.state),
-    ...(view.lastStep ? { lastStep: view.lastStep } : {}),
-    ...(record.state === 'running' && view.stalled === true ? { stalled: true } : {}),
+    activity: waitingOnHelpers ? WAITING_ON_CHILDREN : view.activity ?? (record.state === 'idle' ? 'Waiting for a task' : record.state),
+    ...(waitingOnHelpers ? { lastStep: WAITING_ON_CHILDREN } : view.lastStep ? { lastStep: view.lastStep } : {}),
+    ...(record.state === 'running' && view.stalled === true && !waitingOnHelpers ? { stalled: true } : {}),
     // unconfirmed is counted over the whole list, not the 12 paths this answer can
     // afford: a compact view must not under-report how much is unattributed.
     changes: { count: changes.length, unconfirmed: changes.filter(change => change.attribution === 'unconfirmed').length,
@@ -532,7 +561,7 @@ function publicResult(record, { fullResult = false } = {}) {
       coverage: treeCoverage(record, view),
       observedAt: view.capturedAt ?? null, stale: Boolean(view.stale) },
     questions: (view.questions ?? []).filter(question => question.state === 'pending').map(question => ({ message: question.message })),
-    tree: publicTree(record, view),
+    tree: publicTree(record, view, { runningChildren }),
     reports: { total: explicitReports.length, pending: explicitReports.filter(report => !terminalNotice(report.delivery)).length,
       ...(explicitReports.length ? { latest: { summary: compactText(explicitReports.at(-1).message, 240), final: explicitReports.at(-1).final, delivery: explicitReports.at(-1).delivery.state,
         ...(explicitReports.at(-1).delivery.error ? { error: explicitReports.at(-1).delivery.error } : {}) } } : {}) },
@@ -554,8 +583,8 @@ function publicResult(record, { fullResult = false } = {}) {
  * through the explicit futureaide_read_report page entry named here; delivery
  * status and the same submission identity remain visible.
  */
-function waitItem(record, taskKey, bodyText) {
-  const item = publicResult(record);
+function waitItem(record, taskKey, bodyText, { runningChildren = 0 } = {}) {
+  const item = publicResult(record, { runningChildren });
   if (item.task?.result) {
     delete item.task.result.reply;
     delete item.task.result.summary;
@@ -590,17 +619,39 @@ function storedBodyText(store, record, taskKey) {
   return stored && !stored.error && typeof stored.body === 'string' ? stored.body : undefined;
 }
 
-/**
- * Every input of the current task, including ones whose native receipt is already
- * accepted. `inspect` returns these rows so one requestId can be followed from the
- * local queue to its actual route. Fields absent from historical rows stay absent.
- */
-function inputEffort(selection, actualEffort = null, adjustment, source) {
-  return { requestedEffort: selection?.requestedEffort ?? null, effortSource: selection?.effortSource ?? null,
-    selectedEffort: selection?.selectedEffort ?? null, actualEffort, actualEffortSource: actualEffort == null ? null : source ?? null,
-    ...((adjustment ?? selection?.effortAdjustment) ? { effortAdjustment: adjustment ?? selection.effortAdjustment } : {}) };
+function taskSelection(task, dispatch) {
+  if (!dispatch || dispatch.kind === 'task' || dispatch.requestId === task.requestId) return task.modelSelection;
 }
 
+function dispatchEffort(record, dispatch, fallbackSelection, nativeAnswer) {
+  const accepted = dispatch?.accepted === true;
+  const intent = dispatch?.model ?? fallbackSelection;
+  const selection = (accepted ? dispatch.deliverySelection : undefined) ?? intent;
+  const observation = record.observation;
+  const evidence = observation?.taskId === record.task?.taskId ? observation?.modelEvidence : undefined;
+  const observed = accepted && evidence?.businessAccepted === true
+    && evidence.requestId && evidence.requestId === dispatch.requestId
+    && (!evidence.turnId || !dispatch.turnId || evidence.turnId === dispatch.turnId)
+    && evidence.actualEffort != null ? evidence : undefined;
+  // Older CLI adapters echoed their selected effort as host readback. A matching
+  // observation can confirm it, but the echoed selection alone cannot.
+  const echoed = accepted && ['codex-cli', 'agy-cli'].includes(record.target)
+    && dispatch.actualEffortSource === 'host-readback'
+    && dispatch.actualEffort === (dispatch.model?.reasoningEffort ?? dispatch.model?.selectedEffort);
+  const receipt = nativeAnswer?.nativeAnswered === true ? nativeAnswer : observed ?? (accepted && !echoed ? dispatch : undefined);
+  const actualEffort = receipt?.actualEffort ?? null;
+  const adjustment = receipt?.effortAdjustment ?? dispatch?.effortAdjustment ?? selection?.effortAdjustment;
+  return {
+    requestedEffort: (intent ?? selection)?.requestedEffort ?? null,
+    effortSource: (intent ?? selection)?.effortSource ?? null,
+    selectedEffort: selection?.selectedEffort ?? null,
+    actualEffort,
+    actualEffortSource: actualEffort != null ? receipt.actualEffortSource ?? (observed ? 'host-readback' : null) : null,
+    ...(adjustment ? { effortAdjustment: adjustment } : {}),
+  };
+}
+
+/** Follow each caller input from the local queue to its native receipt in inspect. */
 function taskInputs(store, record) {
   const task = record.task;
   if (!task) return [];
@@ -634,8 +685,13 @@ function taskInputs(store, record) {
   for (const item of queued) {
     if (item.delivery === 'blocked') blockedInputs.add(item.requestId);
     const status = lifecycle(item.delivery) ?? item.status;
+    const accepted = item.accepted === true && item.delivery !== 'blocked';
+    const receipt = item.receipt;
     put(item.requestId, {
       requestId: item.requestId,
+      ...(item.selection || receipt?.requestedEffort != null || receipt?.actualEffort != null
+        ? dispatchEffort(record, { ...receipt, requestId: item.requestId, turnId: item.turnId, accepted,
+          model: item.selection ?? receipt }) : {}),
       ...(item.mode ? { mode: item.mode } : {}),
       ...(item.delivery ? { delivery: item.delivery } : {}),
       accepted: item.accepted === true,
@@ -654,7 +710,7 @@ function taskInputs(store, record) {
   // written before receipts existed could not have. A blocked queue row keeps its final
   // reason: a stale intent must never turn "not sent" back into a pending input.
   for (const dispatch of task.dispatches ?? []) {
-    if (dispatch.kind === 'answer') continue;
+    if (dispatch.kind === 'answer' || isReminder(dispatch)) continue;
     if (blockedInputs.has(dispatch.requestId)) continue;
     const existing = rows.get(dispatch.requestId);
     const delivery = dispatch.accepted === true && Object.hasOwn(dispatch, 'delivery') && dispatch.delivery === null
@@ -663,7 +719,7 @@ function taskInputs(store, record) {
     const status = lifecycle(delivery) ?? (dispatch.accepted ? 'accepted' : dispatch.state);
     put(dispatch.requestId, {
       requestId: dispatch.requestId,
-      ...inputEffort(dispatch.accepted ? dispatch.deliverySelection ?? dispatch.model : dispatch.model, dispatch.accepted ? dispatch.actualEffort ?? null : null, dispatch.effortAdjustment, dispatch.actualEffortSource),
+      ...dispatchEffort(record, dispatch, taskSelection(task, dispatch)),
       actualModel: dispatch.accepted && Object.hasOwn(dispatch, 'actualModel') ? actualModelName(dispatch.actualModel) : null,
       ...(dispatch.mode ? { mode: dispatch.mode } : {}),
       ...(delivery === null ? { delivery: null } : delivery ? { delivery } : {}),
@@ -747,7 +803,7 @@ function taskInputs(store, record) {
     }
     put(answer.answerId, {
       requestId: answer.answerId,
-      ...inputEffort((dispatch?.accepted ? dispatch.deliverySelection : undefined) ?? dispatch?.model ?? answer.modelSelection, dispatch?.accepted ? dispatch.actualEffort ?? null : answer.actualEffort ?? null, dispatch?.effortAdjustment, dispatch?.actualEffortSource ?? answer.actualEffortSource),
+      ...dispatchEffort(record, dispatch, answer.modelSelection, answer),
       actualModel: dispatch?.accepted && Object.hasOwn(dispatch, 'actualModel') ? actualModelName(dispatch.actualModel) : null,
       mode: 'steer',
       delivery,
@@ -776,6 +832,8 @@ function taskInputs(store, record) {
                   : route ?? 'unknown';
     put(dispatch.requestId, {
       requestId: dispatch.requestId,
+      ...dispatchEffort(record, dispatch),
+      actualModel: dispatch.accepted === true ? actualModelName(dispatch.actualModel) : null,
       ...(dispatch.mode ? { mode: dispatch.mode } : {}),
       delivery,
       accepted: dispatch.accepted === true,
@@ -793,16 +851,17 @@ function taskInputs(store, record) {
 
 export {
   answerProjection,
-  terminalRound, awaitingNoticeReceipt, normalizeRole, normalizeTarget, wait, targetOf, isHeadlessCli,
+  terminalRound, failedOrCancelledRound, managedReader, readsMemberNotices, awaitingNoticeReceipt,
+  normalizeTarget, wait, targetOf, isHeadlessCli,
   requireWritableTarget, TREE_PROTOCOL, treeProtocolError, REPORT_PROTOCOL, reportProtocolError,
-  effectiveTrustedCaller, inferRoleFromName, assertMemberPath, assertName, safeError,
+  effectiveTrustedCaller, assertMemberPath, assertName, safeError,
   sameReportId, fromSubmission, terminalNotice, MISSING_CODEX_TREE, stableHost, readOnlyTarget, ACTIVE,
   sumTwoUsages, now, modelProviderFor, uid, dispatchExpired, compactText, receiptProcessIdentity,
   rootSummary, EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, isPullOwner, CONFIRM_ABSENCE_AFTER_MS,
   NATIVE_ANSWER_REFUSALS, CODEX_CLEANUP_READ_RETRIES, publicResult, treeSettled, bareReportId,
   releaseDueFinals, attributedChanges, treeCoverage, publicTree, MISSING_THREAD_CODE,
-  hasWaitingTreeFinal, waitItem, STATUS_RETRY_DEADLINE_MS, CODEX_READ_REPLY_BUDGET_MS,
-  normalizeTurnTimeoutOptions, textMessage, ownedTree, storedBodyText, pathKey, HEADLESS_CLI_TARGETS,
+  hasWaitingTreeFinal, waitItem, activeChildCount, hasRunningDescendants, STATUS_RETRY_DEADLINE_MS, CODEX_READ_REPLY_BUDGET_MS,
+  textMessage, ownedTree, storedBodyText, pathKey, HEADLESS_CLI_TARGETS,
 };
 
 export function createScopedProjections({
@@ -907,7 +966,7 @@ export function createScopedProjections({
       { agentId: child.agentId, taskId: child.task?.taskId, nodes });
   }
 
-  async function entryList(extra, { scope = 'team', name: filterName, role: filterRole, state: filterState, detail = false, surface } = {}) {
+  async function entryList(extra, { scope = 'team', name: filterName, state: filterState, detail = false, surface } = {}) {
     if (!['team', 'agent', 'all'].includes(scope)) {
       throw Object.assign(new Error('scope must be "team", "agent", or "all".'), { code: 'invalid-scope' });
     }
@@ -916,7 +975,6 @@ export function createScopedProjections({
     const rootOwnerId = resolveTeamRootOwnerId(owner, extra);
     if (scope === 'all' && effectiveTrustedCaller(extra)?.source === 'managed-cli') scope = 'team';
     const wantedName = filterName === undefined ? undefined : (modern ? assertMemberPath(filterName) : assertName(filterName));
-    const wantedRole = normalizeRole(filterRole);
     if (filterState !== undefined && (typeof filterState !== 'string' || !filterState
         || filterState !== filterState.trim() || filterState.length > 64)) {
       throw new Error('Use a nonempty lifecycle state of at most 64 characters, without leading/trailing whitespace.');
@@ -933,17 +991,13 @@ export function createScopedProjections({
       return Number.isFinite(refTime) && nowMs - refTime > STALE_IDLE_MS;
     };
 
-    const decorateRecord = (record, runningMonitor, activity, runningChildren) => {
-      const base = publicResult(record);
+    const decorateRecord = (record, runningMonitor, activity, runningChildren = 0) => {
+      const base = publicResult(record, { runningChildren });
       if (!modern) delete base.priority;
-      if (runningChildren) {
-        const step = '等待下属收工';
-        Object.assign(base, { activity: step, lastStep: step, stalled: false });
-      }
+      if (isWaitingOnHelpers(record, record.observation, runningChildren)) base.stalled = false;
       const pathStr = managedPath(record);
       const segments = pathStr.split('/');
       const parentRec = record.parentAgentId ? store.get(record.parentAgentId) : undefined;
-      const resolvedRole = record.role ?? inferRoleFromName(record.name) ?? null;
       const { answered, answeredPendingDelivery } = answerProjection(record.task);
       const unabsorbed = modern ? { questions: isCancelledRound(record) ? [] : (activity?.questions ?? [])
         .map(question => ({ ...question, id: submissionRef(question.id), state: 'pending' })) }
@@ -960,7 +1014,6 @@ export function createScopedProjections({
       }
       return {
         ...base,
-        role: resolvedRole,
         agentPath: pathStr,
         parentName: parentRec?.name ?? (segments.length > 1 ? segments.at(-2) : null),
         parentAgentId: record.parentAgentId ?? null,
@@ -1000,7 +1053,6 @@ export function createScopedProjections({
         if (stub) {
           const stubDetail = {
             name: stub.name,
-            role: stub.role ?? inferRoleFromName(stub.name) ?? null,
             agentPath: stub.agentPath,
             parentName: stub.agentPath.includes('/') ? stub.agentPath.split('/').at(-2) : null,
             parentAgentId: stub.parentAgentId,
@@ -1022,7 +1074,8 @@ export function createScopedProjections({
         throw Object.assign(new Error(`No subagent named “${wantedName}” exists in this team.`), { code: 'agent-not-found' });
       }
 
-      const full = publicResult(chosenRecord, { fullResult: true });
+      const children = store.childrenOf(chosenRecord.agentId);
+      const chosenRunningChildren = runningChildCounts(children).get(chosenRecord.agentId) ?? 0;
       const unabsorbed = readParentSubmissions(chosenRecord);
       const { answered } = answerProjection(chosenRecord.task);
       const openQuestions = [
@@ -1041,10 +1094,8 @@ export function createScopedProjections({
       }
       const latestRep = explicitReports.at(-1);
       const allChangedFiles = attributedChanges(chosenRecord, chosenRecord.observation ?? {});
-      const children = store.childrenOf(chosenRecord.agentId);
       const directChildren = children.map(c => ({
         name: c.name,
-        role: c.role ?? inferRoleFromName(c.name) ?? null,
         agentPath: managedPath(c),
         target: targetOf(c),
         state: c.state,
@@ -1052,7 +1103,7 @@ export function createScopedProjections({
       const running = !modern && !chosenRecord.sleep
         && await monitorAlive(store, Date.now(), { idleSessionCleanup: config.idleSessionCleanup !== false });
       const activity = modern ? store.listActivity([chosenRecord]).get(chosenRecord.agentId) : undefined;
-      const decorated = decorateRecord(chosenRecord, running, activity, runningChildCounts(children).get(chosenRecord.agentId));
+      const decorated = decorateRecord(chosenRecord, running, activity, chosenRunningChildren);
       const taskText = modern && !detail ? listText(chosenRecord.task?.message, 80) : chosenRecord.task?.message;
       const agentDetail = {
         ...decorated,
@@ -1069,7 +1120,7 @@ export function createScopedProjections({
           count: allChangedFiles.length,
           unconfirmed: allChangedFiles.filter(f => f.attribution === 'unconfirmed').length,
           files: allChangedFiles.map(fileSummary),
-          coverage: full.changes.coverage,
+          coverage: decorated.changes.coverage,
         },
         reports: {
           total: explicitReports.length,
@@ -1102,9 +1153,6 @@ export function createScopedProjections({
       if (wantedName !== undefined) {
         allRecords = allRecords.filter(r => r.name === wantedName || managedPath(r) === wantedName);
       }
-      if (wantedRole !== undefined) {
-        allRecords = allRecords.filter(r => (r.role ?? inferRoleFromName(r.name)) === wantedRole);
-      }
       if (wantedState !== undefined) {
         allRecords = allRecords.filter(r => wantedState === 'active'
           ? !INACTIVE_STATES.has(r.state) : r.state === wantedState);
@@ -1115,34 +1163,34 @@ export function createScopedProjections({
       const running = !modern && allRecords.some(record => !record.sleep)
         && await monitorAlive(store, nowMs, { idleSessionCleanup: config.idleSessionCleanup !== false });
       const byRoot = new Map();
-      const allItems = [];
+      const allItems = modern ? undefined : [];
       for (const record of allRecords) {
         const teamOwnerId = rootOwnerIdForRecord(record);
         const item = decorateRecord(record, running, activity?.get(record.agentId), counts.get(record.agentId));
-        allItems.push(item);
+        allItems?.push(item);
         let bucket = byRoot.get(teamOwnerId);
         if (!bucket) {
-          bucket = [];
+          bucket = { members: [], workspace: record.workspace };
           byRoot.set(teamOwnerId, bucket);
         }
-        bucket.push(item);
+        bucket.members.push(item);
       }
       const teams = [];
-      for (const [teamOwnerId, members] of byRoot.entries()) {
+      for (const [teamOwnerId, { members, workspace }] of byRoot) {
         const teamOwner = store.owner(teamOwnerId);
         const hasHierarchy = members.some(m => Boolean(m.parentAgentId) || m.depth > 0 || (m.tree?.nodes?.length ?? 0) > 1);
         const pendingQuestions = members.reduce((sum, m) => sum + (m.questions?.length ?? 0), 0);
         teams.push({
           ownerId: teamOwnerId,
           source: teamOwner?.source ?? 'unknown',
-          workspace: teamOwner?.workspace ?? store.get(members[0]?.agentId)?.workspace ?? null,
+          workspace: teamOwner?.workspace ?? workspace ?? null,
           hasHierarchy,
           memberCount: members.length,
           pendingQuestions,
           members,
         });
       }
-      return { scope: 'all', teams, groups: teams, items: allItems, total: allItems.length };
+      return { scope: 'all', teams, ...(!modern ? { groups: teams, items: allItems } : {}), total: allRecords.length };
     }
 
     // Default: scope === 'team' — whole team tree under this root owner.
@@ -1152,9 +1200,6 @@ export function createScopedProjections({
     let selected = teamAll;
     if (wantedName !== undefined) {
       selected = selected.filter(r => r.name === wantedName || managedPath(r) === wantedName);
-    }
-    if (wantedRole !== undefined) {
-      selected = selected.filter(r => (r.role ?? inferRoleFromName(r.name)) === wantedRole);
     }
     if (wantedState !== undefined) {
       selected = selected.filter(r => wantedState === 'active'
@@ -1198,7 +1243,7 @@ export function createScopedProjections({
       // The composed view already carries every managed descendant's attributed
       // changes under its own agentPath, so no second walk happens here.
       return { name: current ? record.name : name, task: 0, changes: withWorkspaceChanges(changes, live, record.name),
-        tree: publicTree(record, record.observation ?? {}),
+        tree: publicTree(record, record.observation ?? {}, { runningChildren: activeChildCount(store, record.agentId) }),
         coverage: treeCoverage(record, record.observation ?? {}, live?.coverage),
         stale: Boolean(record.error || record.observation?.stale), ...(record.error ? { error: record.error } : {}) };
     }, current ? { selectors: args } : undefined);
@@ -1243,13 +1288,14 @@ export function createScopedProjections({
       const error = task?.error ?? task?.failure ?? (archived ? archivedError : undefined)
         ?? (!task && receipt?.failureReason ? { code: receipt.failureReason } : undefined);
       inspected = {
-        name: record.name, agentId: record.agentId, ownerId: record.ownerId, role: record.role,
+        name: record.name, agentId: record.agentId, ownerId: record.ownerId,
         target: record.target, lifetime: record.lifetime ?? 'once', task,
         state: task?.state ?? (error ? 'failed' : receipt?.receipt || archived ? 'completed' : 'unknown'),
         ...(error ? { error } : {}),
       };
     }
-    const summary = publicResult(inspected);
+    const runningChildren = archived || oldRound ? 0 : activeChildCount(store, record.agentId);
+    const summary = publicResult(inspected, { runningChildren });
     const reports = { ...summary.reports, total: items.length, items };
     if (!reportView) {
       return { ...summary, ...(archived ? { archived: true } : { inputs: taskInputs(store, inspected) }),
@@ -1295,16 +1341,19 @@ export function createScopedProjections({
         throw Object.assign(new Error('Use the summary or report view for an earlier task.'), { code: 'round-finished' });
       }
       if (inspectView === 'summary' || readOnlyTarget(record)) {
-        return { ...publicResult(record), inputs: taskInputs(store, record) };
+        const runningChildren = activeChildCount(store, record.agentId);
+        return { ...publicResult(record, { runningChildren }), inputs: taskInputs(store, record) };
       }
       const view = await observe(record);
       store.save(record);
+      const runningChildren = activeChildCount(store, record.agentId);
       // Newly created and historical idle leaf records need no execution
       // handshake just to read their own history.
       const inspectionView = ownedTree(record, view).nodes.length ? view : { ...view,
         tree: { ...view.tree, settled: false, nodes: [{ sessionId: record.sessionId, parentSessionId: null,
-          status: view.status, activity: view.activity, changes: view.changes, coverage: view.coverage }] } };
-      const tree = publicTree(record, inspectionView);
+          status: view.status, activity: view.activity, ...(view.waitingInFlight ? { waitingInFlight: true } : {}),
+          changes: view.changes, coverage: view.coverage }] } };
+      const tree = publicTree(record, inspectionView, { runningChildren });
       const nodes = ownedTree(record, inspectionView).nodes;
       let rootHistory, rootError;
       // Every node — this record's own sessions and managed descendants on any
@@ -1348,9 +1397,13 @@ export function createScopedProjections({
           if (node.sessionId === record.sessionId) rootError = safeError(error);
         }
       }
-      return { ...publicResult(record), ...(rootHistory ?? {}), ...(rootError ? { error: rootError } : {}),
+      const summary = publicResult(record, { runningChildren });
+      const rootPage = current && rootHistory ? { hasMore: rootHistory.hasMore } : rootHistory;
+      const { latest, ...reportTotals } = summary.reports;
+      return { ...summary, ...(rootPage ?? {}), ...(rootError ? { error: rootError } : {}),
         inputs: taskInputs(store, record),
-        reports: { ...publicResult(record).reports, items: (record.task?.reports ?? []).map(report => ({ message: report.message, final: report.final, delivery: report.delivery.state })) },
+        reports: { ...reportTotals, ...(!current && latest ? { latest } : {}),
+          items: (record.task?.reports ?? []).map(report => ({ message: report.message, final: report.final, delivery: report.delivery.state })) },
         tree,
         inspectionIncomplete: tree.nodes.some(node => node.error !== undefined),
         historyCount: store.historyCount(record.agentId),

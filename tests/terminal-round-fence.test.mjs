@@ -5,7 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createScopedAgents, terminalRound } from '../src/scoped-agents.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
@@ -35,8 +36,9 @@ function fakeCodex({ onDeliver, onModel, onReceipt } = {}) {
     async cursor() { return { throughSeq: 0 }; },
     async turn() { return { state: 'running' }; },
     async receipt(request) { return onReceipt?.(request); },
-    async observe() { backend.__observes += 1; return { sessionId: 'session-x', taskId: 'task-x', running: false, throughSeq: 0,
-      questions: [], reports: [], changes: [], coverage: {}, tree: { settled: true, running: false, nodes: [] } }; },
+    async observe() { backend.__observes += 1; return { sessionId: 'session-r', taskId: 'task-r', running: false, throughSeq: 0,
+      questions: [], reports: [], changes: [], coverage: {},
+      tree: { settled: true, running: false, nodes: [{ sessionId: 'session-r', parentSessionId: null, status: 'idle' }] } }; },
     async models() { return { models: [], defaultModel: null }; },
     async selectModel() { return { accepted: false }; },
     async history() { return { messages: [], hasMore: false }; },
@@ -58,9 +60,7 @@ const round = (overrides = {}) => ({
 });
 
 async function fixture(options = {}) {
-  const base = path.join(workspace, '.runtime', 'tests');
-  await mkdir(base, { recursive: true });
-  const stateDirectory = await mkdtemp(path.join(base, 'fence-'));
+  const stateDirectory = await mkdtemp(path.join(tmpdir(), 'fence-'));
   const store = new RosterStore(':memory:');
   const codex = fakeCodex(options);
   const notices = [];
@@ -107,6 +107,7 @@ test('a failed round whose thread is gone sends nothing, even with an old messag
     assert.equal(after.state, 'failed', 'the round stays failed');
     assert.equal(after.task.state, 'failed');
     assert.equal(after.task.treeUnavailable, 'codex-thread-not-found', 'the legacy shape gains the marker');
+    assert.equal(f.codex.backend.observes, 0, 'a known missing tree is not read again');
     assert.equal(after.task.message, 'the original body', 'its body is kept');
     assert.equal(after.task.dispatches.length, 0);
     // The message it owed is still written out (this fixture has no owner channel, so its
@@ -252,6 +253,9 @@ test('a finished round settles an accepted final by reading the tree once', asyn
     assert.equal(f.codex.backend.observes, 1, 'the tree is read once for the final, read-only');
     assert.equal(after.state, 'failed', 'and the round keeps the state it had');
     assert.equal(after.task.message, 'the original body');
+    assert.equal(after.task.reports[0].treeSettledConfirmed, true, 'the observation confirms the accepted final');
+    await f.service.poll(record.agentId);
+    assert.equal(f.codex.backend.observes, 1, 'subsequent polls reuse the confirmed final');
   } finally { f.service.close(); }
 });
 

@@ -7,6 +7,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import { TARGETS, resolveBackend } from '../src/agent-backend.mjs';
 import {
@@ -33,7 +36,7 @@ import { scopedManagement } from '../src/mcp-server.mjs';
 import { killProcessCage } from '../src/process-cage.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
-import { resolveRoleDefaults } from '../src/team-config-defaults.mjs';
+import { MANAGED_TOOLS } from '../src/tool-contract.mjs';
 
 const execFileAsync = promisify(execFile);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -58,6 +61,22 @@ function agyCallerExtra(conversationId, workspace) {
       conversationId,
       workspace,
     },
+  };
+}
+
+async function ownerWait(t, service, extra) {
+  const server = new McpServer({ name: 'headless-owner-fixture', version: '1.0.0' });
+  scopedManagement({ service })({ server, trusted: () => extra[TRUSTED_CALLER] });
+  const client = new Client({ name: 'headless-owner', version: '1.0.0' });
+  t.after(async () => { await client.close(); await server.close(); });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  await server.connect(left);
+  await client.connect(right);
+  return async selection => {
+    const result = await client.callTool({ name: 'futureaide_wait', arguments: { ...selection, timeout_seconds: 0 } });
+    const payload = JSON.parse(result.content[0].text);
+    assert.notEqual(result.isError, true, JSON.stringify(payload));
+    return payload;
   };
 }
 
@@ -86,15 +105,15 @@ async function initTempGitRepo(repoDir) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. agy-cli discovery, model catalog, CLI args, NDJSON stream & role defaults
+// 1. agy-cli discovery, model catalog, CLI args and NDJSON stream
 // ---------------------------------------------------------------------------
 
-test('agy-cli: discovery precedence, real `agy models` parsing, tier-aware argv, and open-source role defaults', async t => {
+test('agy-cli: discovery precedence, real `agy models` parsing and tier-aware argv', async t => {
   const root = await makeTempDir(t, 'catalog-');
 
   assert.ok(TARGETS.includes('agy-cli'), 'TARGETS must include agy-cli');
-  assert.equal(DEFAULT_TURN_TIMEOUT_MS, 25 * 60 * 1000);
-  assert.equal(resolveTurnTimeoutMs({}), 25 * 60 * 1000);
+  assert.equal(DEFAULT_TURN_TIMEOUT_MS, 30 * 60 * 1000);
+  assert.equal(resolveTurnTimeoutMs({}), 30 * 60 * 1000);
   assert.equal(resolveTurnTimeoutMs({ config: { turnTimeoutMinutes: 10 } }), 10 * 60 * 1000);
   assert.equal(resolveTurnTimeoutMs({ timeoutMinutes: 2, config: { turnTimeoutMinutes: 10 } }), 2 * 60 * 1000);
   assert.equal(resolveTurnTimeoutMs({ timeoutMs: 450, timeoutMinutes: 2 }), 450);
@@ -231,15 +250,6 @@ test('agy-cli: discovery precedence, real `agy models` parsing, tier-aware argv,
     durationSec: 3.46,
   });
 
-  // Brand hint: antigravity / agy -> agy-cli with null model/effort (follows CLI default) when roles.md does not exist!
-  const missingTeamConfig = path.join(root, 'nonexistent-roles.md');
-  for (const roleAlias of ['antigravity', 'agy']) {
-    const resolved = resolveRoleDefaults(roleAlias, { teamConfigPath: missingTeamConfig });
-    assert.equal(resolved.target, 'agy-cli');
-    assert.equal(resolved.model, null);
-    assert.equal(resolved.effort, null);
-    assert.equal(resolved.lifetime, 'once');
-  }
 });
 
 // ---------------------------------------------------------------------------
@@ -410,11 +420,11 @@ process.stdout.write(JSON.stringify({
   });
 
   const bossExtra = agyCallerExtra('boss-conv-v23', workspace);
+  const waitForOwner = await ownerWait(t, service, bossExtra);
 
   // Substring 'neon' + effort 'xhigh' resolves cleanly to 'gemini-4-neon-xhigh' and omits conflicting --effort
   const runReceipt = await service.run({
     name: 'brain-lead',
-    role: '团队长',
     target: 'agy-cli',
     lifetime: 'persistent',
     model: 'neon',
@@ -447,8 +457,8 @@ process.stdout.write(JSON.stringify({
 
   const completedLead = await pollUntil(async () => {
     await service.poll(leadRecord.agentId);
-    // Also acknowledge pull delivery via wait(timeoutSeconds: 0)
-    await service.wait({ names: ['brain-lead'], timeoutSeconds: 0 }, bossExtra);
+    await waitForOwner({ name: 'brain-lead' });
+    await service.flushSettlements();
     await service.poll(leadRecord.agentId);
     const cur = service.store.get(leadRecord.agentId);
     const hasFinal = (cur?.task?.reports ?? []).some(r => r.final === true);
@@ -523,7 +533,7 @@ process.stdout.write(JSON.stringify({
   });
   try {
     const offlineTools = await offlineBridge.fetchTools({}, {});
-    assert.ok(offlineTools.some(item => item.name === 'report_parent'), 'Managed tools remain available even when /mcp is offline');
+    assert.ok(offlineTools.some(item => item.name === 'report_parent'), 'The offline MCP bridge exposes the parent callback');
     const cbRes = await offlineBridge.callTool('report_parent', {
       message: 'Delivered via SQLite fallback while HTTP offline',
       final: true,
@@ -828,6 +838,7 @@ if (prompt.includes('HANG_FOREVER:')) {
   t.after(() => service.close());
 
   const extra = agyCallerExtra('billing-conv-1', workspace);
+  const waitForOwner = await ownerWait(t, service, extra);
 
   // Dispatch all 3 CLIs (including a dynamic custom model name on agy-cli!)
   const rCodex = await service.run({ name: 'c-codex', target: 'codex-cli', lifetime: 'persistent', message: 'Bill task 1' }, extra);
@@ -838,7 +849,7 @@ if (prompt.includes('HANG_FOREVER:')) {
     await pollUntil(async () => {
       const rec = service.store.list().find(r => r.name === name);
       await service.poll(rec.agentId);
-      await service.wait({ taskKeys: [key], timeoutSeconds: 0 }, extra);
+      await waitForOwner({ taskKeys: [key] });
       await service.flushSettlements?.();
       await service.poll(rec.agentId);
       const after = service.store.get(rec.agentId);
@@ -863,7 +874,7 @@ if (prompt.includes('HANG_FOREVER:')) {
   const rAgy2 = await service.send({ name: 'c-agy', message: 'Bill task 2' }, extra);
   const agyAfterTask2 = await pollUntil(async () => {
     await service.poll(agyRec.agentId);
-    await service.wait({ taskKeys: [rAgy2.taskKey], timeoutSeconds: 0 }, extra);
+    await waitForOwner({ taskKeys: [rAgy2.taskKey] });
     await service.flushSettlements?.();
     await service.poll(agyRec.agentId);
     const cur = service.store.get(agyRec.agentId);
@@ -1025,6 +1036,7 @@ process.stdout.write(JSON.stringify({
   t.after(() => service.close());
 
   const extra = agyCallerExtra('wt-boss-conv', repoDir);
+  const waitForOwner = await ownerWait(t, service, extra);
 
   // Create persistent worktree agent and run task
   const wtRunA = await service.run({
@@ -1038,7 +1050,7 @@ process.stdout.write(JSON.stringify({
   const coderRec = await pollUntil(async () => {
     const rec = service.store.list().find(r => r.name === 'wt-coder');
     await service.poll(rec.agentId);
-    await service.wait({ taskKeys: [wtRunA.taskKey], timeoutSeconds: 0 }, extra);
+    await waitForOwner({ taskKeys: [wtRunA.taskKey] });
     await service.flushSettlements?.();
     await service.poll(rec.agentId);
     const after = service.store.get(rec.agentId);
@@ -1111,7 +1123,7 @@ process.stdout.write(JSON.stringify({
   const cliCoderRec = await pollUntil(async () => {
     const rec = service.store.list().find(r => r.name === 'wt-cli-coder');
     await service.poll(rec.agentId);
-    await service.wait({ taskKeys: [wtRunCli.taskKey], timeoutSeconds: 0 }, extra);
+    await waitForOwner({ taskKeys: [wtRunCli.taskKey] });
     await service.flushSettlements?.();
     await service.poll(rec.agentId);
     const after = service.store.get(rec.agentId);
@@ -1153,10 +1165,10 @@ process.stdout.write(JSON.stringify({
 });
 
 // ---------------------------------------------------------------------------
-// 5. Managed CLI role-tiered bridge (lead dispatch + leaf board) & once+worktree retention
+// 5. Managed CLI discovery and once-worktree retention
 // ---------------------------------------------------------------------------
 
-test('P0 regression: managed CLI bridge exposes board tools to leaf roles & team tools to lead roles, and once+worktree retains dirty worktrees until merge', async t => {
+test('P0 regression: both managed members discover the same tools and once worktrees retain changes until merge', async t => {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
   const { createCliCallbackServer } = await import('../src/cli-callback-bridge.mjs');
@@ -1244,15 +1256,15 @@ process.stdout.write(JSON.stringify({
   t.after(async () => { await reportServer.close().catch(() => {}); });
 
   const extra = agyCallerExtra('boss-p0-conv', repoDir);
+  const waitForOwner = await ownerWait(t, service, extra);
 
-  // Part A: Create a persistent lead agent and verify createCliCallbackServer role-tiered tools over /mcp!
+  // Both named members use the same verified bridge.
   await service.create({
-    name: 'lead1',
-    role: 'lead',
+    name: 'first',
     target: 'agy-cli',
     lifetime: 'persistent',
   }, extra);
-  await service.create({ name: 'builder1', role: 'builder', target: 'agy-cli', lifetime: 'persistent' }, extra);
+  await service.create({ name: 'second', target: 'agy-cli', lifetime: 'persistent' }, extra);
   const bindFixtureTurn = name => {
     const record = service.store.list().find(r => r.name === name);
     const requestId = 'req-bridge-' + record.agentId;
@@ -1261,8 +1273,8 @@ process.stdout.write(JSON.stringify({
     assert.equal(service.store.replaceTask(bound, record), true);
     return bound;
   };
-  const leadRec = bindFixtureTurn('lead1');
-  const leafRec = bindFixtureTurn('builder1');
+  const leadRec = bindFixtureTurn('first');
+  const leafRec = bindFixtureTurn('second');
 
   const connectBridgeClient = async (record) => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -1275,7 +1287,6 @@ process.stdout.write(JSON.stringify({
       port: freePort,
       env: {
         FUTUREAIDE_MANAGED_CLI: '1',
-        FUTUREAIDE_CALLER_ROLE: record.role,
         FUTUREAIDE_PARENT_AGENT_ID: record.agentId,
         FUTUREAIDE_CALLER_OWNER_ID: record.ownerId,
         FUTUREAIDE_CALLER_WORKSPACE: repoDir,
@@ -1294,16 +1305,11 @@ process.stdout.write(JSON.stringify({
     };
   };
 
-  // Leaf builders discover the canonical board and can still call both legacy operations.
+  // The board aliases still work through the current bridge.
   const leafSession = await connectBridgeClient(leafRec);
   try {
     const leafTools = (await leafSession.client.listTools()).tools.map(item => item.name);
-    assert.deepEqual(leafTools.sort(), [
-      'ask_parent',
-      'feedback',
-      'futureaide_board',
-      'report_parent',
-    ]);
+    assert.deepEqual(leafTools.sort(), [...MANAGED_TOOLS].sort());
     const postRes = await leafSession.client.callTool({
       name: 'futureaide_board_post',
       arguments: { message: 'Interface schema locked at v2' },
@@ -1318,20 +1324,16 @@ process.stdout.write(JSON.stringify({
     await leafSession.close();
   }
 
-  // 2) Lead ('团队长') sees full forwarded team tools and can actually create a child subagent under itself!
+  // Creation on the other connection binds the child to that connection's member.
   const leadSession = await connectBridgeClient(leadRec);
   try {
     const leadTools = (await leadSession.client.listTools()).tools.map(item => item.name);
-    assert.ok(leadTools.includes('futureaide_run'), 'Lead CLI worker must see futureaide_run');
-    assert.ok(leadTools.includes('futureaide_team'), 'Lead CLI worker must see futureaide_team');
-    assert.ok(leadTools.includes('futureaide_wait'), 'Lead CLI worker must see futureaide_wait');
-    assert.ok(leadTools.includes('futureaide_board'), 'Lead CLI worker must see futureaide_board');
+    assert.deepEqual(leadTools.sort(), [...MANAGED_TOOLS].sort());
 
     const childSpawnRes = await leadSession.client.callTool({
       name: 'futureaide_create_agent',
       arguments: {
         name: 'worker-child',
-        role: 'builder',
         target: 'agy-cli',
         lifetime: 'persistent',
       },
@@ -1339,7 +1341,7 @@ process.stdout.write(JSON.stringify({
     assert.ok(!childSpawnRes.isError, `Expected lead child spawn ok, got ${JSON.stringify(childSpawnRes)}`);
     const spawnedChild = service.store.list().find(r => r.name === 'worker-child');
     assert.ok(spawnedChild, 'Managed CLI lead spawned child subagent');
-    assert.equal(spawnedChild.parentAgentId, leadRec.agentId, 'Child subagent parentAgentId points to 团队长1');
+    assert.equal(spawnedChild.parentAgentId, leadRec.agentId);
   } finally {
     await leadSession.close();
   }
@@ -1347,7 +1349,6 @@ process.stdout.write(JSON.stringify({
   // Part B: `lifetime: 'once'` + `worktree: true` with modified files MUST retain worktree until `merge`!
   const onceRun = await service.run({
     name: 'once-wt-builder',
-    role: 'builder',
     target: 'agy-cli',
     lifetime: 'once',
     worktree: true,
@@ -1358,7 +1359,7 @@ process.stdout.write(JSON.stringify({
     const rec = service.store.list().find(r => r.name === 'once-wt-builder');
     if (!rec) return null;
     await service.poll(rec.agentId);
-    await service.wait({ taskKeys: [onceRun.taskKey], timeoutSeconds: 0 }, extra);
+    await waitForOwner({ taskKeys: [onceRun.taskKey] });
     await service.flushSettlements?.();
     await service.poll(rec.agentId);
     const after = service.store.get(rec.agentId);

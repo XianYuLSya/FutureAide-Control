@@ -1,10 +1,13 @@
+import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
+import { visibleModelReader } from './visible-models.mjs';
 // Headless Google Antigravity CLI (`agy-cli`) backend implementing all 15 `BACKEND_METHODS`.
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { BACKEND_METHODS } from './agent-backend.mjs';
 import { publicRouteSummary } from './cli-proxy.mjs';
 import { checkWorkerCapacity } from './process-cage.mjs';
+import { cancelCliRequest, observeCliTurnExit, pendingCliStopId } from './cli-turn-cancel.mjs';
 import * as cliRunner from './agy-cli-runner.mjs';
 
 const coverage = {
@@ -40,19 +43,22 @@ function sumUsageList(items) {
 }
 
 function formatRunningActivity(native, nowMs = Date.now()) {
-  if (native?.cleanupPending) return { stalled: false, activity: '进程待清理' };
+  if (native?.cleanupPending) return { stalled: false, waitingInFlight: false, activity: '进程待清理' };
+  if (native?.waitingInFlight === true) {
+    return { stalled: false, waitingInFlight: true, activity: '等待下属收工' };
+  }
   const refIso = native?.lastEventAt ?? native?.updatedAt ?? native?.startedAt;
   const parsedMs = typeof refIso === 'string' && refIso ? Date.parse(refIso) : NaN;
   const hasTimestamp = Number.isFinite(parsedMs);
   const hasStep = typeof native?.lastStep === 'string' && native.lastStep.trim().length > 0;
-  if (!hasTimestamp && !hasStep) return { stalled: false, activity: 'running' };
+  if (!hasTimestamp && !hasStep) return { stalled: false, waitingInFlight: false, activity: 'running' };
   const step = hasStep ? native.lastStep.trim() : '运行中';
-  if (!hasTimestamp) return { stalled: false, activity: step };
+  if (!hasTimestamp) return { stalled: false, waitingInFlight: false, activity: step };
   const silentSec = Math.max(0, Math.floor((nowMs - parsedMs) / 1000));
   if (silentSec >= CLI_STALLED_THRESHOLD_SECONDS) {
-    return { stalled: true, silentSeconds: silentSec, activity: `⚠ 已静默 ${silentSec}s · ${step}` };
+    return { stalled: true, waitingInFlight: false, silentSeconds: silentSec, activity: `⚠ 已静默 ${silentSec}s · ${step}` };
   }
-  return { stalled: false, silentSeconds: silentSec, activity: `${silentSec}s前 · ${step}` };
+  return { stalled: false, waitingInFlight: false, silentSeconds: silentSec, activity: `${silentSec}s前 · ${step}` };
 }
 
 const agyBackend = {
@@ -121,12 +127,12 @@ function createHeadlessStreamBackend(record, deps, profile) {
     return path.join(deps.requestDirectory(), target, 'turns', requestId);
   }
 
-  async function refresh(value) {
-    const id = value.active;
+  async function refresh(value, native, reusedPids) {
+    const id = value.active ?? pendingCliStopId(value, load().task);
     if (!id) return undefined;
     const request = value.requests[id];
-    let native;
-    try { native = await runner.read(directory(id)); }
+    if (request.cageStopPending) return { state: 'running', requestId: id, cleanupPending: true };
+    try { native ??= await runner.read(directory(id)); }
     catch (error) {
       if (request?.status === 'unknown' && error?.code === profile.missingTurn) {
         request.status = 'retryable';
@@ -137,10 +143,15 @@ function createHeadlessStreamBackend(record, deps, profile) {
       throw error;
     }
 
+    native = await observeCliTurnExit(native, request, reusedPids);
     const refused = native?.notSent === true || native?.error?.notSent === true;
     const next = refused ? 'rejected' : 'accepted';
     let changed = request.status !== next;
     request.status = next;
+    if (!request.startedAt && native.executionStartedAt) {
+      request.startedAt = native.executionStartedAt;
+      changed = true;
+    }
 
     if (typeof native.conversationId === 'string' && native.conversationId
         && (native.conversationId !== value[sessionKey] || (native.sessionCwd && native.sessionCwd !== value.sessionCwd))) {
@@ -203,15 +214,8 @@ function createHeadlessStreamBackend(record, deps, profile) {
   }
 
   async function cancel() {
-    const value = state();
-    const id = value.active;
-    if (!id) return { cancelRequested: true };
-    const result = await runner.cancel(directory(id));
-    if (result !== true && result?.stopped !== true) {
-      return { cancelRequested: false, reason: result?.note ?? 'The ' + host + ' process tree is still running.' };
-    }
-    await refresh(value);
-    return { cancelRequested: true };
+    return cancelCliRequest(state(), load().task, { directory, readTurn: runner.read, stopTurn: runner.cancel,
+      refresh, save, missingTurn: profile.missingTurn, host, killCage: deps.killCage });
   }
 
   const backend = {
@@ -264,23 +268,26 @@ function createHeadlessStreamBackend(record, deps, profile) {
       const running = native?.state === 'running';
       const current = load();
       const status = running ? 'running' : 'idle';
-      const liveActivity = running ? formatRunningActivity(native, nowFn()) : { stalled: false, activity: 'idle' };
+      const liveActivity = running ? formatRunningActivity(native, nowFn()) : { stalled: false, waitingInFlight: false, activity: 'idle' };
       const allRequests = Object.values(value.requests);
       const taskEntries = Object.entries(value.requests).filter(([, request]) => request.taskId === current.task?.taskId);
       const taskRequests = taskEntries.map(([, request]) => request);
       const last = taskRequests.at(-1);
       const [lastRequestId, lastBusiness] = taskEntries.findLast(([id]) =>
         !current.task?.dispatches?.some(dispatch => dispatch.requestId === id && dispatch.reminder)) ?? [];
-      const failed = !running && lastBusiness?.terminal?.failure;
+      const failed = !running ? lastBusiness?.terminal?.failure
+        : native.cleanupPending && native.requestId === lastRequestId ? native.error : undefined;
       const turnFailure = failed && { requestId: lastRequestId, ...failed,
-        ...(lastBusiness.terminal.lastActivity ? { lastActivity: lastBusiness.terminal.lastActivity } : {}) };
+        ...(lastBusiness?.terminal?.lastActivity ? { lastActivity: lastBusiness.terminal.lastActivity } : {}) };
       const taskUsage = sumUsageList(taskRequests.map(r => r.usage));
       const agentUsage = sumUsageList(allRequests.map(r => r.usage));
       return {
         sessionId: current.sessionId,
         taskId: current.task?.taskId,
         running,
+        ...(native?.cleanupPending ? { cancelPending: true } : {}),
         stalled: liveActivity.stalled,
+        waitingInFlight: liveActivity.waitingInFlight === true,
         activity: liveActivity.activity,
         ...(turnFailure ? { turnFailure } : {}),
         ...(last?.lastStep ? { lastStep: last.lastStep } : {}),
@@ -304,6 +311,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
             name: current.name,
             status,
             activity: liveActivity.activity,
+            ...(liveActivity.waitingInFlight ? { waitingInFlight: true } : {}),
             ...(liveActivity.stalled ? { stalled: true } : {}),
             changes: [],
             coverage,
@@ -340,13 +348,19 @@ function createHeadlessStreamBackend(record, deps, profile) {
       return answerCliQuestions(input, { value: state(), load, submissions, save });
     },
 
-    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority, writeBlockReason } = {}) {
+    async compactSwitchRequest(runId) {
+      return readEndedCompactSwitch({ record: load(), value: state(), runId, directory: directory(runId),
+        refresh, readTurn: runner.read, nativeSessionKey: 'conversationId' });
+    },
+
+    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority,
+      writeBlockReason, compactSwitchFrom } = {}) {
       if (!message?.trim() || !requestId || (explicitModel === true && !model?.model) || (model && !model.model)) {
         throw fail('invalid-dispatch', 'A request id, message and consistent model selection are required.', { terminal: true });
       }
       const dir = directory(requestId);
       const value = state();
-      await refresh(value);
+      const native = await refresh(value);
       const hash = createHash('sha256').update(message).digest('hex');
       const prior = value.requests[requestId];
       if (prior && (prior.messageHash !== hash || prior.model?.model !== model?.model
@@ -354,7 +368,9 @@ function createHeadlessStreamBackend(record, deps, profile) {
         throw fail('request-id-conflict', 'The request id already belongs to a different input.');
       }
       if (prior && prior.status !== 'retryable') {
-        return { accepted: prior.status === 'accepted', status: prior.status, afterSeq: prior.afterSeq };
+        return { accepted: prior.status === 'accepted', status: prior.status, afterSeq: prior.afterSeq,
+          ...(prior.startedAt ? { startedAt: prior.startedAt }
+            : native?.requestId === requestId && native.executionPending ? { executionPending: true } : {}) };
       }
       if (value.active) return { accepted: false, status: 'retryable' };
 
@@ -391,14 +407,15 @@ function createHeadlessStreamBackend(record, deps, profile) {
           directory: dir,
           workspace: current.workspace,
           name: current.name,
-          conversationId: value[sessionKey],
-          resume: Boolean(value[sessionKey]),
+          conversationId: compactSwitchFrom ? undefined : value[sessionKey],
+          resume: !compactSwitchFrom && Boolean(value[sessionKey]),
           message,
           model: model?.model,
           effort: model?.reasoningEffort,
           reportConfig,
           callerEnv: reportConfig?.callerEnv ?? deps.callerEnv,
           requestId,
+          compactSwitchFrom,
           agentId: current.agentId,
           taskId: current.task?.taskId,
           sessionId: current.sessionId,
@@ -429,6 +446,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
         accepted: true,
         status: 'accepted',
         afterSeq: request.afterSeq,
+        executionPending: true,
         ...(model?.model ? { actualModel: model.model } : {}),
         ...(model?.reasoningEffort ? { actualEffort: model.reasoningEffort, actualEffortSource: 'host-readback' } : {}),
       };
@@ -436,11 +454,15 @@ function createHeadlessStreamBackend(record, deps, profile) {
 
     async receipt({ requestId }) {
       const value = state();
-      if (value.requests[requestId]?.status === 'unknown') await refresh(value);
+      const saved = value.requests[requestId];
+      const native = value.active === requestId && (saved?.status === 'unknown' || !saved?.startedAt)
+        ? await refresh(value) : undefined;
       const request = value.requests[requestId];
       return request && {
         status: request.status,
         afterSeq: request.afterSeq,
+        ...(request.startedAt ? { startedAt: request.startedAt }
+          : native?.executionPending ? { executionPending: true } : {}),
         ...(request.status === 'rejected' ? { notSent: true, error: request.terminal?.failure } : {}),
         ...(request.status === 'failed' ? { error: request.terminal?.failure } : {}),
         ...(request.status === 'accepted' ? {
@@ -455,15 +477,15 @@ function createHeadlessStreamBackend(record, deps, profile) {
       const value = state();
       if (value.active === requestId) await refresh(value);
       const request = value.requests[requestId];
-      return request?.terminal && request.status !== 'unknown'
+      return request?.terminal && !request.cageStopPending && request.status !== 'unknown'
         ? { state: 'ended', correlation: 'request-id', ...request.terminal }
         : { state: 'running', ...(request?.status === 'accepted' ? { correlation: 'request-id' } : {}) };
     },
 
-    async models({ requestedModel } = {}) {
+    models: visibleModelReader(target, () => deps.config, async ({ requestedModel, configuredModels } = {}) => {
       const current = load();
       const value = state();
-      const dynamicExtras = [
+      const dynamicExtras = configuredModels ?? [
         requestedModel,
         current?.modelPin?.model,
         current?.creationSelection?.model,
@@ -479,13 +501,10 @@ function createHeadlessStreamBackend(record, deps, profile) {
       }
       if (!dynamicExtras.length) return cachedLiveModels;
       return runner.models({
-        liveDiscovery: false,
-        extraModels: [
-          ...cachedLiveModels.groups[0].models.map(m => m.id),
-          ...dynamicExtras,
-        ],
+        discoveredModels: cachedLiveModels.groups[0].models,
+        extraModels: dynamicExtras,
       });
-    },
+    }),
 
     async model() {
       const value = state();
@@ -549,7 +568,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
   };
 
   if (deps.withHostLock) {
-    for (const method of ['beginTask', 'observe', 'answer', 'deliver', 'receipt', 'turn', 'model', 'preemptTurn', 'cancel', 'destroy']) {
+    for (const method of ['beginTask', 'observe', 'answer', 'deliver', 'receipt', 'turn', 'model', 'preemptTurn', 'cancel', 'destroy', 'compactSwitchRequest']) {
       const action = backend[method];
       backend[method] = (...args) => deps.withHostLock(() => action(...args), { key: load().agentId });
     }

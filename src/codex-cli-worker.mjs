@@ -6,14 +6,14 @@
 //   3. Spawns codex.exe with clean FAswitch/manual proxy env, piping prompt.txt on stdin.
 //   4. Folds JSONL events into state.json atomically with heartbeat, and writes terminal
 //      state (or terminal.json if Windows keeps state.json locked) on exit.
+import { compactSwitchLaunchRefusal, compactSwitchRefusal } from './compact-switch-managed.mjs';
 import { spawn } from 'node:child_process';
-import { appendFile, open, readFile, writeFile } from 'node:fs/promises';
+import { open, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { buildCliProxyEnv, checkProxyReachable, redactProxyCredentials } from './cli-proxy.mjs';
-import { managedCliEnv } from './managed-cli-policy.mjs';
-import { attachCurrentProcessToJobCage, killProcessCage } from './process-cage.mjs';
+import { buildCliProxyEnv, checkProxyReachable, redactConfiguredProxyUrl } from './cli-proxy.mjs';
+import { killProcessCage } from './process-cage.mjs';
 import { createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
 import {
   CANCEL_CONFIRM_MS,
@@ -22,11 +22,14 @@ import {
   WORKER_HEARTBEAT_MS,
   applyCodexLine,
   buildCodexCliArgs,
+  codexLaunchEnvironment,
+  codexStateDiagnostic,
   codexTurnOutcome,
   createCodexTurnState,
   isCodexStateFileBusy,
   killProcessTree,
   resolveTurnTimeoutMs,
+  runDetachedCodexTurn,
   writeJsonFile,
 } from './codex-cli-runner.mjs';
 
@@ -72,7 +75,7 @@ async function readInitialState(directory, turn) {
 function addWarning(state, code, error) {
   state.warnings = [
     ...(state.warnings ?? []),
-    { code, message: String(error?.message ?? error).slice(0, 400), time: new Date().toISOString() },
+    { code, message: codexStateDiagnostic(error?.message ?? error, state).slice(0, 400), time: new Date().toISOString() },
   ];
 }
 
@@ -83,6 +86,7 @@ function formatTimeoutLabel(ms) {
 }
 
 async function finalize(directory, state, { exitCode, cancelled, stderrTail = '', spawnFailure, preflightError, timeoutError, completedByProtocol, retryMs }) {
+  if (spawnFailure) spawnFailure = codexStateDiagnostic(spawnFailure, state);
   const outcome = completedByProtocol ? { state: 'ended' } : preflightError
     ? { state: 'failed', error: preflightError }
     : timeoutError
@@ -100,6 +104,8 @@ async function finalize(directory, state, { exitCode, cancelled, stderrTail = ''
   Object.assign(state, {
     state: outcome.state,
     phase: 'exited',
+    waitingInFlight: false,
+    inFlightWaits: [],
     exitCode,
     updatedAt: now,
     heartbeatAt: now,
@@ -128,11 +134,12 @@ export async function runCodexTurn({
   timeoutMinutes: overrideTimeoutMinutes,
   statePublishRetryMs = STATE_PUBLISH_RETRY_MS,
   env = process.env,
+  launchEnv,
 } = {}) {
   const turn = JSON.parse(await readFile(path.join(directory, CODEX_TURN_FILES.turn), 'utf8'));
   const state = await readInitialState(directory, turn);
   const timeoutMs = resolveTurnTimeoutMs({
-    timeoutMs: overrideTimeoutMs ?? turn.timeoutMs,
+    timeoutMs: overrideTimeoutMs ?? (overrideTimeoutMinutes === undefined ? turn.timeoutMs : undefined),
     timeoutMinutes: overrideTimeoutMinutes ?? turn.timeoutMinutes,
   });
   let child;
@@ -159,13 +166,15 @@ export async function runCodexTurn({
   if (route?.mode === 'proxy' && route.proxyUrl) {
     const proxy = await checkProxy(route.proxyUrl);
     if (!proxy.ok) {
+      const endpoint = redactConfiguredProxyUrl(route.proxyUrl);
+      const detail = codexStateDiagnostic(proxy.error || 'TCP probe failed', state);
       return finish({
         exitCode: null,
         cancelled: false,
         preflightError: {
           code: 'proxy-unavailable',
           notSent: true,
-          message: `Required proxy ${redactProxyCredentials(route.proxyUrl)} is unreachable (${redactProxyCredentials(proxy.error || 'TCP probe failed')}); codex.exe was not spawned.`,
+          message: `Required proxy ${endpoint} is unreachable (${detail}); codex.exe was not spawned.`,
         },
       });
     }
@@ -183,7 +192,6 @@ export async function runCodexTurn({
       model: turn.model,
       effort: turn.effort,
       reportConfig: turn.reportConfig,
-      readOnly: turn.readOnly === true,
       turnDir: directory,
     });
 
@@ -197,20 +205,20 @@ export async function runCodexTurn({
   });
   const closeAll = () => Promise.allSettled([stdin.close(), stdout.close(), stderr.close(), drain.close()]);
 
-  const childEnv = buildCliProxyEnv(managedCliEnv(env), route);
-  for (const extraEnv of [turn.reportConfig?.callerEnv, turn.callerEnv, turn.reportConfig?.env]) {
-    if (extraEnv && typeof extraEnv === 'object' && !Array.isArray(extraEnv)) {
-      for (const [key, val] of Object.entries(managedCliEnv(extraEnv))) {
-        if (val !== undefined && val !== null) childEnv[key] = String(val);
-      }
-    }
-  }
-  childEnv.FUTUREAIDE_TURN_DIR = directory;
-  childEnv.FUTUREAIDE_RUN_ID = String(turn.requestId || turn.taskId || '');
+  const childEnv = {
+    ...(launchEnv ? buildCliProxyEnv(launchEnv, route) : codexLaunchEnvironment(turn, env, directory)),
+    FUTUREAIDE_TURN_DIR: directory,
+    FUTUREAIDE_RUN_ID: String(turn.requestId || turn.taskId || ''),
+  };
   const cwd = turn.workspace || directory;
 
   let settled;
   const finished = new Promise(resolve => { settled = resolve; });
+  const blocked = await compactSwitchLaunchRefusal(turn, 'codex-cli');
+  if (blocked) {
+    await closeAll();
+    return finish({ exitCode: null, cancelled: false, preflightError: compactSwitchRefusal(blocked) });
+  }
   try {
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...args], {
       cwd,
@@ -231,6 +239,8 @@ export async function runCodexTurn({
   child.once('error', error => settled({ code: null, spawnError: error }));
 
   const turnStartedMs = Date.now();
+  const turnDeadline = timeoutMs === 0 ? Infinity : turnStartedMs + timeoutMs;
+  state.executionStartedAt = new Date(turnStartedMs).toISOString();
   state.pid = Number.isSafeInteger(child.pid) ? child.pid : null;
   state.phase = 'running';
   state.heartbeatAt = new Date().toISOString();
@@ -256,9 +266,12 @@ export async function runCodexTurn({
       addWarning(state, 'codex-stream-read-failed', error);
     }
     const now = Date.now();
-    const remainingMs = exitGrace.completed ? exitGrace.remainingMs : timeoutMs - (now - turnStartedMs);
+    const remainingMs = exitGrace.completed ? exitGrace.remainingMs : turnDeadline - now;
     if (remainingMs <= 0) {
       if (!exitGrace.completed) {
+        try { if (await drain({ force: true })) pendingState = true; }
+        catch (error) { addWarning(state, 'codex-stream-read-failed', error); }
+        if (exitGrace.completed) continue;
         timedOut = true;
         break;
       }
@@ -275,8 +288,8 @@ export async function runCodexTurn({
       pendingState = true;
     }
     if (pendingState) pendingState = !(await saveRunningState());
-    const stepWait = Math.min(pollMs, Math.max(1,
-      exitGrace.completed ? exitGrace.remainingMs : timeoutMs - (Date.now() - turnStartedMs)));
+    const stepWait = Math.min(pollMs, 2 ** 31 - 1, Math.max(1,
+      exitGrace.completed ? exitGrace.remainingMs : turnDeadline - Date.now()));
     result = await Promise.race([finished, sleep(stepWait).then(() => null)]);
     if (result) break;
   }
@@ -339,22 +352,11 @@ function parseWorkerArgs(argv) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await attachCurrentProcessToJobCage().catch(() => undefined);
   const args = parseWorkerArgs(process.argv);
   const directory = args.get('turn');
   if (!directory) {
     console.error(CODEX_WORKER_ERROR_PREFIX + '--turn <directory> is required.');
     process.exit(2);
   }
-  try {
-    await runCodexTurn({ directory });
-    process.exit(0);
-  } catch (error) {
-    await killProcessCage({ pids: [], turnDir: directory }).catch(() => undefined);
-    const diagnostic = CODEX_WORKER_ERROR_PREFIX + (error?.message ?? error);
-    await appendFile(path.join(directory, CODEX_TURN_FILES.workerStderr), diagnostic + '\n', { mode: 0o600 })
-      .catch(() => undefined);
-    console.error(diagnostic);
-    process.exit(1);
-  }
+  await runDetachedCodexTurn(directory, runCodexTurn);
 }

@@ -6,7 +6,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { CODEX_ASK_PARENT_INSTRUCTION, FINAL_REPORT_CONTRACT, QUESTION_CONTRACT } from '../src/report-contract.mjs';
+import { CODEX_ASK_PARENT_INSTRUCTION } from '../src/report-contract.mjs';
+import { PARENT_TOOL_DEFINITIONS, askParentSchema, reportParentSchema } from '../src/tool-contract.mjs';
 import { createCliCallbackServer } from '../src/cli-callback-bridge.mjs';
 import { makeScopedServer } from '../src/mcp-server.mjs';
 
@@ -20,15 +21,12 @@ const connected = async server => {
   return { client, close: async () => { await client.close(); await server.close(); } };
 };
 
-test('the final report contract names every part a lead wants to check', () => {
-  for (const part of ['Result:', 'Changes:', 'Verified:', 'Not verified:', 'Decisions:', '300 words']) {
-    assert.ok(FINAL_REPORT_CONTRACT.includes(part), `the contract must name ${part}`);
-  }
-  assert.match(FINAL_REPORT_CONTRACT, /spot-check it, not re-read your work/);
-  assert.match(FINAL_REPORT_CONTRACT, /If you delegated work, send one summary/,
-    'a team lead reports the team, not each member');
-  assert.match(QUESTION_CONTRACT, /recommendation/);
-  assert.ok(QUESTION_CONTRACT.length < 300, 'a question stays short enough to answer without the work');
+test('callbacks accept a nonblank message and an optional final report flag', () => {
+  assert.equal(askParentSchema.safeParse({ message: ' ' }).success, false);
+  assert.equal(askParentSchema.safeParse({ message: 'Which backend?' }).success, true);
+  assert.equal(reportParentSchema.safeParse({ message: 'Done.', final: true }).success, true);
+  assert.equal(reportParentSchema.safeParse({ message: 'Progress.' }).success, true);
+  assert.equal(reportParentSchema.safeParse({ message: 'Done.', final: 'yes' }).success, false);
 });
 
 test('all three headless callback entries carry the shared contracts word for word', async t => {
@@ -39,9 +37,11 @@ test('all three headless callback entries carry the shared contracts word for wo
       agentId: 'fixture', taskId: 'task', requestId: 'request', target, env: {} });
     try {
       const tools = await bridge.listTools();
-      assert.ok(tools.find(tool => tool.name === 'report_parent').description.includes(FINAL_REPORT_CONTRACT), target);
-      assert.ok(tools.find(tool => tool.name === 'ask_parent').description.includes(QUESTION_CONTRACT), target);
-      assert.doesNotMatch(JSON.stringify(tools), /controlling Codex agent/);
+      for (const definition of PARENT_TOOL_DEFINITIONS) {
+        const tool = tools.find(item => item.name === definition.name);
+        assert.equal(tool?.description, definition.description, target);
+        assert.deepEqual(tool?.inputSchema, definition.inputSchema, target);
+      }
     } finally { await bridge.close(); }
   }
 });

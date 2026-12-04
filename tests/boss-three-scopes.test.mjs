@@ -42,22 +42,19 @@ async function connectMcp(service, { env, configPath } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. MCP 工具参数升级：role 自动编号、workspace_mode、proxy、list 三档、barrier、黑板与受管 CLI 身份
+// 1. MCP 工具参数、三档名单、等待、黑板与受管 CLI 身份
 // ---------------------------------------------------------------------------
 
-test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validate name-or-role', async (t) => {
+test('MCP dispatch and views use the public fields and accept cached operation arguments', async (t) => {
   const calls = [];
-  let roleSeq = 0;
 
   const mockService = {
     async resume() {},
     async create(args, extra) {
       calls.push({ op: 'create', args, caller: extra[TRUSTED_CALLER] });
-      const resolvedName = args.name ?? `${args.role}${++roleSeq}`;
       return {
         created: true,
-        name: resolvedName,
-        role: args.role,
+        name: args.name,
         lifetime: args.lifetime,
         state: 'idle',
         target: args.target ?? 'codex-cli',
@@ -73,14 +70,13 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
     },
     async run(args, extra) {
       calls.push({ op: 'run', args, caller: extra[TRUSTED_CALLER] });
-      const resolvedName = args.name ?? `${args.role}${++roleSeq}`;
       return {
         created: true,
         accepted: true,
-        name: resolvedName,
-        role: args.role,
+        name: args.name,
         state: 'running',
-        taskKey: `tk-${resolvedName}`,
+        taskKey: `tk-${args.name}`,
+        wakeCmd: 'futureaide-wait',
       };
     },
     async list(_extra, opts) {
@@ -194,7 +190,7 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
       calls.push({ op: 'readBoard', payload });
       return {
         messages: [
-          { seq: 1, author: 'Boss', text: '@团队长1/后端2 请确认分页上限', mentions: ['团队长1/后端2'] },
+          { seq: 1, author: 'Boss', text: '@团队长1/后端2 请确认分页上限', authorAgentId: 'internal-author', mentions: ['团队长1/后端2'] },
         ],
       };
     },
@@ -207,7 +203,10 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   const mcp = await connectMcp(mockService);
   t.after(() => mcp.close());
 
-  // 1) create/run 既不传 name 也不传 role 时报错提示至少传其一
+  const directory = (await mcp.client.listTools()).tools;
+  assert.equal(directory.length, 8);
+  assert.equal(directory.some(({ name }) => ['futureaide_create_agent', 'futureaide_cli_proxy'].includes(name)), false);
+
   const badCreate = await mcp.client.callTool({
     name: 'futureaide_create_agent',
     arguments: { lifetime: 'once', target: 'codex-cli' },
@@ -216,27 +215,28 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   assert.equal(JSON.parse(badCreate.content[0].text).error.code, 'invalid-arguments');
 
   const badRun = await mcp.client.callTool({
-    name: 'futureaide_run_agent',
+    name: 'futureaide_run',
     arguments: { message: '干活' },
   });
   assert.equal(badRun.isError, true);
   assert.equal(JSON.parse(badRun.content[0].text).error.code, 'invalid-arguments');
+  const reservation = await mcp.client.callTool({ name: 'futureaide_run', arguments: { name: 'reserved' } });
+  assert.equal(JSON.parse(reservation.content[0].text).error.code, 'invalid-arguments');
+  assert.deepEqual(calls, []);
 
-  // 2) 传 role 省略 name 自动生成 后端1、后端2，透传 worktree 与 proxy，并砍掉冗余 effort 字段
   const c1 = await mcp.client.callTool({
     name: 'futureaide_create_agent',
-    arguments: { role: '后端', lifetime: 'once', target: 'codex-cli', worktree: true, proxy: 7890 },
+    arguments: { name: '后端1', lifetime: 'once', target: 'codex-cli', worktree: true, proxy: 7890 },
   });
   assert.notEqual(c1.isError, true);
   const c1Body = JSON.parse(c1.content[0].text);
   assert.equal(c1Body.name, '后端1');
-  assert.equal(c1Body.role, '后端');
   assert.equal(c1Body.actualEffort, 'high');
   for (const noisy of ['requestedEffort', 'effortSource', 'selectedEffort', 'actualEffortSource', 'effortAdjustment', 'modelLocked']) {
     assert.equal(noisy in c1Body, false, `${noisy} must be stripped from default compact view`);
   }
   assert.deepEqual(calls[0].args, {
-    role: '后端',
+    name: '后端1',
     lifetime: 'once',
     target: 'codex-cli',
     worktree: true,
@@ -245,27 +245,35 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   });
 
   const r2 = await mcp.client.callTool({
-    name: 'futureaide_run_agent',
-    arguments: { role: '后端', message: '补齐迁移测试', worktree: false, proxy: 'faswitch' },
+    name: 'futureaide_run',
+    arguments: { name: '后端2', message: '补齐迁移测试', worktree: false, client: 'codex-cli', timeout_minutes: 75, proxy: 'faswitch' },
   });
   assert.notEqual(r2.isError, true);
   const r2Body = JSON.parse(r2.content[0].text);
-  assert.equal(r2Body.name, '后端2');
-  assert.equal(r2Body.taskKey, 'tk-后端2');
+  assert.deepEqual(r2Body, { name: '后端2', taskKey: 'tk-后端2', wakeCmd: 'futureaide-wait' });
   assert.equal(calls[1].args.worktree, false);
   assert.equal(calls[1].args.workspaceMode, 'inherit');
   assert.equal(calls[1].args.proxy, 'faswitch');
+  assert.equal(calls[1].args.target, 'codex-cli');
+  assert.equal(calls[1].args.timeoutMinutes, 75);
 
-  // 3) list 三级视角：team (带 role 过滤) / agent / all
-  const teamFiltered = JSON.parse((await mcp.client.callTool({
+  const retiredFilter = await mcp.client.callTool({
     name: 'futureaide_list_agents',
     arguments: { scope: 'team', role: '后端' },
+  });
+  assert.equal(retiredFilter.isError, true);
+  assert.equal(JSON.parse(retiredFilter.content[0].text).error.code, 'invalid-arguments');
+  const roster = JSON.parse((await mcp.client.callTool({
+    name: 'futureaide_list_agents',
+    arguments: { scope: 'team' },
   })).content[0].text);
-  assert.equal(teamFiltered.scope, 'team');
-  assert.equal(teamFiltered.role, '后端');
-  assert.equal(teamFiltered.items.length, 1);
-  assert.equal(teamFiltered.items[0].name, '后端1');
-  assert.equal('requestedEffort' in teamFiltered.items[0], false);
+  assert.equal(roster.scope, 'team');
+  assert.deepEqual(roster.items.map(item => item.name), ['后端1', '前端1']);
+  assert.equal('requestedEffort' in roster.items[0], false);
+  assert.doesNotMatch(JSON.stringify(roster), /"role":/);
+  const currentRoster = JSON.parse((await mcp.client.callTool({ name: 'futureaide_list', arguments: {} })).content[0].text);
+  assert.deepEqual(currentRoster.items.map(item => item.name), ['后端1', '前端1']);
+  assert.doesNotMatch(JSON.stringify(currentRoster), /"role":/);
 
   const agentDetail = JSON.parse((await mcp.client.callTool({
     name: 'futureaide_list_agents',
@@ -276,6 +284,7 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   assert.equal(agentDetail.agent.parent, '团队长1');
   assert.equal(agentDetail.agent.questions[0].message, '迁移脚本是否需要兼容旧字段？');
   assert.equal(agentDetail.agent.changes.files[0].path, 'src/db.mjs');
+  assert.doesNotMatch(JSON.stringify(agentDetail), /"role":/);
 
   const allOverview = JSON.parse((await mcp.client.callTool({
     name: 'futureaide_list_agents',
@@ -286,17 +295,19 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   assert.equal(allOverview.teams[0].source, 'antigravity');
   assert.equal(allOverview.teams[0].hasHierarchy, true);
   assert.deepEqual(allOverview.teams[0].items[0].team, [
-    { path: '后端1', role: '后端', state: 'running', activity: '写 SQL', files: 1 },
+    { path: '后端1', state: 'running', activity: '写 SQL', files: 1 },
   ]);
   assert.equal(allOverview.teams[1].hasHierarchy, false);
 
-  // 4) wait barrier 透传与内联 message 正文原样保留
   const waitRes = JSON.parse((await mcp.client.callTool({
-    name: 'futureaide_wait_agents',
-    arguments: { taskKeys: ['tk-后端1'], barrier: 'all' },
+    name: 'futureaide_wait',
+    arguments: { name: '后端1', barrier: 'all' },
   })).content[0].text);
-  assert.equal(calls.find(c => c.op === 'wait').opts.barrier, 'all');
+  const { names, barrier, timeoutSeconds } = calls.find(c => c.op === 'wait').opts;
+  assert.deepEqual([names, barrier, timeoutSeconds], [['后端1'], 'all', 45]);
   assert.equal(waitRes.events[0].message, '接口超时定 5s 还是 10s？');
+  assert.equal(waitRes.events[0].id, undefined);
+  assert.equal(waitRes.events[0].taskKey, 'tk-后端1');
 
   // 5) 团队会议室黑板 post / read
   const posted = JSON.parse((await mcp.client.callTool({
@@ -306,10 +317,11 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   assert.equal(posted.posted, true);
 
   const boardRead = JSON.parse((await mcp.client.callTool({
-    name: 'futureaide_board_read',
+    name: 'futureaide_board',
     arguments: { limit: 15, after_seq: 0 },
   })).content[0].text);
   assert.equal(boardRead.messages[0].text, '@团队长1/后端2 请确认分页上限');
+  assert.equal(boardRead.messages[0].authorAgentId, undefined);
   assert.deepEqual(calls.find(c => c.op === 'readBoard').payload, { limit: 15, afterSeq: 0 });
 
   // 6) CLI 代理绑定工具 futureaide_cli_proxy
@@ -320,13 +332,13 @@ test('MCP create/run/list/wait/board/cli_proxy forward new contracts and validat
   assert.deepEqual(proxyStatus, { ok: true, action: 'status', target: 'all' });
 
   const proxyBind = JSON.parse((await mcp.client.callTool({
-    name: 'futureaide_cli_proxy',
-    arguments: { action: 'bind', target: 'codex-cli', proxy: 17913 },
+    name: 'futureaide_team',
+    arguments: { action: 'proxy', target: 'codex-cli', proxy: 17913 },
   })).content[0].text);
   assert.deepEqual(proxyBind, { ok: true, action: 'bind', target: 'codex-cli', proxy: 17913 });
 });
 
-test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes tools for a verified lead', async (t) => {
+test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes the same tools for every verified member', async (t) => {
   const managedEnv = { FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_PARENT_AGENT_ID: 'agent-lead-001' };
   assert.throws(() => makeScopedServer({ env: managedEnv }), /Missing managed codex-cli dispatch\./);
 
@@ -343,14 +355,14 @@ test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes tools for a verif
     store,
     async run(args, extra) {
       capturedCaller = extra[TRUSTED_CALLER];
-      return { created: true, accepted: true, name: args.name ?? 'backend1', state: 'running' };
+      return { name: args.name, state: 'running', taskKey: 'tk-' + args.name };
     },
   };
   try {
     const report = await startReportService({ store, port: 0,
       antigravityCallerTokenFile: tokenFile, management: scopedManagement({ service }) });
     try {
-      for (const [index, role] of ['lead', 'coordinator', 'reviewer'].entries()) {
+      for (const [index, role] of ['lead', 'review', 'base'].entries()) {
         const agentId = 'agent-lead-' + index;
         const taskId = 'task-lead-' + index;
         const requestId = 'request-lead-' + index;
@@ -368,28 +380,18 @@ test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes tools for a verif
         try {
           const { tools } = await mcp.client.listTools();
           const names = tools.map(item => item.name);
-          assert.equal(names.length, new Set(names).size);
-          for (const tool of ['ask_parent', 'report_parent', 'feedback', 'futureaide_board',
-            'futureaide_wait', 'futureaide_run']) assert.ok(names.includes(tool), tool + ' ' + JSON.stringify(names));
-          const reviewer = role === 'reviewer';
-          assert.equal(names.includes('futureaide_team'), true);
-          if (reviewer) {
-            const denied = await mcp.client.callTool({
-              name: 'futureaide_run_agent',
-              arguments: { role: 'scout', lifetime: 'persistent', message: 'Read only' },
-            });
-            assert.equal(JSON.parse(denied.content[0].text).error.code, 'permission-denied');
-          }
+          assert.deepEqual(names, ['ask_parent', 'report_parent', 'feedback', 'futureaide_run', 'futureaide_wait',
+            'futureaide_answer', 'futureaide_list', 'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect']);
+          const denied = await mcp.client.callTool({ name: 'futureaide_team', arguments: { action: 'strays' } });
+          assert.equal(JSON.parse(denied.content[0].text).error.code, 'permission-denied');
           const ran = await mcp.client.callTool({
-            name: 'futureaide_run_agent',
-            arguments: { role: reviewer ? 'scout' : 'backend', ...(reviewer ? { lifetime: 'once' } : {}), message: 'Handle subtask' },
+            name: 'futureaide_run', arguments: { name: 'worker', message: '处理子任务' },
           });
           assert.notEqual(ran.isError, true, ran.content[0].text);
           assert.deepEqual(capturedCaller, {
             source: 'managed-cli', nativeSessionId: agentId, callerAgentId: agentId, parentAgentId: agentId,
-            callerTaskId: taskId, callerRequestId: requestId, callerRole: role, target: 'codex-cli',
-            ownerId, workspace, rootOwnerId: ownerId, callerName: name,
-            ...(reviewer ? { readOnlyScout: true } : {}),
+            callerTaskId: taskId, callerRequestId: requestId, target: 'codex-cli',
+            ownerId, workspace, rootOwnerId: ownerId, callerName: name, callerPath: name,
           });
         } finally { await mcp.close(); }
       }
@@ -423,7 +425,7 @@ test('tool-view strips 6 noisy effort fields and formats flat all-scope items by
   };
 
   const single = compactAgent(noisyEntry);
-  assert.equal(single.role, '后端');
+  assert.equal('role' in single, false);
   assert.equal(single.path, '团队长1/后端1');
   assert.equal(single.actualEffort, 'high');
   for (const field of ['requestedEffort', 'effortSource', 'selectedEffort', 'actualEffortSource', 'effortAdjustment', 'modelLocked']) {

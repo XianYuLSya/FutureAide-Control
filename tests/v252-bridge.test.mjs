@@ -14,10 +14,10 @@ import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { ensureReportService, readReportStatus, reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
-import { CURRENT_SURFACE, LEGACY_SURFACE, legacyTeamSchema, publicTool } from '../src/tool-contract.mjs';
+import { CURRENT_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, legacyTeamSchema, publicTool } from '../src/tool-contract.mjs';
 
 const localCallbacks = ['ask_parent', 'feedback', 'report_parent'];
-const baseDirectory = [...localCallbacks, 'futureaide_board'].sort();
+const managedDirectory = [...localCallbacks, ...PUBLIC_TOOLS].sort();
 const healthPath = new URL('healthz', reportUrl(0)).pathname;
 const health = (res, roster, surface = CURRENT_SURFACE) => {
   reply(res, { ok: true, roster, management: true, surface });
@@ -210,7 +210,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
   const bridge = box.bridge(lead, { log: message => diagnostics.push(message) });
   const boardRows = () => box.store.listBoardMessages(lead.ownerId).messages;
 
-  await t.test('transport failure gives each verified role its online directory and no elevated action', async sub => {
+  await t.test('transport failure preserves the verified directory and subtree checks', async sub => {
     for (const record of [lead, review, scout, base]) {
       const expected = await onlineDirectory(box.store, record);
       const current = record === lead ? bridge : box.bridge(record);
@@ -218,7 +218,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       assert.deepEqual(names(await current.listTools()), names(expected), record.name);
       box.evidence(sub, [1, 2, 0, 0]);
       if (record === scout || record === base) {
-        assert.equal(data(await current.callTool('futureaide_run', { role: 'fixture-role' })).error.code, 'permission-denied');
+        assert.equal(data(await current.callTool('futureaide_run', { name: lead.name, message: 'outside subtree' })).error.code, 'permission-denied');
       }
       if (record === review) {
         assert.equal(data(await current.callTool('futureaide_team', { action: 'kick', target: lead.name })).error.code,
@@ -243,7 +243,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
     ];
     for (const [fault, diagnostic] of cases) {
       box.prepare({ health: fault });
-      assert.deepEqual(names(await bridge.listTools()), baseDirectory);
+      assert.deepEqual(names(await bridge.listTools()), managedDirectory);
       assert.equal(diagnostics.at(-1), diagnostic);
       box.evidence(sub, [1, 0, 0, 0]);
     }
@@ -265,7 +265,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
     const oldHealth = res => health(res, box.roster, LEGACY_SURFACE);
     for (const [fault, diagnostic, code] of cases) {
       box.prepare({ health: oldHealth, list: fault });
-      assert.deepEqual(names(await bridge.listTools()), baseDirectory);
+      assert.deepEqual(names(await bridge.listTools()), managedDirectory);
       assert.equal(diagnostics.at(-1), diagnostic);
       box.evidence(sub, [1, 1, 0, 0]);
       box.prepare({ health: oldHealth, list: fault });
@@ -275,13 +275,13 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
     assert.equal(boardRows().length, 0);
   });
 
-  await t.test('a successful empty or narrower directory controls remote availability', async sub => {
+  await t.test('a narrower remote directory and changed role do not change the local directory', async sub => {
     const expected = await onlineDirectory(box.store, lead);
     const team = expected.find(tool => tool.name === 'futureaide_team');
     for (const remote of [[], [team, advertised('futureaide_status'), advertised('unrelated')]]) {
       box.prepare({ list: res => rpc(res, { tools: remote }) });
       const result = await bridge.listTools();
-      assert.deepEqual(names(result), [...localCallbacks, ...(remote.length ? [team.name] : [])].sort());
+      assert.deepEqual(names(result), managedDirectory);
       if (remote.length) assert.deepEqual(result.find(tool => tool.name === team.name), team);
       box.evidence(sub, [1, 1, 0, 0]);
     }
@@ -291,11 +291,11 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       box.store.save({ ...box.store.get(demoted.agentId), roleTier: 'base' });
       rpc(res, { tools: [] });
     } });
-    assert.deepEqual(names(await demotedBridge.listTools()), localCallbacks);
+    assert.deepEqual(names(await demotedBridge.listTools()), managedDirectory);
     box.evidence(sub, [1, 1, 0, 0]);
     for (const current of [demotedBridge, box.bridge(scout), box.bridge(base)]) {
       box.prepare();
-      assert.deepEqual(names(await current.listTools()), localCallbacks);
+      assert.deepEqual(names(await current.listTools()), managedDirectory);
       box.evidence(sub, [1, 1, 0, 0]);
     }
   });
@@ -330,7 +330,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
             clearTimeout(close);
           });
         } });
-        assert.deepEqual(names(await bridge.listTools()), refused ? baseDirectory : localCallbacks, ending);
+        assert.deepEqual(names(await bridge.listTools()), managedDirectory, ending);
         assert.equal(blankLineSent, true, 'A split CRLF must not create an extra empty line');
         assert.ok(box.evidence(sub, [1, 1, 0, 0]) < 1500);
       }
@@ -341,7 +341,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
     const legacyBoard = advertised('futureaide_board_post');
     box.prepare({ health: res => health(res, box.roster, LEGACY_SURFACE),
       list: res => rpc(res, { tools: [legacyBoard, advertised('futureaide_run_agent')] }) });
-    assert.deepEqual(names(await bridge.listTools()), [...baseDirectory, 'futureaide_run'].sort());
+    assert.deepEqual(names(await bridge.listTools()), managedDirectory);
     box.evidence(sub, [1, 1, 0, 0]);
 
     box.prepare({ health: res => health(res, box.roster, LEGACY_SURFACE),
@@ -367,7 +367,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
     box.prepare({ health: res => health(res, box.roster, LEGACY_SURFACE),
       list: res => rpc(res, { tools: [team] }),
       call: (res, _attempt, message) => rpc(res, { content: [{ type: 'text', text: JSON.stringify(message.params) }] }) });
-    assert.deepEqual(names(await bridge.listTools()), [...localCallbacks, team.name].sort());
+    assert.deepEqual(names(await bridge.listTools()), managedDirectory);
     const args = { action: 'resume', target: child.name };
     assert.deepEqual(data(await bridge.callTool(team.name, args)), { name: team.name, arguments: args });
     box.evidence(sub, [2, 2, 1, 0]);
@@ -393,7 +393,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       await writeFile(tokenFile, tokenInfo('original-token'));
       box.prepare({ health: (res, attempt) => interrupted && attempt === 1 ? disconnect(res) : health(res, box.roster),
         list: rotate });
-      assert.deepEqual(names(await rotating.listTools()), [...localCallbacks, 'futureaide_run'].sort());
+      assert.deepEqual(names(await rotating.listTools()), managedDirectory);
       box.evidence(sub, [2, 2, 0, 0]);
     }
   });
@@ -471,7 +471,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       const message = 'committed ' + kind;
       assert.equal(data(await bridge.callTool(tool, { message })).error.code, 'write-outcome-unknown');
       assert.equal(box.store.submissions(lead.agentId, lead.task.taskId).filter(row => row.message === message).length, 1);
-      box.evidence(sub, [0, 0, 0, 1]);
+      box.evidence(sub, [1, 0, 0, 1]);
     }
   });
 
@@ -513,7 +513,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       }
       assert.deepEqual(box.store.submissions(member.agentId, binding.taskId).map(row => row.id), saved ? [saved.submissionId] : []);
       sub.diagnostic(JSON.stringify({ scenario, rows: saved ? 1 : 0, recovered: scenario === 'confirmed' }));
-      box.evidence(sub, [0, 0, 0, 1]);
+      box.evidence(sub, [1, 0, 0, 1]);
     }
   });
 
@@ -527,6 +527,6 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
     box.prepare({ callback: res => reply(res, { error: { code: 'report-service-foreign-roster' } }, 409) });
     assert.equal(data(await offline.callTool('report_parent', { message: 'offline parent report' })).accepted, true);
     assert.equal(box.store.submissions(lead.agentId, lead.task.taskId).filter(row => row.message === 'offline parent report').length, 1);
-    box.evidence(sub, [0, 0, 0, 1]);
+    box.evidence(sub, [1, 0, 0, 1]);
   });
 });

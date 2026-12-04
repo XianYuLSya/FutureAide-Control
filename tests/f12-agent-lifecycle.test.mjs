@@ -10,7 +10,6 @@ import { TRUSTED_CALLER } from '../src/calling-context.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
-import { classifyManagedRole } from '../src/team-config-defaults.mjs';
 import { compactBoardPost, compactTeamManage } from '../src/tool-view.mjs';
 import { git, inspectWorktree, withWorktreeLock } from '../src/worktree-guard.mjs';
 
@@ -84,7 +83,7 @@ async function fixture(t, { autoCleanup = false, teamConfig = '', ignores = '*.i
         const turnId = steering ? prior.turnId : input.requestId;
         runs.set(current.agentId, { running: true, requestId: input.requestId, turnId });
         delivered.push({ ...input, agentId: current.agentId, cwd: current.workspace, turnId });
-        // stateless role handling: no FUTUREAIDE_ROLES_CONFIG env injected
+        if (teamConfig && target !== 'codex-desktop') assert.equal(deps.callerEnv.FUTUREAIDE_ROLES_CONFIG, team);
         return { accepted: true, status: 'accepted', delivery: steering ? 'current-turn' : 'new-turn', turnId, afterSeq: 0 };
       },
       receipt: async ({ requestId }) => delivered.some(item => item.requestId === requestId)
@@ -199,7 +198,7 @@ test('H01 explicit answers gate ordinary sends, a reused run and a durable board
 
 test('H03 every descendant pointer protects the tree, including a closed foreign-owner grandchild', async t => {
   const f = await fixture(t);
-  const parent = await f.run('parent', { role: 'lead' });
+  const parent = await f.run('parent', { role: '团队长' });
   const child = await f.run('child', {}, f.caller(parent));
   const grandchild = await f.run('grandchild', { worktree: true }, f.boss('f12-foreign-row'));
   // Reproduce an adopted older row whose owner is separate from its current branch.
@@ -274,7 +273,7 @@ test('H04 GC keeps ignored, staged, untracked, committed, missing-base and faile
       const arrival = id === racing.agentId && count === 1 ? unknown
         : id === last.agentId && count === 2 ? finalArrival : undefined;
       if (arrival) {
-        execFileSync(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1], "concurrent data")', arrival]);
+        execFileSync(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1], "concurrent data")', arrival], { windowsHide: true });
       }
     }
     return get.call(this, id);
@@ -299,16 +298,23 @@ test('H04 GC keeps ignored, staged, untracked, committed, missing-base and faile
   for (const name of Object.keys(cases)) assert.ok((await lstat(f.get(name).worktreePath)).isDirectory());
 });
 
-test('H07 stateless role classification governs generic English tiers', async () => {
-  for (const [role, tier] of [['lead', 'lead'], ['coordinator', 'lead'], ['reviewer', 'review'], ['scout', 'scout'], ['backend', 'base']]) {
-    assert.equal(classifyManagedRole(role), tier);
-  }
+test('H07 actual role rows govern dispatch and slash aliases resolve before name allocation', async t => {
+  const f = await fixture(t, { teamConfig: 'Legacy configuration ignored' });
+  await assert.rejects(f.service.run({ message: 'missing name' }, f.boss()), { code: 'invalid-name' });
+  await assert.rejects(f.service.run({ name: 'test' }, f.boss()));
+  assert.equal(f.store.list().length, 0);
+  const member = await f.run('team-lead1', { lifetime: 'persistent', timeout: 'medium' });
+  assert.equal(member.name, 'team-lead1');
+  assert.equal(member.lifetime, 'persistent');
+  assert.equal(member.turnTimeoutMs, 120 * 60_000);
+  assert.equal(member.role, undefined);
+  assert.equal((await loadConfig(path.join(f.dir, 'config.json'))).teamConfigPath, undefined);
 });
 
 test('H08 managed callers are confined to their descendants and Git locks span processes', async t => {
   const f = await fixture(t);
-  const a = await f.run('lead-a', { role: 'lead' });
-  const b = await f.run('lead-b', { role: 'lead' });
+  const a = await f.run('lead-a', { role: '团队长' });
+  const b = await f.run('lead-b', { role: '团队长' });
   const x = await f.run('child-a', { worktree: true }, f.caller(a));
   const y = await f.run('child-b', { worktree: true }, f.caller(b));
   assert.deepEqual((await f.service.list(f.caller(a), { scope: 'all' })).items.map(item => item.name), [x.name]);
@@ -417,13 +423,13 @@ test('H10 explicit commit and canonical monorepo cwd survive a moving caller HEA
 
 test('H11 urgent dispatch fences the old request, preserves questions and preflights every mention', async t => {
   const f = await fixture(t);
-  const lead = await f.run('lead', { role: 'lead' });
-  const sibling = await f.run('sibling', { role: 'lead' });
+  const lead = await f.run('lead', { role: '团队长' });
+  const sibling = await f.run('sibling', { role: '团队长' });
   const foreign = await f.run('foreign', {}, f.caller(sibling));
   for (const [index, target] of targets.entries()) {
     const name = 'worker-' + index;
-    const old = await f.run(name, { target, worktree: true }, f.caller(lead, { readOnlyScout: true }));
-    assert.equal(f.delivered.at(-1).readOnly, true);
+    const old = await f.run(name, { target, worktree: true }, f.caller(lead));
+    assert.notEqual(f.delivered.at(-1).readOnly, true);
     f.submit(old, 'ask', 'Question one');
     f.submit(old, 'ask', 'Question two');
     await f.service.poll(old.agentId);

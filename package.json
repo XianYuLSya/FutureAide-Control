@@ -1,10 +1,10 @@
 {
   "name": "futureaide-control",
-  "version": "2.6.1",
+  "version": "2.7.1",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Cross-client headless subagent controller for Antigravity, Codex, and Claude: dispatch codex-cli, claude-cli, and agy-cli fleets by role or name with <50ms callbacks, isolated git worktrees, team board @mentions, proxy locks, and live token billing.",
+  "description": "Dispatch named headless subagents across Antigravity, Codex, and Claude using codex-cli, claude-cli, and agy-cli. Collect reports, work in isolated Git worktrees, and manage team members.",
   "homepage": "https://github.com/XianYuLSya/FutureAide-Control#readme",
   "repository": {
     "type": "git",
@@ -37,7 +37,8 @@
     "docs/agent-auto-cleanup.md",
     "fixtures/",
     "scripts/",
-    "skills/",
+    "skills/futureaide-control/SKILL.md",
+    "skills/futureaide-control/REFERENCE.md",
     "src/",
     "install.ps1",
     "recover.cmd",
@@ -46,7 +47,8 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
-    "test": "node --test",
+    "test": "node --expose-internals --test --test-concurrency=2",
+    "test:core": "node --expose-internals --test --test-concurrency=2 tests/bridge-binding.test.mjs tests/model-selection.test.mjs tests/model-turn-error.test.mjs tests/report-contract.test.mjs tests/skill-guidance.test.mjs tests/v260-config.test.mjs tests/v270-tool-surface.test.mjs tests/v270-wait-runtime.test.mjs tests/v271-eager-surface.test.mjs",
     "start": "node src/mcp-server.mjs"
   },
   "dependencies": {

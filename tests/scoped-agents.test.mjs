@@ -347,15 +347,18 @@ test('model failure is visible in list wait and inspect, notifies once and clear
     const failed = await f.service.poll(r.agentId);
     assert.equal(failed.state, 'failed');
     assert.deepEqual(failed.error, { source: 'model', code: 'no_healthy_account', httpStatus: 503,
-      message: 'The model gateway has no healthy account available.' });
+      message: 'The model gateway has no healthy account available.', action: 'Resume the member to retry.',
+      requestId: r.task.dispatches[0].requestId });
     assert.deepEqual((await f.service.list(extra(A), { state: 'failed' })).items[0].error, failed.error);
     assert.deepEqual((await f.service.wait({ names: ['artist'], timeoutSeconds: 0 }, extra(A))).items[0].error, failed.error);
     assert.deepEqual((await f.service.inspect({ name: 'artist' }, extra(A))).error, failed.error);
-    assert.equal(f.record().error, undefined, 'successful observation does not replace model failure with a connection error');
+    assert.deepEqual(f.record().error, failed.error, 'successful observation preserves the terminal model diagnosis');
+    assert.deepEqual(f.record().task.failure, failed.error);
     assert.doesNotMatch(JSON.stringify(f.record()), /private upstream/);
     assert.equal(f.notices.length, 1, 'a confirmed model failure notifies the parent once');
     assert.match(f.notices[0].prompt, /执行失败/);
     assert.match(f.notices[0].prompt, /no_healthy_account/, 'the notice names the failure, not only that it failed');
+    assert.match(f.notices[0].prompt, /Resume the member to retry\./);
     assert.match(f.notices[0].prompt, /artist/);
     assert.equal(f.sends.length, 1);
     assert.equal(f.removed.length, 0);
@@ -654,8 +657,8 @@ test('names and all operations are scoped by native chat metadata; create uses n
 test('run creates a missing name and sends its task in one call', async () => {
   const f = await fixture();
   try {
-    const result = await f.service.run({ message: 'draw the diagram' }, extra(A));
-    assert.match(result.name, /^助手-[0-9a-f]{4}$/, 'an unnamed run gets a generated name');
+    const result = await f.service.run({ name: 'artist', message: 'draw the diagram', target: 'codex-desktop' }, extra(A));
+    assert.equal(result.name, 'artist');
     assert.equal(result.created, true);
     assert.equal(result.reused, undefined);
     assert.equal(result.lifetime, 'once');
@@ -717,7 +720,7 @@ test('run keeps a created name when the first send throws', async () => {
     return created;
   };
   try {
-    const result = await f.service.run({ message: 'x' }, extra(A));
+    const result = await f.service.run({ name: 'artist', message: 'x', target: 'codex-desktop' }, extra(A));
     assert.equal(result.created, true);
     assert.equal(result.accepted, false);
     const saved = f.record(result.name);
@@ -727,7 +730,7 @@ test('run keeps a created name when the first send throws', async () => {
     f.store.save(saved);
     await f.service.poll(saved.agentId);
     assert.equal(f.record(result.name).task.requestId, saved.task.requestId);
-    assert.match(result.name, /^助手-[0-9a-f]{4}$/, 'the generated name is handed back, not lost');
+    assert.equal(result.name, 'artist');
     assert.ok(f.record(result.name), 'the created name stays in this chat’s list');
     assert.equal(f.sends.length, 1);
     assert.equal(f.sends[0].requestId, saved.task.requestId);
@@ -1725,9 +1728,11 @@ test('send returns a compact receipt for a rich active task and preserves errors
       changes: [{ path: 'private child file', operation: 'write' }], coverage: { complete: false } },
   ];
   f.store.save(record);
-  const result = await f.service.send({ name: 'artist', message: 'private supplement' }, extra(A));
-  assert.deepEqual(Object.keys(result).sort(), ['accepted', 'actualEffort', 'actualEffortSource', 'actualModel', 'callbackError', 'delivery', 'effortSource', 'mode', 'name', 'queued', 'requestId', 'requestedEffort', 'selectedEffort', 'state', 'taskKey', 'turnId', 'wakeCmd']);
+  const result = await f.service.send({ name: 'artist', message: 'private supplement', priority: 'low' }, extra(A));
+  assert.deepEqual(Object.keys(result).sort(), ['accepted', 'actualEffort', 'actualEffortSource', 'actualModel', 'callbackError', 'delivery', 'effortSource', 'mode', 'name', 'priority', 'queued', 'requestId', 'requestedEffort', 'selectedEffort', 'state', 'taskKey', 'timeoutMinutes', 'turnId', 'wakeCmd']);
   assert.equal(result.accepted, true);
+  assert.equal(result.priority, 'low');
+  assert.equal(f.store.supplement(result.requestId).priority, 'low');
   assert.equal(result.callbackError.code, 'native-callback-unavailable');
   assert.doesNotMatch(JSON.stringify(result), /private|deep child|coverage/);
   const listed = (await f.service.list(extra(A))).items[0];

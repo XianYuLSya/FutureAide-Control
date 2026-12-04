@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { BACKEND_METHODS } from '../src/agent-backend.mjs';
@@ -29,13 +30,11 @@ import {
 } from '../src/codex-cli-runner.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
-import { resolveRoleDefaults } from '../src/team-config-defaults.mjs';
 import { installCliShims, installPlugin } from '../scripts/install-plugin.mjs';
 
 const execFileAsync = promisify(execFile);
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const repoRoot = path.resolve(pluginRoot, '..', '..');
-const tmpBase = path.join(repoRoot, '.work', 'tmp', 'caller-ergonomics-v21');
+const tmpBase = path.join(tmpdir(), 'caller-ergonomics-v21');
 
 async function makeTempDir(t, prefix = 'v21-') {
   await mkdir(tmpBase, { recursive: true });
@@ -229,19 +228,21 @@ function createMockCliAdapters({ startDelayMs = 0 } = {}) {
   };
 }
 
-test('1. team-config-defaults resolves stateless role defaults with brand target inference', async () => {
-  for (const role of ['backend', 'planner', 'reviewer', 'builder', 'frontend']) {
-    const d = resolveRoleDefaults(role);
-    assert.deepEqual(
-      { target: d.target, model: d.model, effort: d.effort, lifetime: d.lifetime, roleKey: d.roleKey, matched: d.matched },
-      { target: 'codex-cli', model: null, effort: null, lifetime: 'once', roleKey: role, matched: false },
-    );
-  }
-  assert.equal(resolveRoleDefaults('claude').target, 'claude-cli');
-  assert.equal(resolveRoleDefaults('agy').target, 'agy-cli');
+test('1. changing a historical roles file leaves active configuration and visible models unchanged', async t => {
+  const dir = await makeTempDir(t, 'legacy-cfg-');
+  const filename = path.join(dir, 'config.json');
+  const teamConfigPath = path.join(dir, 'roles.md');
+  await writeFile(filename, JSON.stringify({ teamConfigPath }));
+  const { readModelSettings: readBefore, ...before } = await loadConfig(filename);
+  const modelsBefore = await readBefore();
+  await writeFile(teamConfigPath, 'Historical defaults are ignored');
+  const { readModelSettings: readAfter, ...after } = await loadConfig(filename);
+  assert.equal(before.teamConfigPath, undefined);
+  assert.deepEqual(after, before);
+  assert.deepEqual(await readAfter(), modelsBefore);
 });
 
-test('2. scoped-agents minimal { role, message } auto-defaults, worktree:true, batch tasks concurrency, wakeCmd, and legacy dsh compatibility', async t => {
+test('2. explicit names support worktrees, concurrent batch dispatch, wake commands and the legacy target diagnostic', async t => {
   const dir = await makeTempDir(t, 'scoped-v21-');
   const repoDir = path.join(dir, 'repo');
   await mkdir(repoDir, { recursive: true });
@@ -266,21 +267,21 @@ test('2. scoped-agents minimal { role, message } auto-defaults, worktree:true, b
 
   const caller = agyExtra('conv-v21-main', repoDir);
 
-  // The legacy configuration remains readable; new unnamed dispatch uses the
+  // The legacy configuration remains readable; an explicit member uses the
   // current default and does not create a retired backend binding.
-  const legacyRun = await service.run({ message: 'task with legacy deployment configuration' }, caller);
+  const legacyRun = await service.run({ name: 'legacy-config', message: 'task with legacy deployment configuration' }, caller);
   assert.equal(legacyRun.target, 'codex-cli');
   assert.equal(service.store.list().length, 1);
   assert.equal(service.store.list()[0].target, 'codex-cli');
   assert.match(legacyRun.wakeCmd, /^futureaide-wait --conv "conv-v21-main" --keys "[^"]+"$/);
 
-  // 2b. Minimal create({ role, lifetime }) & run({ role, target, message }) follow backend default models without renaming role
-  const secCreated = await service.create({ role: '文档员', lifetime: 'persistent' }, caller);
+  // 2b. Explicit member names inherit the backend default when no model is selected
+  const secCreated = await service.create({ name: '文档员1', lifetime: 'persistent' }, caller);
   assert.equal(secCreated.name, '文档员1');
   assert.equal(secCreated.target, 'codex-cli');
   assert.equal(secCreated.lifetime, 'persistent');
 
-  const feRun = await service.run({ role: '前端', target: 'claude-cli', message: '搭建登录表单' }, caller);
+  const feRun = await service.run({ name: '前端1', target: 'claude-cli', message: '搭建登录表单' }, caller);
   assert.equal(feRun.name, '前端1');
   assert.equal(feRun.target, 'claude-cli');
   assert.equal(feRun.lifetime, 'once');
@@ -290,7 +291,7 @@ test('2. scoped-agents minimal { role, message } auto-defaults, worktree:true, b
 
   // Explicit overrides take precedence over CLI defaults
   const overrideRun = await service.run({
-    role: '后端',
+    name: '后端1',
     model: 'gpt-6.2-sol',
     effort: 'xhigh',
     lifetime: 'persistent',
@@ -306,13 +307,13 @@ test('2. scoped-agents minimal { role, message } auto-defaults, worktree:true, b
   const w1Record = service.store.named(service.store.list()[0].ownerId, '后端1');
   assert.equal((await lstat(w1Record.worktreePath)).isDirectory(), true);
 
-  // 2c. Batch run({ tasks: [...] }): sequential non-colliding numbering + concurrent dispatch + single wakeCmd
+  // 2c. Batch run({ tasks: [...] }): caller-selected names, concurrent dispatch and one wakeCmd
   const batchRes = await service.run({
     worktree: true,
     tasks: [
-      { role: '后端', message: '并发子包A' },
-      { role: '后端', message: '并发子包B', worktree: false },
-      { role: '设计', target: 'claude-cli', message: '并发设计包C', worktree: false },
+      { name: '后端2', message: '并发子包A' },
+      { name: '后端3', message: '并发子包B', worktree: false },
+      { name: '设计1', target: 'claude-cli', message: '并发设计包C', worktree: false },
     ],
   }, caller);
   assert.equal(batchRes.batch, true);
@@ -330,13 +331,13 @@ test('2. scoped-agents minimal { role, message } auto-defaults, worktree:true, b
   );
   assert.ok(mock.peakConcurrency() >= 2, `expected concurrent batch creation, got peak=${mock.peakConcurrency()}`);
 
-  // 2d. disabledTargets: ['dsh'] routes omitted-role calls to codex-cli automatically
+  // 2d. disabledTargets: ['dsh'] routes calls with no target to codex-cli automatically
   const noDshSvc = createScopedAgents({ ...config, stateDirectory: path.join(dir, 'state-nodsh'), disabledTargets: ['dsh'] }, {
     startSharedMonitor: async () => true,
     backendAdapters: mock.adapters,
   });
   t.after(() => noDshSvc.close());
-  const noRoleNoDsh = await noDshSvc.run({ message: 'dsh 已禁用时默认走无头 CLI' }, caller);
+  const noRoleNoDsh = await noDshSvc.run({ name: 'default-target', message: 'dsh 已禁用时默认走无头 CLI' }, caller);
   assert.equal(noRoleNoDsh.target, 'codex-cli');
   assert.equal(noRoleNoDsh.actualModel, 'gpt-6.1-terra');
 });
@@ -376,7 +377,7 @@ test('3. install-plugin generates zero-warning futureaide-wait.cmd & futureaide.
   await symlink(path.join(pluginRoot, 'node_modules'), path.join(runtime, 'node_modules'),
     process.platform === 'win32' ? 'junction' : 'dir');
   const configFile = path.join(dir, 'config.json');
-  await writeFile(configFile, JSON.stringify({ workspace }), 'utf8');
+  await writeFile(configFile, JSON.stringify({ workspace, antigravityColdStartMonitor: false }), 'utf8');
   const shimRes = await installCliShims({ sourceRoot: runtime, configFile, binDir });
   assert.equal(shimRes.registered, true);
 
@@ -384,16 +385,16 @@ test('3. install-plugin generates zero-warning futureaide-wait.cmd & futureaide.
   const mainCmdPath = path.join(binDir, process.platform === 'win32' ? 'futureaide.cmd' : 'futureaide');
   const waitCmdContent = await readFile(waitCmdPath, 'utf8');
   const mainCmdContent = await readFile(mainCmdPath, 'utf8');
-  if (process.platform === 'win32') {
-    assert.match(waitCmdContent, /futureaide-shim\.ps1" wait %\*/);
-    assert.match(mainCmdContent, /futureaide-shim\.ps1" %\*/);
-    const launcher = await readFile(path.join(binDir, 'futureaide-shim.ps1'), 'utf8');
-    assert.match(launcher, /--no-warnings/);
-    assert.match(launcher, /FUTUREAIDE_CONFIG/);
-  } else {
-    assert.match(waitCmdContent, /--no-warnings/);
-    assert.match(waitCmdContent, /FUTUREAIDE_CONFIG/);
-    assert.match(mainCmdContent, /--no-warnings/);
+  for (const [name, command, prefix] of [['futureaide-wait', waitCmdContent, 'wait '], ['futureaide', mainCmdContent, '']]) {
+    const windows = process.platform === 'win32';
+    const sh = windows ? await readFile(path.join(binDir, name), 'utf8') : command;
+    assert.match(sh, /^exec .* --no-warnings /m);
+    assert.ok(sh.includes(' ' + prefix + '"$@"'));
+    assert.match(sh, /FUTUREAIDE_CONFIG/);
+    if (windows) {
+      assert.ok(command.includes('"%futureaide_node%" --no-warnings "%futureaide_cli%" ' + prefix + '%*'));
+      assert.doesNotMatch(command, /powershell|\.ps1/i);
+    }
   }
 
   const config = await loadConfig(configFile);
@@ -408,11 +409,12 @@ test('3. install-plugin generates zero-warning futureaide-wait.cmd & futureaide.
   const caller = agyExtra(convId, workspace);
   const batch = await service.run({
     tasks: [
-      { role: '后端', message: '模块1' },
-      { role: '后端', message: '模块2' },
+      { name: '后端1', message: '模块1' },
+      { name: '后端2', message: '模块2' },
     ],
   }, caller);
   const [a1, a2] = batch.items.map(it => service.store.list().find(r => r.name === it.name));
+  assert.deepEqual([a1.lifetime, a2.lifetime], ['once', 'once']);
   await service.poll(a1.agentId);
   await service.poll(a2.agentId);
   const d1 = mock.dispatches.find(d => d.agentId === a1.agentId);
@@ -433,18 +435,27 @@ test('3. install-plugin generates zero-warning futureaide-wait.cmd & futureaide.
   };
 
   // Multi-key wait defaults to barrier='all': first finish alone does NOT wake; second finish wakes with both results!
-  const waitBothProc = runWaitShim(['--conv', convId, '--keys', batch.taskKeys.join(','), '--timeout', '15']);
+  let waitReturned = false;
+  const waitBothProc = runWaitShim(['--conv', convId, '--keys', batch.taskKeys.join(','), '--timeout', '15'])
+    .then(result => { waitReturned = true; return result; });
   void waitBothProc.catch(() => {});
   await new Promise(r => setTimeout(r, 200));
   mock.liveStates.set(a1.agentId, { running: false });
   service.store.submitParentMessage(a1.agentId, { kind: 'report', message: '后端1完工', final: true }, {
     taskId: d1.taskId, requestId: d1.requestId, target: 'codex-cli',
   });
+  // The fake adapter is in this process. Its monitor poll publishes the tree
+  // observation so the separate CLI can claim the once member's receipt.
+  await service.poll(a1.agentId);
+  const [firstFinal] = service.store.submissionsInOrder(a1.agentId, d1.taskId);
+  assert.equal(firstFinal.delivery.state, 'pull_ready');
   await new Promise(r => setTimeout(r, 150));
+  assert.equal(waitReturned, false, 'the first ready receipt must not release a two-key wait');
   mock.liveStates.set(a2.agentId, { running: false });
   service.store.submitParentMessage(a2.agentId, { kind: 'report', message: '后端2完工', final: true }, {
     taskId: d2.taskId, requestId: d2.requestId, target: 'codex-cli',
   });
+  await service.poll(a2.agentId);
 
   const { stdout: bothOut, stderr: bothErr } = await waitBothProc;
   assert.equal(bothErr, '', 'futureaide-wait.cmd must emit zero ExperimentalWarning on stderr');
@@ -456,7 +467,7 @@ test('3. install-plugin generates zero-warning futureaide-wait.cmd & futureaide.
   assert.deepEqual(parsedBoth.results.map(r => r.message).sort(), ['后端1完工', '后端2完工']);
 
   // Question wake via ANTIGRAVITY_CONVERSATION_ID env fallback + --names
-  const qRun = await service.run({ role: '文档员', message: '核对排期' }, caller);
+  const qRun = await service.run({ name: '文档员1', message: '核对排期' }, caller);
   const secRec = service.store.list().find(r => r.name === qRun.name);
   await service.poll(secRec.agentId);
   const secDisp = mock.dispatches.find(d => d.agentId === secRec.agentId);
@@ -477,6 +488,146 @@ test('3. install-plugin generates zero-warning futureaide-wait.cmd & futureaide.
   assert.equal(parsedQ.questions?.length, 1);
   assert.equal(parsedQ.questions[0].name, '文档员1');
   assert.equal(parsedQ.questions[0].message, '排期选周三还是周五？');
+  const failedConv = 'conv-wait-failure';
+  const failedRun = await service.run({
+    name: 'failed-cli-member', lifetime: 'persistent', message: 'Exit without a callback',
+  }, agyExtra(failedConv, workspace));
+  const failedMember = service.store.list().find(record => record.name === failedRun.name);
+  await service.poll(failedMember.agentId);
+  mock.liveStates.set(failedMember.agentId, { running: false });
+  await service.poll(failedMember.agentId);
+  const failure = service.store.get(failedMember.agentId).task.failure;
+  assert.equal(failure.code, 'headless-callback-missing');
+  const { stdout: failedOut, stderr: failedErr } = await runWaitShim(['-c', failedConv, '--timeout', '5']);
+  assert.equal(failedErr, '');
+  const expected = { name: failedMember.name, type: 'failed', taskKey: failedRun.taskKey, error: failure };
+  assert.deepEqual(JSON.parse(failedOut), {
+    done: true, results: [{ name: expected.name, type: expected.type, taskKey: expected.taskKey, final: true, reason: failure }], timedOut: false, events: [expected],
+  });
+
+  const timeoutConv = 'conv-wait-timeout';
+  const running = await service.run({
+    name: 'running-cli-member', lifetime: 'persistent', message: 'Stay active',
+  }, agyExtra(timeoutConv, workspace));
+  const { stdout: timeoutOut, stderr: timeoutErr } = await runWaitShim(['-c', timeoutConv, '--timeout', '1']);
+  assert.equal(timeoutErr, '');
+  const timeout = JSON.parse(timeoutOut);
+  assert.equal(timeout.done, false);
+  assert.equal(timeout.timedOut, true);
+  assert.equal(timeout.events, undefined);
+  assert.deepEqual(timeout.results.map(({ name, state }) => ({ name, state })), [{ name: running.name, state: 'running' }]);
+});
+
+
+test('CLI task timeout flags pin run, adopt and resume minutes in SQLite', async t => {
+  const dir = await makeTempDir(t, 'cli-timeout-');
+  const configFile = path.join(dir, 'config.json');
+  await writeFile(configFile, JSON.stringify({
+    workspace: dir, idleSessionCleanup: false, agentAutoCleanup: false, antigravityColdStartMonitor: false,
+  }));
+  const config = await loadConfig(configFile);
+  const monitor = createScopedAgents(config, {
+    backendAdapters: createMockCliAdapters().adapters, startSharedMonitor: async () => true,
+  });
+  t.after(() => monitor.close());
+  const preload = path.join(dir, 'timeout-backend.mjs');
+  const serviceUrl = pathToFileURL(path.join(pluginRoot, 'src', 'scoped-agents.mjs')).href;
+  const backendUrl = pathToFileURL(path.join(pluginRoot, 'src', 'agent-backend.mjs')).href;
+  await writeFile(preload, [
+    "import { registerHooks } from 'node:module';",
+    'import { BACKEND_METHODS } from ' + JSON.stringify(backendUrl) + ';',
+    createMockCliAdapters.toString(),
+    'const { adapters } = createMockCliAdapters();',
+    'globalThis.createTimeoutTestService = (create, config) => create(config, {',
+    '  backendAdapters: adapters, startSharedMonitor: async () => true,',
+    '});',
+    'registerHooks({ load(url, context, nextLoad) {',
+    '  const data = nextLoad(url, context);',
+    '  if (url !== ' + JSON.stringify(serviceUrl) + ') return data;',
+    '  const source = Buffer.from(data.source).toString()',
+    "    .replace('export function createScopedAgents', 'function baseService');",
+    "  return { ...data, source: source + '\\nexport const createScopedAgents = config => globalThis.createTimeoutTestService(baseService, config);' };",
+    '} });',
+  ].join('\n'));
+
+  const ctl = async (owner, ...args) => {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [
+      '--no-warnings', '--import', pathToFileURL(preload).href, path.join(pluginRoot, 'src', 'cli.mjs'),
+      'team', ...args, '-c', owner, '--config', configFile,
+    ], { cwd: dir, windowsHide: true, timeout: 10000 });
+    assert.equal(stderr, '');
+    return JSON.parse(stdout);
+  };
+  const member = name => {
+    const db = new DatabaseSync(path.join(config.stateDirectory, 'roster.sqlite'), { readOnly: true });
+    try {
+      return JSON.parse(db.prepare("SELECT body FROM agents WHERE name=?").get(name).body);
+    } finally { db.close(); }
+  };
+  const assertPin = (record, choice, minutes) => {
+    assert.equal(record.timeout, choice);
+    assert.equal(record.turnTimeoutMs, minutes * 60_000);
+  };
+  const assertRound = (record, choice, minutes) => {
+    assertPin(record.task, choice, minutes);
+    const dispatch = record.task.dispatches.find(item => item.requestId === record.task.requestId);
+    assert.ok(dispatch, JSON.stringify(record.task));
+    assert.equal(dispatch.timeout, choice);
+    assert.equal(dispatch.timeoutMs, minutes * 60_000);
+  };
+
+  const source = 'conv-cli-timeout-original';
+  const destination = 'conv-cli-timeout-recipient';
+  for (const [name, flag, input, choice, minutes] of [
+    ['run-low', '--timeout', 'low', 'low', 30],
+    ['run-medium', '--timeout', 'medium', 'medium', 120],
+    ['run-max', '--timeout', 'max', 'max', 0],
+    ['run-number', '--timeout', '45', 45, 45],
+    ['run-alias', '--timeout-minutes', '67', 67, 67],
+  ]) {
+    const started = await ctl(source, 'run', name, '--lifetime', 'persistent', '--message', 'First task', flag, input);
+    assert.equal(started.name, name);
+    assert.ok(started.taskKey);
+    await monitor.poll(member(name).agentId);
+    const record = member(name);
+    assertPin(record, choice, minutes);
+    assertRound(record, choice, minutes);
+  }
+
+  for (const [name, flag, input, choice, minutes] of [
+    ['run-medium', '--timeout', 'max', 'max', 0],
+    ['run-low', '--timeout', '45', 45, 45],
+    ['run-alias', '--timeout-minutes', '56', 56, 56],
+  ]) {
+    await t.test('adopt ' + input, async () => {
+      const before = member(name);
+      const result = await ctl(destination, 'adopt', '--name', name, flag, input);
+      assert.equal(result.ok, true);
+      assert.equal(result.agentId, before.agentId);
+      const after = member(name);
+      assert.notEqual(after.ownerId, before.ownerId);
+      assert.equal(after.task.taskId, before.task.taskId);
+      assertRound(after, before.task.timeout, before.task.turnTimeoutMinutes);
+      assertPin(after, choice, minutes);
+    });
+  }
+
+  for (const [name, flag, input, choice, minutes] of [
+    ['run-low', '--timeout', 'max', 'max', 0],
+    ['run-medium', '--timeout', '45', 45, 45],
+    ['run-alias', '--timeout-minutes', '78', 78, 78],
+  ]) {
+    await t.test('resume ' + input, async () => {
+      const before = member(name);
+      const result = await ctl(destination, 'resume', '--name', name, '--message', 'Next task', flag, input);
+      assert.equal(result.ok, true);
+      assert.ok(result.taskKey);
+      const after = member(name);
+      assert.notEqual(after.task.taskId, before.task.taskId);
+      assertPin(after, choice, minutes);
+      assertRound(after, choice, minutes);
+    });
+  }
 });
 
 test('4. codex-cli & claude-cli runners fold lastStep (<=50 chars) + lastEventAt, and backends surface activity + 180s stalled warning', async t => {
@@ -653,7 +804,7 @@ test('4. codex-cli & claude-cli runners fold lastStep (<=50 chars) + lastEventAt
   });
   t.after(() => svc.close());
   const caller = agyExtra('conv-stalled-list', dir);
-  await svc.run({ role: '后端', message: '长耗时任务' }, caller);
+  await svc.run({ name: '后端1', message: '长耗时任务' }, caller);
   const agent = svc.store.list()[0];
   mock.liveStates.set(agent.agentId, { running: true, stalled: true, activity: '⚠ 已静默 185s · shell: node --test' });
   await svc.poll(agent.agentId);

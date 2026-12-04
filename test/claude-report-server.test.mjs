@@ -9,14 +9,16 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createClaudeReportServer, INSTRUCTIONS, startHttpService,
   trustedContextOf } from '../src/claude-report-server.mjs';
+import { scopedManagement } from '../src/mcp-server.mjs';
+import { SERVER_INSTRUCTIONS } from '../src/tool-contract.mjs';
 
 const sessionId = '6808231c-116c-4fc7-b9b0-4d790e763b0b';
 const trustedShape = { source: 'claude-desktop', nativeSessionId: sessionId,
   workspace: 'D:\\Work\\demo-workspace', pid: 50124, via: 'pid' };
 const caller = { pid: 50124, sessionId, cwd: 'D:\\Work\\demo-workspace', via: 'pid' };
 
-async function inMemory(resolveCaller = async () => caller, management) {
-  const server = createClaudeReportServer({ resolveCaller, management });
+async function inMemory(resolveCaller = async () => caller, management, options = {}) {
+  const server = createClaudeReportServer({ resolveCaller, management, ...options });
   const client = new Client({ name: 'protocol-test', version: '1.0.0' });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
@@ -33,17 +35,18 @@ const managementRegistrar = seen => ({ server, caller: resolve, trusted }) => {
 };
 
 test('the surface carries the management tools and no reporting tools of its own', async () => {
-  const seen = [];
-  const { client, close } = await inMemory(async () => caller, managementRegistrar(seen));
+  const { client, close } = await inMemory(undefined, scopedManagement({ service: {} }));
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name), ['futureaide_list_agents']);
-    assert.equal(seen.length, 1);
-    const instructions = client.getInstructions();
-    assert.match(instructions, /FutureAide Control management tools/);
-    assert.match(instructions, /identified from this connection itself/);
-    assert.match(instructions, /never look for one/);
-    assert.doesNotMatch(instructions, /ask_parent|report_parent|managed session bridge/);
+    assert.deepEqual(tools.map(tool => tool.name), [
+      'futureaide_run', 'futureaide_wait', 'futureaide_answer', 'futureaide_list',
+      'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect',
+    ]);
+    for (const { inputSchema } of tools) {
+      assert.equal(inputSchema.additionalProperties, false);
+      for (const field of ['session_id', 'sessionId', 'chatId', 'ownerId']) assert.equal(inputSchema.properties[field], undefined);
+    }
+    assert.equal(client.getInstructions(), INSTRUCTIONS);
   } finally { await close(); }
 });
 
@@ -72,9 +75,29 @@ test('the trusted caller carries only what the connection proved', () => {
 });
 
 test('the service instructions stay short and name no session argument', () => {
-  assert.ok(INSTRUCTIONS.length < 400, `instructions are ${INSTRUCTIONS.length} characters`);
-  assert.doesNotMatch(INSTRUCTIONS, /ask_parent|report_parent/);
-  assert.match(INSTRUCTIONS, /no session id, chat id, name or route is accepted as an argument/);
+  assert.equal(INSTRUCTIONS, SERVER_INSTRUCTIONS);
+  assert.doesNotMatch(INSTRUCTIONS, /session id|chat id/);
+  assert.match(INSTRUCTIONS, /^ask_parent\(\{ message \}\)/m);
+  assert.match(INSTRUCTIONS, /^report_parent\(\{ message, final\?: boolean \}\)/m);
+  assert.match(INSTRUCTIONS, /wakeCmd/);
+  assert.match(INSTRUCTIONS, /nextCursor as after/);
+});
+
+test('current and cached status calls expose configured models while their backend is unavailable', async () => {
+  const management = scopedManagement({ service: { status: async () => ({ ready: false, backends: {
+    'codex-cli': { ready: true, models: ['internal-one'] },
+    'agy-cli': { ready: false, configuredModels: ['second', 'first'], defaultModel: 'first', models: ['internal-two'] },
+  } }) } });
+  for (const options of [{}, { surface: 'v2.4', contract: null }]) {
+    const { client, close } = await inMemory(undefined, management, options);
+    try {
+      const response = await client.callTool({ name: 'futureaide_status', arguments: { detail: true } });
+      assert.deepEqual(JSON.parse(response.content[0].text), {
+        ready: false, backends: ['codex-cli'], capacity: {},
+        modelCatalog: { 'agy-cli': { models: ['second', 'first'], defaultModel: 'first' } },
+      });
+    } finally { await close(); }
+  }
 });
 
 test('a second binder on the same port is refused while the first keeps serving', async () => {

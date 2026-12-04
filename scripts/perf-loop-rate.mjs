@@ -59,7 +59,7 @@ control.claimLease('idle-monitor', holder, 600000);
 const child = spawn(process.execPath, [path.join(srcDir, 'scoped-worker.mjs'), '--config', configFile, '--lease', holder],
   // The live monitor already holds 9229; this worker gets its own inspector port so the
   // measurement can only ever attach to the process it started.
-  { cwd: srcDir, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CLAUDE_CONFIG_DIR: claude, FUTUREAIDE_MONITOR_TRACE: '1', NODE_OPTIONS: `--inspect-port=${inspectPort}` } });
+  { cwd: srcDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, CLAUDE_CONFIG_DIR: claude, FUTUREAIDE_MONITOR_TRACE: '1', NODE_OPTIONS: `--inspect-port=${inspectPort}` } });
 const tail = [];
 child.stderr.on('data', chunk => { for (const line of String(chunk).split('\n')) if (line.trim()) tail.push(line.trim()); });
 await sleep(3000);

@@ -18,37 +18,208 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-function stripUrlUserInfo(candidate) {
-  const url = new URL(candidate);
-  if (!url.username && !url.password) return candidate;
-  url.username = '';
-  url.password = '';
-  const authority = candidate.slice(candidate.indexOf('://') + 3);
-  return /[/\\?#]/.test(authority) ? url.href : url.href.replace(/\/$/, '');
+const CONFIGURED_SCHEME = /^[a-z][a-z\d+.-]*$/i;
+const CONFIGURED_AUTHORITY_END = /[/\\?#\r\n\u2028\u2029]/;
+const PROXY_LINE_BREAK = /[\r\n\u2028\u2029]/;
+const PROXY_CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
+const PROXY_SCHEME = /\b(?:https?|socks(?:4a?|5h?)?):\/\//gi;
+const PROXY_AUTHORITY_END = /[/\\?#()|]/;
+const PROXY_TOKEN_END = /[\s/\\?#()[\]{}|]/;
+const PROXY_ENDPOINT_END = /[\s/\\?#()[\]{}<>"',;|@]/;
+const PROXY_CLAUSE = /[:;,]\s/;
+
+function isValidProxyEndpoint(scheme, endpoint) {
+  if (!endpoint || /[\s@/\\?#<>"'()]/.test(endpoint)) return false;
+  try {
+    const url = new URL(scheme + endpoint);
+    // An authority-only SOCKS URL has an empty pathname in WHATWG URL.
+    if (url.username || url.password || !url.hostname || (url.pathname !== '/' && url.pathname !== '')
+        || url.search || url.hash) return false;
+    const colon = endpoint.lastIndexOf(':');
+    if (colon <= endpoint.lastIndexOf(']')) return true;
+    // WHATWG URL drops default ports and accepts a bare colon.
+    const port = endpoint.slice(colon + 1);
+    return /^\d+$/.test(port) && Number(port) >= 1 && Number(port) <= 65535;
+  } catch {
+    return false;
+  }
+}
+
+function isProxyEndpointCandidate(scheme, endpoint) {
+  if (isValidProxyEndpoint(scheme, endpoint)) return true;
+  const colon = endpoint.lastIndexOf(':');
+  return colon > endpoint.lastIndexOf(']') && /^\d+$/.test(endpoint.slice(colon + 1))
+    && isValidProxyEndpoint(scheme, endpoint.slice(0, colon));
+}
+
+function parseConfiguredProxyUrl(value) {
+  const schemeEnd = value.indexOf('://');
+  if (schemeEnd < 0 || !CONFIGURED_SCHEME.test(value.slice(0, schemeEnd))) return undefined;
+  const scheme = value.slice(0, schemeEnd + 3);
+  let start = scheme.length;
+  while (value[start] === '/' || value[start] === '\\') start++;
+  const authorityEnd = scanToDelimiter(value, start, value.length, CONFIGURED_AUTHORITY_END);
+  const authority = value.slice(start, authorityEnd);
+  const at = authority.lastIndexOf('@');
+  return {
+    scheme,
+    extraSlashes: start - scheme.length,
+    userInfo: at < 0 ? undefined : authority.slice(0, at),
+    endpoint: authority.slice(at + 1),
+    suffix: value.slice(authorityEnd),
+  };
+}
+
+/** Split userinfo from a configured proxy URL without re-encoding the endpoint. */
+export function splitProxyUrlUserInfo(value) {
+  const parts = typeof value === 'string' && parseConfiguredProxyUrl(value);
+  if (!parts?.userInfo || !isValidProxyEndpoint(parts.scheme, parts.endpoint)) return undefined;
+  return { userInfo: parts.userInfo, safe: parts.scheme + parts.endpoint + parts.suffix };
+}
+
+/** Strip userinfo from a standalone proxy setting, including invalid endpoints. */
+export function redactConfiguredProxyUrl(value) {
+  if (typeof value !== 'string') return redactProxyCredentials(value);
+  const trimmed = value.trim();
+  const parts = parseConfiguredProxyUrl(trimmed);
+  if (parts?.userInfo !== undefined) return parts.scheme + parts.endpoint + parts.suffix;
+  if (!parts) {
+    const at = trimmed.lastIndexOf('@');
+    if (at !== -1) return trimmed.slice(at + 1) || '[redacted]';
+  }
+  // A line break can split malformed userinfo before its final @.
+  if (parts && PROXY_LINE_BREAK.test(parts.suffix[0] ?? '') && parts.suffix.includes('@')) {
+    return parts.scheme + '[redacted]';
+  }
+  return redactProxyCredentials(value);
+}
+
+function rejectedProxyUrlDiagnostic(value) {
+  return redactConfiguredProxyUrl(value);
+}
+
+function scanToDelimiter(text, start, limit, delimiter, quotes) {
+  let end = start;
+  while (end < limit) {
+    const quoteEnd = quotes?.get(end);
+    if (quoteEnd !== undefined) end = quoteEnd + 1;
+    else if (delimiter.test(text[end])) break;
+    else end++;
+  }
+  return end;
+}
+
+function scanProxyToken(text, start, limit, delimiter, quotes) {
+  let end = start;
+  if (text[start] === '[') {
+    const bracket = scanToDelimiter(text, start + 1, limit, PROXY_ENDPOINT_END);
+    if (bracket < limit && text[bracket] === ']') end = bracket + 1;
+  }
+  return scanToDelimiter(text, end, limit, delimiter, quotes);
+}
+
+function proxyEndpoint(text, scheme, start, limit, quotes) {
+  const firstEnd = scanProxyToken(text, start, limit, PROXY_TOKEN_END, quotes);
+  const firstToken = text.slice(start, firstEnd);
+  if (!firstToken) return undefined;
+
+  let at = scanToDelimiter(text, start, firstEnd, /@/, quotes);
+  const compact = at < firstEnd;
+  if (!compact && (isValidProxyEndpoint(scheme, firstToken)
+      || (/[;,.]$/.test(firstToken) && /^\s/.test(text[firstEnd] ?? '')
+        && isValidProxyEndpoint(scheme, firstToken.slice(0, -1))))) return undefined;
+  if (compact) {
+    const punctuation = scanToDelimiter(text, start, at, /[;,]/, quotes);
+    if (punctuation < at) {
+      const head = text.slice(start, punctuation);
+      const bareHead = head.lastIndexOf(':') <= head.lastIndexOf(']');
+      if ((bareHead || text.slice(punctuation + 1, at).includes(':')) && isValidProxyEndpoint(scheme, head)) {
+        return undefined;
+      }
+    }
+  }
+  const authorityEnd = compact ? limit : scanToDelimiter(text, firstEnd, limit, PROXY_AUTHORITY_END, quotes);
+  if (!compact) at = scanToDelimiter(text, firstEnd, authorityEnd, /@/, quotes);
+  for (; at < authorityEnd; at = scanToDelimiter(text, at + 1, authorityEnd, /@/, quotes)) {
+    const endpointStart = at + 1;
+    const endpointEnd = scanProxyToken(text, endpointStart, authorityEnd, PROXY_ENDPOINT_END);
+    if (text[endpointEnd] === '@') {
+      at = endpointEnd - 1;
+      continue;
+    }
+    if (compact) {
+      // An invalid port can still appear in a diagnostic for a credentialed proxy.
+      return endpointEnd > endpointStart ? { endpointStart, endpointEnd } : undefined;
+    }
+    if (isProxyEndpointCandidate(scheme, text.slice(endpointStart, endpointEnd))) {
+      return PROXY_CLAUSE.test(text.slice(firstEnd, at)) ? undefined : { endpointStart, endpointEnd };
+    }
+    at = Math.max(at, endpointEnd - 1);
+  }
+  return undefined;
+}
+
+function* proxyCredentialSpans(text) {
+  const schemes = [...text.matchAll(PROXY_SCHEME)];
+  for (const [index, match] of schemes.entries()) {
+    const [scheme] = match;
+    const start = match.index + scheme.length;
+    const end = scanToDelimiter(text, start, schemes[index + 1]?.index ?? text.length, PROXY_LINE_BREAK);
+    const quotes = new Map();
+    let limit = start;
+    let inPath = false;
+    for (; limit < end; limit++) {
+      const char = text[limit];
+      if (char === "'") {
+        const close = scanToDelimiter(text, limit + 1, end, /'/);
+        if (close === end) break;
+        const afterClose = text[close + 1];
+        if (text[match.index - 1] === "'") {
+          if ((limit !== start && text[limit - 1] !== ':') || (afterClose !== '@' && afterClose !== ':')) break;
+        } else if (!quotes.size && afterClose !== '@' && isValidProxyEndpoint(scheme, text.slice(start, limit))) break;
+        quotes.set(limit, close);
+        limit = close;
+      } else if (char === '"') {
+        const atStart = limit === start;
+        if (inPath || (!atStart && text[limit - 1] !== ':')) break;
+        const close = scanToDelimiter(text, limit + 1, end, /"/);
+        const afterClose = text[close + 1];
+        if (close === end || (afterClose !== '@' && !(atStart && afterClose === ':'))) break;
+        quotes.set(limit, close);
+        limit = close;
+      } else if (/[<>]/.test(char)) break;
+      else if (CONFIGURED_AUTHORITY_END.test(char)) inPath = true;
+    }
+    const endpoint = proxyEndpoint(text, scheme, start, limit, quotes);
+    if (endpoint) yield { urlStart: match.index, start, ...endpoint };
+  }
+}
+
+/** Find credentialed proxy authorities embedded in diagnostic text. */
+export function* findCredentialedProxyUrls(text) {
+  for (const { urlStart, endpointEnd } of proxyCredentialSpans(text)) {
+    yield text.slice(urlStart, endpointEnd);
+  }
 }
 
 /** Remove proxy URL user information wherever a route is displayed. */
 export function redactProxyCredentials(value) {
-  let text = String(value);
-  // WHATWG URLs can escape raw whitespace in userinfo. Parse a standalone URL
-  // before extracting URL candidates from free-form diagnostics.
-  if (/^(?:https?|socks(?:4a?|5h?)?):\/\//i.test(text)) {
-    try { text = stripUrlUserInfo(text); } catch { /* Fall through for diagnostics and invalid URLs. */ }
+  const text = String(value);
+  const parts = [];
+  let copiedThrough = 0;
+  for (const { start, endpointStart } of proxyCredentialSpans(text)) {
+    parts.push(text.slice(copiedThrough, start));
+    copiedThrough = endpointStart;
   }
-  return text.replace(/\b(?:https?|socks(?:4a?|5h?)?):\/\/(?:(?!(?:https?|socks(?:4a?|5h?)?):\/\/)(?:'[^'\r\n]*'|[^\s<>]))+/gi,
-    candidate => {
-      try { return stripUrlUserInfo(candidate); }
-      catch {
-        // Invalid input and surrounding log punctuation must not reveal credentials.
-        return candidate.replace(/^(.*?:\/\/)[^/\\?#]*@/, '$1');
-      }
-    });
+  parts.push(text.slice(copiedThrough));
+  return parts.join('');
 }
 
-const PROXY_ENV_KEY = /^(?:http|https|all|no)_proxy$/i;
+export const PROXY_ENV_KEY = /^(?:http|https|all|no)_proxy$/i;
+export const FALLBACK_PROXY_ENV_KEY = 'FUTUREAIDE_CLI_PROXY';
 const DIRECT_VALUES = new Set(['direct', 'none', 'off', 'false']);
 
-const TARGET_ENV_KEYS = Object.freeze({
+export const TARGET_ENV_KEYS = Object.freeze({
   'codex-cli': ['FUTUREAIDE_CODEX_CLI_PROXY', 'FUTUREAIDE_CODEX_CLI_PROXY_PORT'],
   'claude-cli': ['FUTUREAIDE_CLAUDE_CLI_PROXY', 'FUTUREAIDE_CLAUDE_CLI_PROXY_PORT'],
   'agy-cli': ['FUTUREAIDE_AGY_CLI_PROXY', 'FUTUREAIDE_AGY_CLI_PROXY_PORT', 'FUTUREAIDE_ANTIGRAVITY_PROXY', 'FUTUREAIDE_ANTIGRAVITY_PROXY_PORT'],
@@ -112,10 +283,14 @@ export function normalizeProxySpec(value) {
       }
       return { mode: 'proxy', proxyUrl: `http://127.0.0.1:${port}`, port };
     }
+    const authority = parseConfiguredProxyUrl(trimmed);
+    if (!authority || authority.extraSlashes || PROXY_CONTROL_CHARACTER.test(value)) {
+      throw Object.assign(new Error('Invalid proxy URL: ' + rejectedProxyUrlDiagnostic(trimmed)), { code: 'invalid-proxy-config' });
+    }
     let parsed;
     try { parsed = new URL(trimmed); }
     catch {
-      throw Object.assign(new Error(`Invalid proxy URL: ${redactProxyCredentials(trimmed)}`), { code: 'invalid-proxy-config' });
+      throw Object.assign(new Error(`Invalid proxy URL: ${rejectedProxyUrlDiagnostic(trimmed)}`), { code: 'invalid-proxy-config' });
     }
     if (!['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks:'].includes(parsed.protocol)) {
       throw Object.assign(new Error(`Unsupported proxy protocol: ${parsed.protocol}`), { code: 'invalid-proxy-config' });
@@ -124,7 +299,12 @@ export function normalizeProxySpec(value) {
       ? Number.parseInt(parsed.port, 10)
       : (parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : NaN);
     if (!parsed.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw Object.assign(new Error(`Proxy URL must specify a valid host and port: ${redactProxyCredentials(trimmed)}`), { code: 'invalid-proxy-config' });
+      throw Object.assign(new Error(`Proxy URL must specify a valid host and port: ${rejectedProxyUrlDiagnostic(trimmed)}`), { code: 'invalid-proxy-config' });
+    }
+    if ((authority.userInfo !== undefined || parsed.username || parsed.password)
+        && (authority.userInfo === undefined || redactProxyCredentials(trimmed) !== redactConfiguredProxyUrl(trimmed))) {
+      throw Object.assign(new Error('Invalid proxy URL: ' + rejectedProxyUrlDiagnostic(trimmed)
+        + '. Encode spaces in credentials as %20 or enclose the password in single quotes.'), { code: 'invalid-proxy-config' });
     }
     return { mode: 'proxy', proxyUrl: trimmed, port };
   }
@@ -156,7 +336,7 @@ export async function checkProxyReachable(proxyUrl, { timeoutMs = 1500 } = {}) {
     ? Number.parseInt(parsed.port, 10)
     : (parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : NaN);
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
-    return { ok: false, host: host || null, port: null, error: `Proxy URL must include a valid host and port: ${redactProxyCredentials(proxyUrl)}` };
+    return { ok: false, host: host || null, port: null, error: `Proxy URL must include a valid host and port: ${rejectedProxyUrlDiagnostic(proxyUrl.trim())}` };
   }
   const boundedTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
   return new Promise(resolve => {
@@ -285,7 +465,7 @@ export async function readFaswitchRoute({
 
 function findManualOverride(target, config, env) {
   const envKeys = TARGET_ENV_KEYS[target] ?? [];
-  for (const key of [...envKeys, 'FUTUREAIDE_CLI_PROXY']) {
+  for (const key of [...envKeys, FALLBACK_PROXY_ENV_KEY]) {
     const raw = env?.[key];
     if (typeof raw === 'string' && raw.trim()) {
       return { raw: raw.trim(), from: `env:${key}` };
@@ -333,12 +513,13 @@ export async function resolveCliRoute({
         error: error.message,
       };
     }
-    if (!spec || spec.mode === 'direct') {
+    if (spec?.mode === 'direct' || (!spec && !requireProxy)) {
       return {
         ok: true,
         source: 'manual',
         configuredVia: manual.from,
         mode: 'direct',
+        ...(!spec ? { implicitDirect: true } : {}),
         proxyUrl: null,
         port: null,
         proxyReachable: null,
@@ -346,33 +527,25 @@ export async function resolveCliRoute({
         profileId: null,
       };
     }
-    const probe = await checkProxy(spec.proxyUrl);
-    if (!probe.ok) {
+    if (spec?.mode === 'proxy') {
+      const probe = await checkProxy(spec.proxyUrl);
+      const reachable = Boolean(probe.ok);
       return {
-        ok: false,
-        code: 'proxy-unavailable',
+        ok: reachable,
         source: 'manual',
         configuredVia: manual.from,
         mode: 'proxy',
         proxyUrl: spec.proxyUrl,
         port: spec.port,
-        proxyReachable: false,
+        proxyReachable: reachable,
         profileName: null,
         profileId: null,
-        error: `Bound proxy ${redactProxyCredentials(spec.proxyUrl)} (${manual.from}) is unreachable: ${redactProxyCredentials(probe.error)}`,
+        ...(!reachable ? {
+          code: 'proxy-unavailable',
+          error: `Bound proxy ${redactConfiguredProxyUrl(spec.proxyUrl)} (${manual.from}) is unreachable: ${redactProxyCredentials(probe.error)}`,
+        } : {}),
       };
     }
-    return {
-      ok: true,
-      source: 'manual',
-      configuredVia: manual.from,
-      mode: 'proxy',
-      proxyUrl: spec.proxyUrl,
-      port: spec.port,
-      proxyReachable: true,
-      profileName: null,
-      profileId: null,
-    };
   }
 
   const faswitch = await readFaswitchRoute({
@@ -390,13 +563,14 @@ export async function resolveCliRoute({
         ok: false,
         code: 'proxy-unavailable',
         proxyReachable: false,
-        error: `FAswitch profile ${faswitch.profileName ?? faswitch.profileId ?? ''} proxy ${redactProxyCredentials(faswitch.proxyUrl)} is unreachable: ${redactProxyCredentials(probe.error)}`,
+        error: `FAswitch profile ${faswitch.profileName ?? faswitch.profileId ?? ''} proxy ${redactConfiguredProxyUrl(faswitch.proxyUrl)} is unreachable: ${redactProxyCredentials(probe.error)}`,
       };
     }
     return { ...faswitch, ok: true, proxyReachable: true };
   }
 
-  if ((target === 'agy-cli' || target === 'antigravity') && env === process.env && checkProxy === checkProxyReachable) {
+  if (!requireProxy && (target === 'agy-cli' || target === 'antigravity')
+      && env === process.env && checkProxy === checkProxyReachable) {
     const hasExistingEnvProxy = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']
       .some(key => typeof env?.[key] === 'string' && env[key].trim());
     if (!hasExistingEnvProxy) {
@@ -442,10 +616,11 @@ export async function resolveCliRoute({
   };
 }
 
-function mergeNoProxy(existing) {
+function mergeNoProxy(existing, proxied) {
   const parts = ['127.0.0.1', 'localhost', '::1'];
   if (typeof existing === 'string' && existing.trim()) {
     for (const item of existing.split(',').map(s => s.trim()).filter(Boolean)) {
+      if (proxied && (item.includes('*') || item === '.' || /\/0+$/.test(item))) continue;
       if (!parts.some(p => p.toLowerCase() === item.toLowerCase())) parts.push(item);
     }
   }
@@ -456,8 +631,9 @@ function mergeNoProxy(existing) {
  * Construct a clean child environment for a CLI process based on its resolved route.
  * Strips all proxy variable case variants when route is `proxy` or `direct`, sets both
  * uppercase and lowercase proxy vars for Rust/Go/Node CLIs, and pins loopback NO_PROXY.
+ * Only the base environment supplies bypass entries for a bound route.
  */
-export function buildCliProxyEnv(baseEnv = process.env, route = {}) {
+export function buildCliProxyEnv(baseEnv = process.env, route = {}, ...extraEnvs) {
   const result = {};
   const stripExisting = route?.mode === 'proxy' || route?.mode === 'direct';
   let existingNoProxy = '';
@@ -469,7 +645,18 @@ export function buildCliProxyEnv(baseEnv = process.env, route = {}) {
     if (stripExisting && PROXY_ENV_KEY.test(key)) continue;
     if (value !== undefined) result[key] = value;
   }
-  const noProxy = mergeNoProxy(existingNoProxy);
+  if (typeof route?.codexHome === 'string' && route.codexHome.trim() && !result.CODEX_HOME) {
+    result.CODEX_HOME = route.codexHome;
+  }
+  for (const extra of extraEnvs) {
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) continue;
+    for (const [key, value] of Object.entries(extra)) {
+      if (/^futureaide_antigravity_caller_token_file$/i.test(key)) continue;
+      if (stripExisting && PROXY_ENV_KEY.test(key)) continue;
+      if (value != null) result[key] = String(value);
+    }
+  }
+  const noProxy = mergeNoProxy(existingNoProxy, route?.mode === 'proxy');
   if (route?.mode === 'proxy' && typeof route.proxyUrl === 'string' && route.proxyUrl.trim()) {
     const proxy = route.proxyUrl.trim();
     result.HTTP_PROXY = proxy;
@@ -484,9 +671,6 @@ export function buildCliProxyEnv(baseEnv = process.env, route = {}) {
     result.NO_PROXY = noProxy;
     result.no_proxy = noProxy;
   }
-  if (typeof route?.codexHome === 'string' && route.codexHome.trim() && !result.CODEX_HOME) {
-    result.CODEX_HOME = route.codexHome.trim();
-  }
   return result;
 }
 
@@ -494,13 +678,14 @@ export function buildCliProxyEnv(baseEnv = process.env, route = {}) {
 export function publicRouteSummary(route) {
   if (!route || typeof route !== 'object') return undefined;
   const profile = route.profileName ?? route.profile;
+  const proxy = route.proxyUrl ?? route.proxy;
   return {
     source: route.source ?? 'inherit',
     mode: route.mode ?? null,
     ...(profile ? { profile } : {}),
     ...(route.profileId ? { profileId: route.profileId } : {}),
     ...(route.port ? { port: route.port } : {}),
-    ...(route.proxyUrl ? { proxy: redactProxyCredentials(route.proxyUrl) } : {}),
+    ...(proxy ? { proxy: redactConfiguredProxyUrl(proxy) } : {}),
     ...(route.node ? { node: route.node } : {}),
     ...(route.configuredVia ? { configuredVia: route.configuredVia } : {}),
     ...(route.proxyReachable !== undefined && route.proxyReachable !== null ? { proxyReachable: route.proxyReachable } : {}),

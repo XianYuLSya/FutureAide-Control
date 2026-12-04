@@ -38,8 +38,7 @@ function defaultCodexProbe() {
 }
 
 export function createScopedAgents(config, {
-  teamConfigPath = undefined,
-  store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite'), { teamConfigPath }),
+  store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite')),
   callCodex = undefined,
   nativeRequest = undefined,
   codexInvoke = undefined,
@@ -104,7 +103,7 @@ export function createScopedAgents(config, {
   const callManageTeam = (...args) => service.manageTeam(...args);
   const callMonitorScan = (...args) => service.monitorScan(...args);
   const context = createScopedContext({
-    teamConfigPath, findFaswitchExe, spawnFaswitch, config, checkCliProxy, faswitchWakeTimeoutMs,
+    findFaswitchExe, spawnFaswitch, config, checkCliProxy, faswitchWakeTimeoutMs,
     removeTree, store, beginCodexReports: (...args) => reports.beginCodexReports(...args),
     readParentSubmissions: (...args) => reports.readParentSubmissions(...args),
     readCodexReportStatus: (...args) => reports.readCodexReportStatus(...args), backendAdapters,
@@ -156,11 +155,10 @@ export function createScopedAgents(config, {
     ensureWorker: (...args) => monitor.ensureWorker(...args),
     effortReceipt: (...args) => dispatch.effortReceipt(...args),
     hasModelRequest: (...args) => dispatch.hasModelRequest(...args),
-    applyCallerDefaults: (...args) => context.applyCallerDefaults(...args),
     context: (...args) => context.context(...args),
     queryContext: (...args) => context.queryContext(...args),
     resolveTeamRootOwnerId: (...args) => context.resolveTeamRootOwnerId(...args),
-    visibleRecords: (...args) => context.visibleRecords(...args), config,
+    config,
     ensureTargetBackend: (...args) => context.ensureTargetBackend(...args),
     resolveRequestedPin: (...args) => dispatch.resolveRequestedPin(...args),
     nameModelPin: (...args) => dispatch.nameModelPin(...args),
@@ -170,6 +168,7 @@ export function createScopedAgents(config, {
     retainMissingTreeFailure: (...args) => monitor.retainMissingTreeFailure(...args),
     drainSubmissions: (...args) => reports.drainSubmissions(...args),
     settleDelivery: (...args) => reports.settleDelivery(...args),
+    notifyFailure: (...args) => reports.notifyFailure(...args),
     requireSettledSubmissions: (...args) => reports.requireSettledSubmissions(...args),
     blockUndelivered: (...args) => reports.blockUndelivered(...args),
     urgentSend: (...args) => dispatch.urgentSend(...args),
@@ -180,7 +179,7 @@ export function createScopedAgents(config, {
     selectionRequest: (...args) => dispatch.selectionRequest(...args),
     invalidateRelease: (...args) => monitor.invalidateRelease(...args),
     withName: (...args) => context.withName(...args), named: (...args) => context.named(...args),
-    callSendUnkeyed, teamConfigPath, callCreate, callSend, capacityWatermarks,
+    callSendUnkeyed, callCreate, callSend, capacityWatermarks,
   });
   const dispatch = createScopedDispatch({
     backendFor: (...args) => context.backendFor(...args), store, config,
@@ -259,7 +258,7 @@ export function createScopedAgents(config, {
     agentDirectory: (...args) => context.agentDirectory(...args), monitorFailureGraceMs, callMonitorScan,
   });
   const team = createScopedTeam({
-    store, teamConfigPath, config, canAccessMember: (...args) => context.canAccessMember(...args),
+    store, config, canAccessMember: (...args) => context.canAccessMember(...args),
     owesWork: (...args) => monitor.owesWork(...args),
     queryContext: (...args) => context.queryContext(...args),
     resolveTeamRootOwnerId: (...args) => context.resolveTeamRootOwnerId(...args),

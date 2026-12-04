@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,20 +11,20 @@ import { BACKEND_METHODS } from '../src/agent-backend.mjs';
 import { TRUSTED_CALLER, ownerIdForSource } from '../src/calling-context.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
+import { MONITOR_LEASE } from '../src/shared-monitor.mjs';
 
 const execFileAsync = promisify(execFile);
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const repoRoot = path.resolve(pluginRoot, '..', '..');
 const cliScript = path.join(pluginRoot, 'src', 'cli.mjs');
-const tmpBase = path.join(repoRoot, '.work', 'tmp', 'team-governance-v22');
 
 async function makeTempDir(t, prefix = 'v22-') {
-  await mkdir(tmpBase, { recursive: true });
-  const dir = await mkdtemp(path.join(tmpBase, prefix));
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  let cleanup;
   t.after(async () => {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    try { await cleanup?.(); }
+    finally { await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
   });
-  return dir;
+  return { dir, beforeCleanup: callback => { cleanup = callback; } };
 }
 
 function agyExtra(conversationId, workspace) {
@@ -276,6 +277,7 @@ function makeScopedForTest(stateDir, workspace, mock, extraConfig = {}) {
     {
       workspace,
       stateDirectory: stateDir,
+      faswitchHome: path.join(stateDir, 'isolated-faswitch'),
       disabledTargets: ['dsh'],
       idleSessionCleanup: false,
       ...extraConfig,
@@ -290,12 +292,12 @@ function makeScopedForTest(stateDir, workspace, mock, extraConfig = {}) {
 }
 
 test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep', async t => {
-  const dir = await makeTempDir(t, 'adopt-stub-');
+  const { dir, beforeCleanup } = await makeTempDir(t, 'adopt-stub-');
   const ws = path.join(dir, 'workspace');
   await mkdir(ws, { recursive: true });
   const mock = createGovernanceMockAdapters();
   const scoped = makeScopedForTest(path.join(dir, 'state'), ws, mock);
-  t.after(async () => {
+  beforeCleanup(async () => {
     await scoped.drainPolls();
     scoped.close();
   });
@@ -304,19 +306,27 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   const newBoss = agyExtra('conv-new-session', ws);
 
   // Old Boss creates 团队长1 (persistent) and child 后端1 (paused on ask_parent), plus a finished 前端1 stub
-  const tlRun = await scoped.run({ role: '团队长', lifetime: 'persistent', message: '拆解后端模块' }, oldBoss);
+  const tlRun = await scoped.run({ name: '团队长1', lifetime: 'persistent', message: '拆解后端模块' }, oldBoss);
   await scoped.poll(scoped.store.named(ownerIdForSource('antigravity', 'conv-old-session'), tlRun.name).agentId);
   const tlRec = scoped.store.named(ownerIdForSource('antigravity', 'conv-old-session'), '团队长1');
-  mock.liveStates.set(tlRec.agentId, { running: false });
-  scoped.store.submitParentMessage(tlRec.agentId, { kind: 'report', message: '已完成拆解并派出后端1', final: false });
+  scoped.store.submitParentMessage(tlRec.agentId, { kind: 'report', message: '已完成拆解，准备派出后端1', final: false });
   await scoped.poll(tlRec.agentId);
 
-  const beRun = await scoped.run({ role: '后端', message: '实现订单仓储层' }, leadExtra(scoped.store.get(tlRec.agentId)));
+  const activeLead = scoped.store.get(tlRec.agentId);
+  assert.equal(mock.liveStates.get(tlRec.agentId).running, true);
+  assert.equal(activeLead.state, 'running');
+  const beRun = await scoped.run({ name: '后端1', message: '实现订单仓储层' }, leadExtra(activeLead));
   const beRec = scoped.store.list().find(r => r.name === beRun.name);
   await scoped.poll(beRec.agentId);
   mock.liveStates.set(beRec.agentId, { running: false });
   scoped.store.submitParentMessage(beRec.agentId, { kind: 'ask', message: '订单号前缀用 ORD 还是 PAY？', final: false });
   await scoped.poll(beRec.agentId);
+
+  // Pause the lead on an unanswered question before aging the old session.
+  scoped.store.submitParentMessage(tlRec.agentId, { kind: 'ask', message: '子任务完成后安排联调吗？', final: false });
+  mock.liveStates.set(tlRec.agentId, { running: false });
+  await scoped.poll(tlRec.agentId);
+  assert.equal(scoped.store.get(tlRec.agentId).state, 'awaiting_input');
 
   // Post a message on the old session's team board
   await scoped.postBoard({ message: '老会话黑板纪要：接口冻结在 v2' }, oldBoss);
@@ -328,7 +338,6 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
     rootOwnerId: oldOwnerId,
     ownerId: oldOwnerId,
     name: '前端1',
-    role: '前端',
     agentPath: '前端1',
     target: 'claude-cli',
     workspace: ws,
@@ -360,12 +369,15 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   assert.equal(strayCheck.strays.every(s => s.strayReason === 'stale-session'), true);
 
   // New Boss runs whole-project adopt -> transfers team, task_keys, board messages, and stubs!
-  const adopted = await scoped.manageTeam({ action: 'adopt', target: 'auto' }, newBoss);
+  const adopted = await scoped.manageTeam({ action: 'adopt', target: 'auto', timeout: 48 }, newBoss);
   assert.equal(adopted.ok, true);
   assert.equal(adopted.mode, 'project');
   assert.equal(adopted.adoptedCount, 2);
   assert.equal(adopted.boardMessagesTransferred, 1);
   assert.equal(adopted.stubsTransferred, 1);
+  for (const id of [tlRec.agentId, beRec.agentId]) {
+    assert.equal(scoped.store.get(id).turnTimeoutMinutes, 48);
+  }
 
   // Verify new Boss sees the transferred board, team hierarchy, and can wait on old taskKey
   const boardAfter = await scoped.readBoard({}, newBoss);
@@ -388,6 +400,7 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   assert.ok(revived.taskKey);
 
   const revivedRec = scoped.store.named(ownerIdForSource('antigravity', 'conv-new-session'), '前端1');
+  assert.equal(revivedRec.task.turnTimeoutMinutes, 48);
   await scoped.poll(revivedRec.agentId);
   const feNative = scoped.store.backendState(revivedRec.agentId);
   assert.equal(feNative.sessionId, 'claude-sess-veteran-99');
@@ -399,7 +412,6 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
     ownerId: oldOwnerId,
     sessionId: 'sess-broken',
     name: '孤儿调查员1',
-    role: '调查员',
     lifetime: 'once',
     target: 'codex-cli',
     workspace: ws,
@@ -420,12 +432,12 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
 });
 
 test('2. kick(keepChildren:true 撤将留兵 vs keepChildren:false 斩立决) and reparent with cycle guard', async t => {
-  const dir = await makeTempDir(t, 'kick-reparent-');
+  const { dir, beforeCleanup } = await makeTempDir(t, 'kick-reparent-');
   const ws = path.join(dir, 'workspace');
   await mkdir(ws, { recursive: true });
   const mock = createGovernanceMockAdapters();
   const scoped = makeScopedForTest(path.join(dir, 'state'), ws, mock);
-  t.after(async () => {
+  beforeCleanup(async () => {
     await scoped.drainPolls();
     scoped.close();
   });
@@ -433,16 +445,16 @@ test('2. kick(keepChildren:true 撤将留兵 vs keepChildren:false 斩立决) an
   const boss = agyExtra('conv-kick-boss', ws);
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-kick-boss');
 
-  await scoped.run({ name: '团队长1', role: '团队长', message: '带一队' }, boss);
-  await scoped.run({ name: '团队长2', role: '团队长', message: '带二队' }, boss);
+  await scoped.run({ name: '团队长1', message: '带一队' }, boss);
+  await scoped.run({ name: '团队长2', message: '带二队' }, boss);
   const tl1 = scoped.store.named(bossOwnerId, '团队长1');
   const tl2 = scoped.store.named(bossOwnerId, '团队长2');
   await scoped.poll(tl1.agentId);
   await scoped.poll(tl2.agentId);
 
   const lead = leadExtra(scoped.store.get(tl1.agentId));
-  await scoped.run({ name: '后端1', role: '后端', message: '做接口 A' }, lead);
-  await scoped.run({ name: '后端2', role: '后端', message: '做接口 B' }, lead);
+  await scoped.run({ name: '后端1', message: '做接口 A' }, lead);
+  await scoped.run({ name: '后端2', message: '做接口 B' }, lead);
   const be1 = scoped.store.named(bossOwnerId, '后端1');
   const be2 = scoped.store.named(bossOwnerId, '后端2');
   await scoped.poll(be1.agentId);
@@ -490,12 +502,12 @@ test('2. kick(keepChildren:true 撤将留兵 vs keepChildren:false 斩立决) an
 });
 
 test('3. cross-level grandchild path addressing ("团队长1/后端1") across answer/send/inspect/changes/cancel with disambiguation', async t => {
-  const dir = await makeTempDir(t, 'grandchild-ctrl-');
+  const { dir, beforeCleanup } = await makeTempDir(t, 'grandchild-ctrl-');
   const ws = path.join(dir, 'workspace');
   await mkdir(ws, { recursive: true });
   const mock = createGovernanceMockAdapters();
   const scoped = makeScopedForTest(path.join(dir, 'state'), ws, mock);
-  t.after(async () => {
+  beforeCleanup(async () => {
     await scoped.drainPolls();
     scoped.close();
   });
@@ -503,8 +515,8 @@ test('3. cross-level grandchild path addressing ("团队长1/后端1") across an
   const boss = agyExtra('conv-grand-boss', ws);
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-grand-boss');
 
-  await scoped.run({ name: '团队长1', role: '团队长', message: '一队推进' }, boss);
-  await scoped.run({ name: '团队长2', role: '团队长', message: '二队推进' }, boss);
+  await scoped.run({ name: '团队长1', message: '一队推进' }, boss);
+  await scoped.run({ name: '团队长2', message: '二队推进' }, boss);
   const tl1 = scoped.store.named(bossOwnerId, '团队长1');
   const tl2 = scoped.store.named(bossOwnerId, '团队长2');
   await scoped.poll(tl1.agentId);
@@ -512,13 +524,12 @@ test('3. cross-level grandchild path addressing ("团队长1/后端1") across an
 
   const tl1ChildExtra = leadExtra(scoped.store.get(tl1.agentId));
 
-  await scoped.run({ name: '后端1', role: '后端', message: '一队缓存实现' }, tl1ChildExtra);
-  await scoped.run({ name: '后端特遣', role: '后端', message: '一队专项压测' }, tl1ChildExtra);
+  await scoped.run({ name: '后端1', message: '一队缓存实现' }, tl1ChildExtra);
+  await scoped.run({ name: '后端特遣', message: '一队专项压测' }, tl1ChildExtra);
   const other = agyExtra('conv-grand-adopted-owner', ws);
-  await scoped.run({ name: '后端1', role: '后端', message: '二队网关实现' }, other);
+  await scoped.run({ name: '后端1', message: '二队网关实现' }, other);
   const adopted = scoped.store.named(ownerIdForSource('antigravity', 'conv-grand-adopted-owner'), '后端1');
-  adopted.parentAgentId = tl2.agentId;
-  assert.equal(scoped.store.save(adopted), true);
+  assert.equal(scoped.store.reparentAgent(adopted.agentId, tl2.agentId).parentAgentId, tl2.agentId);
 
   const tl1Be1 = scoped.store.childrenOf(tl1.agentId).find(c => c.name === '后端1');
   const tl1Unique = scoped.store.childrenOf(tl1.agentId).find(c => c.name === '后端特遣');
@@ -568,7 +579,7 @@ test('3. cross-level grandchild path addressing ("团队长1/后端1") across an
 });
 
 test('4. resume supports native-resume and FAswitch account-switch automatic handoff-new-account without error', async t => {
-  const dir = await makeTempDir(t, 'resume-faswitch-');
+  const { dir, beforeCleanup } = await makeTempDir(t, 'resume-faswitch-');
   const ws = path.join(dir, 'workspace');
   const faswitchHome = path.join(dir, 'FAswitch');
   await mkdir(path.join(faswitchHome, 'state'), { recursive: true });
@@ -581,7 +592,7 @@ test('4. resume supports native-resume and FAswitch account-switch automatic han
 
   const mock = createGovernanceMockAdapters({ getActiveProfile: () => activeProfile });
   const scoped = makeScopedForTest(path.join(dir, 'state'), ws, mock, { faswitchHome });
-  t.after(async () => {
+  beforeCleanup(async () => {
     await scoped.drainPolls();
     scoped.close();
   });
@@ -590,7 +601,7 @@ test('4. resume supports native-resume and FAswitch account-switch automatic han
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-resume-boss');
 
   // Case A: Same account native-resume on a failed once agent
-  await scoped.run({ name: '后端1', role: '后端', message: '实现结算流水与幂等锁' }, boss);
+  await scoped.run({ name: '后端1', message: '实现结算流水与幂等锁' }, boss);
   const be1 = scoped.store.named(bossOwnerId, '后端1');
   await scoped.poll(be1.agentId);
   const origThreadId = scoped.store.backendState(be1.agentId).threadId;
@@ -652,7 +663,7 @@ test('4. resume supports native-resume and FAswitch account-switch automatic han
 });
 
 async function assertResumeTurnFence(t) {
-  const dir = await makeTempDir(t, 'resume-cas-');
+  const { dir, beforeCleanup } = await makeTempDir(t, 'resume-cas-');
   const ws = path.join(dir, 'workspace');
   const stateDir = path.join(dir, 'state');
   await mkdir(ws, { recursive: true });
@@ -675,7 +686,7 @@ async function assertResumeTurnFence(t) {
   };
   const scoped = makeScopedForTest(stateDir, ws, mock);
   const other = new RosterStore(path.join(stateDir, 'roster.sqlite'));
-  t.after(async () => {
+  beforeCleanup(async () => {
     await scoped.drainPolls();
     scoped.close();
     other.close();
@@ -692,16 +703,27 @@ async function assertResumeTurnFence(t) {
   holdProbe = true;
   const resumed = scoped.manageTeam({ action: 'resume', target: 'worker' }, boss);
   const outcome = resumed.then(value => ({ value }), error => ({ error }));
+  let winnerKey, winnerSubmissions;
   try {
     await entered.promise;
     const prior = other.get(record.agentId);
     const winner = { ...prior, state: 'running', task: { taskId: 'task-winner', requestId: 'request-winner',
       state: 'running', dispatches: [{ requestId: 'request-winner' }] } };
     assert.equal(other.replaceTask(winner, prior, prior.task), true);
-    const key = other.taskKeyForRequest(ownerId, 'request-winner', record.agentId);
-    assert.ok(key);
-    const report = other.submitParentMessage(record.agentId, { kind: 'report', message: 'Winner milestone' });
-    assert.ok(report.submissionId);
+    winnerKey = other.taskKeyForRequest(ownerId, 'request-winner', record.agentId);
+    assert.ok(winnerKey);
+    const binding = { taskId: winner.task.taskId, requestId: winner.task.requestId, target: winner.target };
+    assert.throws(() => other.submitParentMessage(record.agentId, { kind: 'report', message: 'Stale milestone' }, {
+      ...binding, taskId: stale.task.taskId, requestId: stale.task.requestId,
+    }), { code: 'submission-not-owned' });
+    const report = other.submitParentMessage(record.agentId, { kind: 'report', message: 'Winner milestone' }, binding);
+    assert.equal(report.silent, true);
+    const ask = other.submitParentMessage(record.agentId, { kind: 'ask', message: 'Winner question' }, binding);
+    winnerSubmissions = other.submissionsInOrder(record.agentId, winner.task.taskId);
+    assert.deepEqual(winnerSubmissions.map(row => [row.id, row.ownerId, row.delivery.state]), [
+      [report.submissionId, ownerId, 'delivered'],
+      [ask.submissionId, ownerId, 'pending'],
+    ]);
     assert.equal(other.enqueueSupplement(winner, 'winner-supplement', 'Keep this in the winner round'), true);
     other.saveBackendState(record.agentId, { threadId: 'winner-thread' });
   } finally {
@@ -712,12 +734,13 @@ async function assertResumeTurnFence(t) {
   assert.equal(other.get(record.agentId).task.taskId, 'task-winner');
   assert.equal(other.backendState(record.agentId).threadId, 'winner-thread');
   assert.equal(other.historyCount(record.agentId), 1);
-  assert.equal(other.submissions(record.agentId, 'task-winner')[0].delivery.state, 'pending');
+  assert.equal(other.resolveTaskKey(ownerId, winnerKey, { readOnly: true }).taskId, 'task-winner');
+  assert.deepEqual(other.submissionsInOrder(record.agentId, 'task-winner'), winnerSubmissions);
   assert.equal(other.supplement('winner-supplement').status, 'queued');
 }
 
 test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI without --conv/--owner', async t => {
-  const dir = await makeTempDir(t, 'cli-team-board-');
+  const { dir, beforeCleanup } = await makeTempDir(t, 'cli-team-board-');
   const ws = path.join(dir, 'workspace');
   const emptyWs = path.join(dir, 'empty-workspace');
   const stateDir = path.join(dir, 'state');
@@ -735,12 +758,17 @@ test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI wi
   // Seed a live team in the roster under Boss conversation "conv-canvas-seed"
   const mock = createGovernanceMockAdapters();
   const scoped = makeScopedForTest(stateDir, ws, mock, { configFile: cfgPath });
+  beforeCleanup(async () => {
+    await scoped.drainPolls();
+    scoped.close();
+  });
+  assert.equal(scoped.store.claimLease(MONITOR_LEASE, 'fixture-monitor', 120_000), true);
   const boss = agyExtra('conv-canvas-seed', ws);
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-canvas-seed');
-  await scoped.run({ name: '团队长1', role: '团队长', message: '统筹任务' }, boss);
+  await scoped.run({ name: '团队长1', message: '统筹任务' }, boss);
   const tl1 = scoped.store.named(bossOwnerId, '团队长1');
   await scoped.poll(tl1.agentId);
-  await scoped.run({ name: '后端1', role: '后端', message: '开发 API' }, leadExtra(scoped.store.get(tl1.agentId)));
+  await scoped.run({ name: '后端1', message: '开发 API' }, leadExtra(scoped.store.get(tl1.agentId)));
   const be1 = scoped.store.named(bossOwnerId, '后端1');
   await scoped.poll(be1.agentId);
 
@@ -750,7 +778,6 @@ test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI wi
     ownerId: 'owner-lost-old',
     sessionId: 'sess-cli-stray',
     name: '散人前端1',
-    role: '前端',
     lifetime: 'once',
     target: 'claude-cli',
     workspace: ws,
@@ -762,6 +789,7 @@ test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI wi
   });
   await scoped.drainPolls();
   scoped.close();
+  beforeCleanup(undefined);
 
   const runCli = async (args, cwd = ws) => {
     const env = { ...process.env };

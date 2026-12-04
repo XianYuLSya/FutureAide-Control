@@ -32,58 +32,21 @@ import {
 import { loadConfig } from './config.mjs';
 import { createCliCallbackServer, createSseRpcReader, ReleasingStdioServerTransport } from './cli-callback-bridge.mjs';
 import { currentContractHeaders, PUBLIC_TOOLS, forwardCall, isForwardedFeedback,
-  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs } from './tool-contract.mjs';
-import { CODEX_ASK_PARENT_INSTRUCTION, FINAL_REPORT_CONTRACT, QUESTION_CONTRACT } from './report-contract.mjs';
+  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs, PARENT_TOOL_DEFINITIONS,
+  SERVER_INSTRUCTIONS, SERVER_VERSION, MCP_WAIT_SECONDS, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
 import { reportPort, rosterIdentity } from './report-endpoint.mjs';
 import { RosterStore } from './roster-store.mjs';
 import { ensureSharedMonitor } from './shared-monitor.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 
 export const BOOTSTRAP_NAME = 'futureaide-antigravity-bridge';
-export const BOOTSTRAP_VERSION = '1.0.0';
+export const BOOTSTRAP_VERSION = SERVER_VERSION;
 export const DEFAULT_PORT = 17654;
 export const HTTP_PATH = '/mcp';
 export const TOKEN_FILENAME = 'antigravity-caller.json';
-export const INSTRUCTIONS = `FutureAide Control Antigravity loopback bridge.
+export const INSTRUCTIONS = SERVER_INSTRUCTIONS;
 
-Connects to the local FutureAide tool service. The connection verifies the calling session. Use the advertised wait tool with the dispatch's original task keys, and the report view for exact report text.`;
-
-const PARENT_MESSAGE_DESCRIPTION = 'Message for the managed parent of this chat. Pass it directly; never a chat id, path, or internal number.';
-
-export const MANAGED_PARENT_TOOLS = Object.freeze([
-  {
-    name: 'ask_parent',
-    description: 'Ask the parent of this managed subagent a question. The caller is identified by the managed connection, so no chat or agent id is accepted. The question joins the subagent’s current task and is delivered to its parent; the task keeps waiting for the answer. You may go on with whatever does not depend on it: the answer arrives in this conversation as a message beginning "Parent answer:", and a final report is not accepted before then. '
-      + QUESTION_CONTRACT + ' ' + CODEX_ASK_PARENT_INSTRUCTION,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', minLength: 1, maxLength: 100000, description: PARENT_MESSAGE_DESCRIPTION },
-      },
-      required: ['message'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'report_parent',
-    description: 'Submit an explicit report from this managed subagent to its parent. The caller is identified by the managed connection. Ordinary final text from a native turn never completes a task; only this tool does, and only with final:true. '
-      + FINAL_REPORT_CONTRACT,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', minLength: 1, maxLength: 100000, description: PARENT_MESSAGE_DESCRIPTION },
-        final: {
-          type: 'boolean',
-          description: 'Submit as the final report. Omitting it submits a progress report and keeps the task open.',
-        },
-      },
-      required: ['message'],
-      additionalProperties: false,
-    },
-  },
-]);
+export const MANAGED_PARENT_TOOLS = Object.freeze(PARENT_TOOL_DEFINITIONS.filter(tool => tool.name !== 'feedback'));
 
 export function resolveManagedCliBinding(env = process.env) {
   if (env?.FUTUREAIDE_MANAGED_CLI !== '1') return null;
@@ -813,6 +776,7 @@ export async function startAntigravityCallerBridge({
   };
 
   const routeCall = async (name, args, endpoint, conversationId, workspace) => {
+    if (name === 'futureaide_wait_agents') return { name, arguments: { timeout_seconds: MCP_WAIT_SECONDS, ...args } };
     if (name === 'futureaide_status' || !PUBLIC_TOOLS.includes(name)) return { name, arguments: args };
     if (requiresContractDiscovery(name, args) || conversationId !== discovery?.conversationId || endpoint.port !== discovery.endpoint.port
         || endpoint.token !== discovery.endpoint.token) {
@@ -910,7 +874,7 @@ export async function startAntigravityCallerBridge({
         : undefined;
       try {
         let response = await sendRpc(endpoint, conversationId, workspace, 'tools/call', rpcParams, {
-          requestTimeoutMs: 0,
+          requestTimeoutMs: MCP_WAIT_TRANSPORT_MS,
           signal: controller.signal,
           onProgress,
           useAgent: false,
@@ -920,7 +884,7 @@ export async function startAntigravityCallerBridge({
           if (refreshed.token && refreshed.token !== endpoint.token) {
             endpoint = refreshed;
             response = await sendRpc(endpoint, conversationId, workspace, 'tools/call', rpcParams, {
-              requestTimeoutMs: 0,
+              requestTimeoutMs: MCP_WAIT_TRANSPORT_MS,
               signal: controller.signal,
               onProgress,
               useAgent: false,

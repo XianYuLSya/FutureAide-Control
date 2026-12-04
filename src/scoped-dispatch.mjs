@@ -3,10 +3,13 @@ import {
   compactText, TREE_PROTOCOL, REPORT_PROTOCOL, treeProtocolError, reportProtocolError,
   effectiveTrustedCaller,
 } from './scoped-projections.mjs';
-import { actualModelName, resolveDispatchSelection } from './model-selection.mjs';
+import { actualModelName, agyFamily, resolveDispatchSelection, storedModelPin } from './model-selection.mjs';
 import { retryDelayMs } from './scoped-monitor.mjs';
 import { hostLabel } from './agent-backend.mjs';
 import { endedState, modelTurnError } from './control-errors.mjs';
+import { turnTimeoutFields } from './turn-timeout.mjs';
+
+const selectionText = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
 
 export function createScopedDispatch({
   backendFor, store, config, verifyClaudeCliProxyIfConfigured, invalidateRelease, supersededRead,
@@ -55,11 +58,11 @@ export function createScopedDispatch({
    */
   function sameTurnSelection(left, right, fields = { model: true, effort: true }) {
     if (!left || !right) return false;
-    const text = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
-    const model = text(left.model);
-    if (fields.model && (!model || model !== text(right.model))) return false;
-    if (fields.effort && (!text(right.reasoningEffort) || text(left.reasoningEffort) !== text(right.reasoningEffort))) return false;
-    return !fields.model || !text(left.provider) || !text(right.provider) || text(left.provider) === text(right.provider);
+    const model = selectionText(left.model);
+    if (fields.model && (!model || model !== selectionText(right.model))) return false;
+    if (fields.effort && (!selectionText(right.reasoningEffort) || selectionText(left.reasoningEffort) !== selectionText(right.reasoningEffort))) return false;
+    return !fields.model || !selectionText(left.provider) || !selectionText(right.provider)
+      || selectionText(left.provider) === selectionText(right.provider);
   }
 
   function deliveryAccepted(delivery) {
@@ -167,6 +170,7 @@ export function createScopedDispatch({
       ...(dispatch.deliveryIntent?.expectedTurnId ? { expectedTurnId: dispatch.deliveryIntent.expectedTurnId } : {}),
       ...(dispatch.mode ? { mode: dispatch.mode } : {}),
       selectionExplicit: dispatch.selectionExplicit === true,
+      ...(dispatch.timeoutMs != null ? { timeoutMinutes: dispatch.timeoutMs / 60_000 } : {}),
       ...effortReceipt(dispatch.accepted ? dispatch.deliverySelection ?? dispatch.model : dispatch.model, dispatch.actualEffort, dispatch.effortAdjustment, dispatch.actualEffortSource),
     };
   }
@@ -217,6 +221,7 @@ export function createScopedDispatch({
       name: current.name, state: current.state, accepted, queued,
       requestId, taskKey: store.taskKeyForRequest(record.ownerId, requestId),
       ...(item?.priority || dispatch?.priority ? { priority: item?.priority ?? dispatch.priority } : {}),
+      ...(item?.timeoutMs != null ? { timeoutMinutes: item.timeoutMs / 60_000 } : {}),
       mode: item?.mode ?? stored.mode ?? fallback.mode ?? 'steer',
       delivery,
       ...(turnId ? { turnId } : {}),
@@ -236,6 +241,7 @@ export function createScopedDispatch({
 
   function nameModelPin(record, selection) {
     return { provider: selection.provider, model: selection.model,
+      ...(isHeadlessCli(targetOf(record)) && selection.reasoningEffort != null ? { reasoningEffort: selection.reasoningEffort } : {}),
       ...(targetOf(record) === 'codex-desktop' ? { requestedEffort: selection.explicitInput?.effort ?? null } : {}) };
   }
 
@@ -264,38 +270,62 @@ export function createScopedDispatch({
 
   async function resolveRequestedPin(record, input = {}, frozenConfig) {
     const backend = await backendFor(record);
-    const catalog = await backend.models(input.model !== undefined ? { requestedModel: input.model } : undefined);
-    const current = input.model !== undefined ? undefined :
-      record.modelPin ? undefined : await backend.model();
+    let catalog;
+    try {
+      catalog = await backend.models(input.model !== undefined ? { requestedModel: input.model } : undefined);
+    } catch (error) {
+      if (input.model !== undefined && ['codex-cli', 'claude-cli', 'agy-cli'].includes(backend.target)) {
+        catalog = { groups: [], visibleModelTarget: backend.target };
+      } else {
+        throw error;
+      }
+    }
+    const headless = isHeadlessCli(targetOf(record));
+    let pinned = headless ? storedModelPin(record) : record.modelPin;
+    const inheritEffort = headless && !hasModelRequest(input);
+    const savedModel = record.model;
+    if (inheritEffort && !pinned?.reasoningEffort && selectionText(savedModel?.reasoningEffort)
+        && (!pinned || (pinned.model === savedModel.model && pinned.provider === savedModel.provider))) {
+      pinned = { ...pinned, ...savedModel };
+    }
+    const current = input.model !== undefined || pinned ? undefined : await backend.model();
     const request = selectionRequest(input);
 
-    if (targetOf(record) === 'agy-cli' && typeof request.model === 'string' && typeof request.effort === 'string') {
-      const rawQuery = request.model.trim().toLowerCase();
+    const explicitModel = typeof request.model === 'string' ? request.model.trim() : '';
+    const explicitAgyFamily = agyFamily(explicitModel);
+    const agyTarget = targetOf(record) === 'agy-cli';
+    if (agyTarget && !catalog?.visibleModelTarget
+        && (request.model === undefined || (explicitAgyFamily && !explicitAgyFamily.tier))
+        && typeof (request.model ?? pinned?.model) === 'string' && typeof request.effort === 'string') {
+      const rawQuery = (request.model ?? pinned.model).trim().toLowerCase().replace(/-(low|medium|high|xhigh|max)$/i, '');
       const rawEff = request.effort.trim().toLowerCase();
-      if (rawQuery && rawEff && !/-(low|medium|high|xhigh|max)$/i.test(rawQuery)) {
+      if (rawQuery && rawEff) {
+        const tierSuffix = '-' + rawEff;
         const modelsList = (catalog?.groups ?? []).flatMap(group => group.models ?? []);
-        const exactTiered = modelsList.find(entry => {
+        const tiered = modelsList.find(entry => {
           const idLower = String(entry?.id ?? '').toLowerCase();
-          return idLower.includes(rawQuery) && idLower.endsWith(`-${rawEff}`);
+          if (explicitAgyFamily) return idLower === explicitAgyFamily.family + tierSuffix;
+          return idLower.endsWith(tierSuffix) && idLower.includes(rawQuery);
         });
-        if (exactTiered?.id) request.model = exactTiered.id;
+        if (tiered?.id) request.model = tiered.id;
       }
     }
     if (!hasModelRequest(request)) request.effort = pinnedCodexEffort(record);
     let selection;
     try {
       selection = resolveDispatchSelection(catalog, request, {
-        pinned: record.modelPin, current, config: frozenConfig ?? config.behavior ?? config,
+        pinned, current, config: frozenConfig ?? config.behavior ?? config,
+        cliTarget: agyTarget ? 'agy-cli' : undefined,
       });
     } catch (error) {
-      if (error?.code === 'model-catalog-unavailable' && input.model === undefined && record.modelPin?.model) {
-        const eff = request.effort ?? record.creationSelection?.selectedEffort ?? null;
+      if (error?.code === 'model-catalog-unavailable' && input.model === undefined && pinned?.model) {
+        const eff = request.effort ?? pinned.reasoningEffort ?? record.creationSelection?.selectedEffort ?? null;
         return {
-          provider: record.modelPin.provider ?? modelProviderFor(targetOf(record)),
-          model: record.modelPin.model,
+          provider: pinned.provider ?? modelProviderFor(targetOf(record)),
+          model: pinned.model,
           ...(eff ? { reasoningEffort: eff } : {}),
           requestedEffort: eff,
-          effortSource: eff ? 'role-default' : null,
+          effortSource: eff ? 'persisted' : null,
           selectedEffort: eff,
           explicitFields: { model: false, effort: input.effort !== undefined },
           explicitInput: selectionRequest(input),
@@ -303,6 +333,16 @@ export function createScopedDispatch({
         };
       }
       throw error;
+    }
+    const savedEffort = inheritEffort && selectionText(pinned?.reasoningEffort);
+    const selectedEffort = selectionText(selection?.reasoningEffort);
+    if (savedEffort && selectedEffort !== savedEffort) {
+      const family = agyTarget && agyFamily(pinned.model);
+      const alias = family && agyFamily(family.family + '-' + savedEffort)?.tier;
+      if (alias !== selectedEffort) {
+        throw Object.assign(new Error('The saved reasoning effort is no longer supported for this model. Send an explicit effort to continue.'),
+          { code: 'effort-not-supported', availableEfforts: selection?.effortAdjustment?.supportedEfforts ?? [] });
+      }
     }
     return selection && { ...selection, explicitFields: {
       model: input.model !== undefined,
@@ -317,11 +357,18 @@ export function createScopedDispatch({
   function dispatchRefused(code = 'round-finished') {
     return Object.assign(new Error(code === 'dispatch-expired'
       ? 'This input passed its six hours before it could be sent.'
-      : 'This round already ended. Nothing was sent for it.'), { code, terminal: true, notSent: true });
+      : code === 'board-route-stale'
+        ? 'This mention no longer targets a member you manage. Post again with a descendant name or path.'
+        : 'This round already ended. Nothing was sent for it.'), { code, terminal: true, notSent: true });
   }
 
   function saveDispatch(record) {
     if (!store.save(record, { dispatch: true })) throw dispatchRefused();
+  }
+
+  function rememberExecutionStart(dispatch, receipt, confirmed) {
+    if (Number.isFinite(Date.parse(receipt.startedAt))) dispatch.admittedAt ??= receipt.startedAt;
+    else if (confirmed && !receipt.executionPending) dispatch.admittedAt ??= now();
   }
 
   function claimNativeAnswers(record, answerIds, save) {
@@ -411,12 +458,16 @@ export function createScopedDispatch({
     // The selection is frozen here: later pin changes must not rewrite an input that
     // is already queued or being recovered. `freezeModel` on a queued supplement
     // records that it had no pin when it was accepted, so a later pin cannot leak in.
-    const { model: frozenModel, freezeModel, mode, selectionExplicit, nativeAnswerIds, ...dispatchExtra } = extra;
+    const { model: frozenModel, freezeModel, mode, selectionExplicit, nativeAnswerIds, rememberSettings,
+      timeout, timeoutMs, ...dispatchExtra } = extra;
+    const effective = turnTimeoutFields(kind === 'task' && (task?.turnTimeoutMs != null || task?.turnTimeoutMinutes != null) ? task : record, { timeoutMs }, config);
+    const selectedTimeout = timeout ?? (timeoutMs == null ? effective.timeout : undefined);
     let selected = frozenModel !== undefined ? frozenModel
       : freezeModel === true ? undefined : record.modelPin;
     if (dispatchExtra.reminder === true) selected = await resolveRequestedPin(record, {});
     const dispatch = { requestId, message, kind, answerIds, state: 'sending', afterSeq: baseline.throughSeq, startedAt: now(),
       priority: record.task?.priority ?? record.priority ?? 'normal',
+      timeout: selectedTimeout, timeoutMs: effective.turnTimeoutMs, timeoutMinutes: effective.turnTimeoutMinutes,
       ...(isHeadlessCli(targetOf(record)) ? { queuedOrder: kind === 'task'
         ? record.task?.queuedOrder ?? store.nextCapacityOrder() : store.nextCapacityOrder() } : {}),
       mode: mode === 'queue' ? 'queue' : mode === 'steer' ? 'steer' : record.task?.mode ?? 'steer',
@@ -428,6 +479,10 @@ export function createScopedDispatch({
     // own critical-point check refuses, and the subscription is restored by this write.
     const saveIntent = () => {
       invalidateRelease(record);
+      if (rememberSettings) {
+        Object.assign(record, effective, { timeout: selectedTimeout ?? effective.timeout });
+        if (selected) record.modelPin = nameModelPin(record, selected);
+      }
       task.dispatches.push(dispatch);
       if (task.preemption?.requestId === requestId) delete task.preemption;
       record.state = 'running'; task.state = 'running';
@@ -435,6 +490,8 @@ export function createScopedDispatch({
     };
     if (nativeAnswerIds) {
       if (!claimNativeAnswers(record, nativeAnswerIds, saveIntent)) return undefined;
+    } else if (kind === 'board') {
+      if (!store.saveBoardDispatch(record.agentId, requestId, saveIntent)) throw dispatchRefused('board-route-stale');
     } else saveIntent();
     await dispatchOnce(record, dispatch, observed);
     return dispatch;
@@ -455,7 +512,10 @@ export function createScopedDispatch({
     const intent = requestId === undefined ? undefined
       : (record.task.dispatches ?? []).find(entry => entry.requestId === requestId);
     if (intent?.preemptedBy || (record.task.preemption && record.task.preemption.requestId !== requestId)) return 'round-finished';
+    if (kind === 'compact-switch' && record.task.dispatches.at(-1)?.requestId !== requestId) return 'round-finished';
     if (intent?.accepted === true) return undefined;
+    if ((kind === 'board' || (kind === 'task' && record.task.boardOnly && record.task.requestId === requestId))
+        && !store.boardRouteAllowed(agentId, requestId)) return 'board-route-stale';
     if (kind === 'task') return dispatchExpired(record.task.startedAt) ? 'dispatch-expired' : undefined;
     // A final that arrived through the inbox while the adapter was preparing (a helper can
     // submit one without the name lock) ends the round for everything else: a supplement,
@@ -515,6 +575,7 @@ export function createScopedDispatch({
       }
       const explicit = dispatch.explicitModel === true && dispatch.model !== undefined;
       const target = targetOf(record);
+      const headless = isHeadlessCli(target);
       const modern = typeof backend.rootTurn === 'function';
       // A queued input may only start a turn. Re-read the root right before the write:
       // an active root keeps it in the durable queue with the turn it waits behind.
@@ -563,24 +624,29 @@ export function createScopedDispatch({
         row.task === record.task?.taskId && row.mode === 'queue' && row.status !== 'blocked');
       const allowStart = !(target === 'codex-desktop' && dispatch.kind === 'supplement'
         && dispatch.mode !== 'queue' && earlierQueue);
-      const effectiveTimeoutMs = dispatch.timeoutMs ?? record.task?.turnTimeoutMs ?? record.turnTimeoutMs;
-      const effectiveTimeoutMinutes = dispatch.timeoutMinutes ?? record.task?.turnTimeoutMinutes ?? record.turnTimeoutMinutes;
-      if (isHeadlessCli(target) && store.canStartQueuedWorker?.(record.agentId, dispatch.requestId, config.configFile) === false) {
+      const { turnTimeoutMs: effectiveTimeoutMs, turnTimeoutMinutes: effectiveTimeoutMinutes } =
+        turnTimeoutFields(record.task?.turnTimeoutMs != null || record.task?.turnTimeoutMinutes != null ? record.task : record,
+          { timeoutMs: dispatch.timeoutMs, timeoutMinutes: dispatch.timeoutMinutes }, config);
+      if (headless && store.canStartQueuedWorker?.(record.agentId, dispatch.requestId, config.configFile) === false) {
         Object.assign(dispatch, { state: 'queued', accepted: false, delivery: 'local-pending' });
         if (dispatch.kind === 'supplement') saveSupplementReceipt(dispatch.requestId, 'queued', null, dispatchReceipt(dispatch));
         saveDispatch(record);
         return;
       }
+      if (headless) {
+        // Mark the attempt so waiters know to look for execution evidence.
+        dispatch.admissionAttemptAt = now();
+        saveDispatch(record);
+      }
       const sent = await backend.deliver({ requestId: dispatch.requestId,
         message: dispatch.message, kind: dispatch.kind,
         priority: dispatch.priority ?? record.task?.priority ?? record.priority ?? 'normal',
-        ...(record.readOnlyScout === true ? { readOnly: true } : {}),
         ...(dispatch.restartFresh === true ? { restartFresh: true } : {}),
+        ...(dispatch.compactSwitchFrom ? { compactSwitchFrom: dispatch.compactSwitchFrom } : {}),
         writeBlockReason: reasonFor,
         allowStart,
         ...(startOnly ? { startOnly: true } : {}),
-        ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
-        ...(effectiveTimeoutMinutes !== undefined ? { timeoutMinutes: effectiveTimeoutMinutes } : {}),
+        timeoutMs: effectiveTimeoutMs, timeoutMinutes: effectiveTimeoutMinutes,
         mode: dispatch.mode === 'queue' ? 'queue' : 'steer',
         ...(dispatch.selectionExplicit === undefined ? {}
           : { selectionExplicit: dispatch.selectionExplicit === true }),
@@ -600,6 +666,7 @@ export function createScopedDispatch({
               : dispatch.kind === 'answer' ? 'answered'
                 : method === 'steer' ? 'current-turn' : 'new-turn';
       const accepted = sent.accepted === true || deliveryAccepted(delivery);
+      if (headless) rememberExecutionStart(dispatch, sent, accepted);
       const state = accepted ? 'running'
         : ['after-current', 'local-pending', 'answer-pending'].includes(delivery) ? 'queued'
           : delivery === 'blocked' ? 'blocked' : ['unknown', 'accepted-route-unknown'].includes(delivery) ? 'unknown'
@@ -780,7 +847,7 @@ export function createScopedDispatch({
     store.save(record);
     const created = await backend.create();
     if (created.sessionId !== record.sessionId || created.modelRequestsStarted !== 0) throw new Error(`${backend.labels?.host ?? targetOf(record)} did not confirm the requested empty subagent.`);
-    // A requested pin is applied at the first native turn, not during reservation.
+    // The first native turn applies the member selection.
     if (!record.modelPin) record.model = created.model;
     record.created = true; record.state = 'idle'; record.error = undefined; store.save(record);
   }
@@ -790,7 +857,6 @@ export function createScopedDispatch({
     const backend = await checkHost(record, { taskTree: true });
     const after = record.task.dispatches[0]?.afterSeq;
     const started = await backend.beginTask({
-      ...(record.readOnlyScout === true ? { readOnly: true } : {}),
       ...(Number.isSafeInteger(after) && after >= -1 ? { taskStartSeq: after } : {}) });
     if (started.treeProtocol !== TREE_PROTOCOL) throw treeProtocolError(hostLabel(record));
     if (started.reportProtocol !== REPORT_PROTOCOL) throw reportProtocolError(hostLabel(record));
@@ -817,7 +883,15 @@ export function createScopedDispatch({
   }
 
   async function recoverDispatch(record, dispatch, { allowResend = true } = {}) {
-    if (dispatch.accepted || dispatch.expired) return;
+    if (dispatch.expired) return;
+    const headless = isHeadlessCli(targetOf(record));
+    if (dispatch.accepted) {
+      if (headless && dispatch.admissionAttemptAt && !dispatch.admittedAt) {
+        const receipt = await (await backendFor(record)).receipt({ requestId: dispatch.requestId });
+        if (receipt) rememberExecutionStart(dispatch, receipt, receipt.status === 'accepted');
+      }
+      return;
+    }
     // Only a Codex answer may be recovered from a failed row left by an older
     // SQLite build; every other dispatch keeps the original recoverable states.
     const answer = dispatch.kind === 'answer' && targetOf(record) === 'codex-desktop';
@@ -840,6 +914,7 @@ export function createScopedDispatch({
       return;
     }
     dispatch.afterSeq = receipt.afterSeq ?? dispatch.afterSeq;
+    if (headless) rememberExecutionStart(dispatch, receipt, receipt.status === 'accepted');
     if (answer && (['unknown', 'sending'].includes(receipt.status)
         || (['waiting', 'retryable'].includes(receipt.status) && receipt.verifiedNotSent !== true))) {
       // The answer write may have landed; read-only recovery must never replay it.
@@ -930,6 +1005,7 @@ export function createScopedDispatch({
       const backend = await backendFor(record);
       const receipt = await backend.receipt({ requestId: dispatch.requestId });
       dispatch.afterSeq = receipt?.afterSeq ?? dispatch.afterSeq;
+      if (receipt && isHeadlessCli(targetOf(record))) rememberExecutionStart(dispatch, receipt, receipt.status === 'accepted');
       if (receipt?.status === 'accepted') {
         Object.assign(dispatch, { accepted: true, state: 'running', error: undefined,
           delivery: Object.hasOwn(receipt, 'delivery') ? receipt.delivery : 'accepted-route-unknown',
@@ -1022,7 +1098,7 @@ export function createScopedDispatch({
       const targetRecord = record.task?.taskId === task.taskId ? record : current;
       store.saveTaskKey(record.ownerId, record.agentId, item.requestId, task.taskId);
       const dispatch = await sendDispatch(targetRecord, item.message, 'supplement', [], item.requestId, view,
-        { model: item.selection, freezeModel: true, mode, ...(item.priority ? { priority: item.priority } : {}),
+        { model: item.selection, freezeModel: true, mode, timeout: item.timeout, timeoutMs: item.timeoutMs, ...(item.priority ? { priority: item.priority } : {}),
           ...(item.selectionExplicit === undefined ? {}
             : { selectionExplicit: item.selectionExplicit === true }) });
       const receipt = dispatchReceipt(dispatch);
@@ -1330,7 +1406,7 @@ export function createScopedDispatch({
     return Boolean(task.expired);
   }
 
-  async function urgentSend(record, owner, extra, { message, pin, priority, requestId = uid('request') }) {
+  async function urgentSend(record, owner, extra, { message, pin, priority, timeout, timeoutMs, requestId = uid('request') }) {
     const task = record.task;
     const caller = effectiveTrustedCaller(extra);
     const existingKey = store.taskKeyForRequest(record.ownerId, requestId);
@@ -1338,7 +1414,7 @@ export function createScopedDispatch({
     if (existing && (existing.agentId !== record.agentId || existing.taskId !== task.taskId)) throw dispatchRefused();
     const route = {
       direct: true, urgent: true, rootOwner: resolveTeamRootOwnerId(owner, extra), taskId: task.taskId, requestId,
-      text: message, priority, authorAgentId: owner.callerAgentId ?? null, ...(pin ? { model: pin } : {}),
+      text: message, priority, timeout, timeoutMs, authorAgentId: owner.callerAgentId ?? null, ...(pin ? { model: pin } : {}),
       ...(caller?.source === 'managed-cli' ? {
         authorAgentId: owner.callerAgentId, authorTaskId: caller.callerTaskId, authorRequestId: caller.callerRequestId,
       } : {}),
@@ -1357,6 +1433,7 @@ export function createScopedDispatch({
     return {
       ...dispatchReceipt(dispatch ?? {}), name: record.name, requestId, taskKey: key, mode: 'urgent', priority,
       state: current?.state ?? record.state, accepted: dispatch?.accepted === true,
+      ...(timeoutMs != null ? { timeoutMinutes: (dispatch?.timeoutMs ?? timeoutMs) / 60_000 } : {}),
       ...(mapping?.failureReason ? { error: { code: mapping.failureReason } } : {}),
       ...(current?.task?.preemption?.requestId === requestId ? { retrying: true, error: { code: 'preemption-unconfirmed' } } : {}),
     };

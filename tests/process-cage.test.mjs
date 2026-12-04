@@ -123,6 +123,7 @@ after(async () => {
 
 test('buildCodexCliArgs shields global futureaide MCP collision and injects reportConfig.env & callerEnv', () => {
   const args = buildCodexCliArgs({
+    mcpServers: [['futureaide', ['cli-callback-bridge.mjs']]],
     workspace: 'D:\\repo',
     turnDir: 'D:\\turns\\req-001',
     reportConfig: {
@@ -151,19 +152,23 @@ test('buildCodexCliArgs shields global futureaide MCP collision and injects repo
 
   // Explicit opt-out or serverName === 'futureaide' must not emit enabled=false.
   const optedOut = buildCodexCliArgs({
+    mcpServers: [['futureaide', ['cli-callback-bridge.mjs']]],
     workspace: 'D:\\repo',
     reportConfig: {
       serverName: 'futureaide_report',
       command: process.execPath,
+      args: ['cli-callback-bridge.mjs'],
       disableGlobalFutureaide: false,
     },
   });
   assert.ok(!optedOut.includes('mcp_servers.futureaide.enabled=false'));
 
   const sameName = buildCodexCliArgs({
+    mcpServers: [['futureaide', ['cli-callback-bridge.mjs']]],
     workspace: 'D:\\repo',
     reportConfig: {
       serverName: 'futureaide',
+      args: ['cli-callback-bridge.mjs'],
       command: process.execPath,
       disableGlobalFutureaide: true,
     },
@@ -374,7 +379,7 @@ test('Codex CLI Runner/Worker reaps broken-parent-chain grandchildren in ended, 
           assert.equal(dump.reportExtra, 'enabled-1');
           assert.equal(dump.httpProxy, proxy.proxyUrl);
           assert.ok(dump.noProxy.includes('127.0.0.1'));
-          assert.ok(dump.args.includes('mcp_servers.futureaide.enabled=false'));
+          assert.ok(dump.args.includes('mcp_servers.futureaide_report.enabled=true'));
 
           // Now simulate a stray orphan appearing AFTER state.json already reached 'ended':
           // cancelCodexTurn MUST still sweep and kill it instead of skipping terminal turns!

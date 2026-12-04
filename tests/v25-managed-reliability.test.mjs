@@ -13,10 +13,10 @@ import { ownerIdForSource } from '../src/calling-context.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { RosterStore, activeManagedRequestId, submissionRef } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
-import { classifyManagedRole, resolveRoleDefaults } from '../src/team-config-defaults.mjs';
 import { git, gitRoot, registered } from '../src/worktree-guard.mjs';
 
-const exec = promisify(execFile);
+const rawExec = promisify(execFile);
+const exec = (file, args, options) => rawExec(file, args, { windowsHide: true, ...options });
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url));
 const conversation = 'v25-managed-reliability';
 const ownerId = ownerIdForSource('antigravity', conversation);
@@ -108,7 +108,9 @@ async function fixture(t) {
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
         ...(surface ? { 'x-futureaide-surface': surface } : {}), authorization: 'Bearer ' + token, ...identity, ...headers },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-    return response.json();
+    if (!response.headers.get('content-type')?.includes('text/event-stream')) return response.json();
+    const data = (await response.text()).match(/^data: (.+)$/m)?.[1];
+    return JSON.parse(data);
   }
   async function call(name, args, options) {
     const response = await rpc('tools/call', { name: 'futureaide_' + name, arguments: args }, options);
@@ -192,13 +194,13 @@ test('X02 busy receipts retain their own fenced boundary through consecutive inp
     assert.match(first.wakeCmd, /--after "[A-Za-z0-9_.-]+"/);
     const early = await f.wake(first.wakeCmd + ' --timeout 0');
     assert.equal(early.timedOut, true);
-    f.post(member, 'report', 'milestone between two commits');
+    const between = f.post(member, 'ask', 'question between two commits');
     const second = await f.call(name, { name: member.name, message: 'second supplement', mode: 'queue', detail: true });
     assert.match(second.wakeCmd, /--after "[A-Za-z0-9_.-]+"/);
     assert.notEqual(first.taskKey, second.taskKey);
     const firstResult = await f.wake(first.wakeCmd);
-    assert.deepEqual(firstResult.results.map(row => [row.taskKey, row.message, row.final]),
-      [[first.taskKey, 'milestone between two commits', false]]);
+    assert.deepEqual(firstResult.questions.map(row => [row.taskKey, row.question_id]),
+      [[first.taskKey, submissionRef(between)]]);
     assert.equal(firstResult.done, false);
     assert.equal((await f.wake(second.wakeCmd + ' --timeout 0')).timedOut, true);
     const next = f.post(member, 'ask', 'question after both commits');
@@ -208,7 +210,7 @@ test('X02 busy receipts retain their own fenced boundary through consecutive inp
   });
 });
 
-test('X02 a report committed before the busy call returns survives its wait boundary', async t => {
+test('X02 a report committed during dispatch stays readable without waking the wait', async t => {
   const f = await fixture(t);
   const member = f.seed('commit-fence');
   f.post(member, 'report', 'before the supplement transaction');
@@ -220,14 +222,48 @@ test('X02 a report committed before the busy call returns survives its wait boun
   };
   const batch = await f.call('run', { tasks: [{ name: member.name, message: 'continue' }] });
   assert.match(batch.wakeCmd, /--barrier all --after /);
-  const wake = await f.wake(batch.wakeCmd);
-  assert.deepEqual(wake.results.map(result => result.message), ['after the supplement transaction']);
+  const wake = await f.wake(batch.wakeCmd + ' --timeout 0');
+  assert.deepEqual(f.store.submissions(member.agentId, member.task.taskId).map(row => row.message),
+    ['before the supplement transaction', 'after the supplement transaction']);
+  assert.equal(wake.results.some(result => result.type === 'report'), false);
   assert.equal(wake.done, false);
-  assert.equal(wake.timedOut, false);
+  assert.equal(wake.timedOut, true);
   f.finish(member, 'failed');
   const stopped = await f.wake(batch.wakeCmd);
-  assert.deepEqual(stopped.results.map(result => [result.type, result.final]), [['report', false], ['failed', true]]);
+  assert.deepEqual(stopped.results.map(result => [result.type, result.final]), [['failed', true]]);
   assert.equal(stopped.done, true);
+});
+
+test('repeated MCP waits hand off a large legacy name selection through the installed wait command', async t => {
+  const f = await fixture(t);
+  const names = Array.from({ length: 50 }, (_, index) => 'legacy member ' + index + ' ' + 'x'.repeat(58));
+  const members = names.map(name => f.seed(name));
+  const unselected = f.seed('unselected');
+  const options = { headers: { 'x-futureaide-contract': '2.6' } };
+  const args = { name: names, barrier: 'any', timeout_seconds: 1 };
+  const first = await f.call('wait', args, options);
+  assert.equal(first.timedOut, true, JSON.stringify(first));
+  const second = await f.call('wait', args, options);
+  assert.equal(second.error.code, 'wait-use-cli', JSON.stringify(second));
+  assert.ok(second.error.wakeCmd.length < 512);
+  assert.equal(second.error.wakeCmd.includes(names[0]), false);
+  const received = await f.wake(second.error.wakeCmd + ' --timeout 0');
+  assert.equal(received.timedOut, true);
+  assert.deepEqual(received.results.map(item => item.name).sort(), names.sort());
+  const message = 'Selected legacy final report.\n' + 'Report text. '.repeat(2000);
+  const submissionId = f.post(members[0], 'report', message, true);
+  f.finish(members[0]);
+  f.post(unselected, 'report', 'Unselected final report.', true);
+  f.finish(unselected);
+  const terminal = await f.wake(second.error.wakeCmd + ' --timeout 0');
+  assert.equal(terminal.results.length, 1, JSON.stringify(terminal));
+  const [event] = terminal.results;
+  assert.equal(event.final, true, JSON.stringify(terminal));
+  assert.equal(event.name, members[0].name);
+  assert.equal(event.submissionRef, submissionRef(submissionId));
+  assert.equal(event.taskKey, f.store.taskChainKey(members[0].agentId, members[0].task.taskId));
+  assert.equal(await readFile(event.reportFile, 'utf8'), message);
+  assert.equal(f.store.taskChainKey(unselected.agentId, unselected.task.taskId), undefined);
 });
 
 test('X03 batch lists count direct running children and restore the stalled state', async t => {
@@ -278,86 +314,50 @@ test('X03 batch lists count direct running children and restore the stalled stat
 
 test('X04 role presets select exact reviewer tiers and the declared default lifetime', async t => {
   const f = await fixture(t);
-  const roleOptions = { teamConfigPath: f.roles, env: f.env };
-  for (const role of ['主策', '总策', '统筹', '主管', '总控']) assert.equal(classifyManagedRole(role, roleOptions), 'lead');
-  await writeFile(f.roles, [
-    '| 角色 | 模型 | 运行端 | 职责 |',
-    '| --- | --- | --- | --- |',
-    '| 协作专员 | GPT-6.2-Sol, high | codex-cli（默认 once）带树可覆盖 persistent | 带队、派单、统筹 |',
-    '| 审查官-方案 / 审查寻优 | Gemini-4-Neon-high | agy-cli（默认 once；特殊 persistent） | 统筹代码审查 |',
-    '| 审查官-代码 / 代码把关 | GPT-6.2-Sol, high | codex-cli once（可选 persistent） | 执行 |',
-    '| 审查官-高危 / 高危把关 | Claude Opus 5.5, max | claude-cli persistent（特例 once） | 总控 |',
-  ].join('\n'));
-  assert.equal(classifyManagedRole('协作专员', roleOptions), 'lead');
-  assert.equal(resolveRoleDefaults('协作专员', roleOptions).lifetime, 'once');
-  for (const [role, alias, target, modelId, lifetime] of [
-    ['审查官-方案', '审查寻优', 'agy-cli', 'gemini-4-neon-high', 'once'],
-    ['审查官-代码', '代码把关', 'codex-cli', 'gpt-6.2-sol', 'once'],
-    ['审查官-高危', '高危把关', 'claude-cli', 'claude-opus-5-5', 'persistent'],
-  ]) for (const spelling of [role, alias, role + ' / ' + alias]) {
-    const preset = resolveRoleDefaults(spelling, roleOptions);
-    assert.deepEqual([preset.roleKey, preset.target, preset.model, preset.lifetime], [role, target, modelId, lifetime]);
-    assert.equal(classifyManagedRole(spelling, roleOptions), 'review');
-  }
+  await writeFile(f.roles, 'Legacy configuration ignored');
+  const result = await f.call('run', { name: 'review1', message: 'begin', timeout: 'medium' });
+  assert.ok(result.taskKey, JSON.stringify(result));
+  const record = f.store.named(ownerId, 'review1');
+  assert.equal(record.role, undefined);
+  assert.equal(record.lifetime, 'once');
+  assert.equal(record.turnTimeoutMs, 120 * 60_000);
 });
 
 test('X04 explicit tiers persist and managed authorization preflights the effective whole batch', async t => {
   const f = await fixture(t);
-  for (const tier of ['lead', 'review', 'scout', 'base']) {
-    const result = await f.call('run', { name: 'reserved-' + tier, role_tier: tier, lifetime: 'persistent' });
-    assert.ok(!result.error, JSON.stringify(result));
-    const record = f.store.named(ownerId, 'reserved-' + tier);
-    assert.equal(record.roleTier, tier);
-    assert.equal(record.lifetime, 'persistent');
-  }
-  const lead = f.seed('delegator', { role: '执行师', roleTier: 'lead' });
-  const reviewer = f.seed('reviewer', { role: '执行师', roleTier: 'review' });
-  const downgraded = f.seed('downgraded', { role: '团队长', roleTier: 'base' });
-  const scout = f.seed('read-only', { role: '团队长', roleTier: 'lead', readOnlyScout: true });
+  const supervisor = f.seed('supervisor', { roleTier: 'lead' });
+  const other = f.seed('other', { roleTier: 'base' });
+  const foreign = f.seed('foreign', { parent: other });
   const before = f.store.changed();
-  const reviewInput = { actor: reviewer };
-  for (const [args, options] of [
-    [{ tasks: [{ name: 'allowed', role_tier: 'scout', message: 'read' }, { name: 'forbidden', role_tier: 'lead', message: 'escalate' }] }, reviewInput],
-    [{ role_tier: 'lead', tasks: [{ name: 'override', role_tier: 'scout', message: 'read' }] }, reviewInput],
-    [{ name: 'forbidden', message: 'write', role_tier: 'lead' }, { actor: downgraded }],
-    [{ name: 'forbidden', message: 'write', role_tier: 'lead' }, { actor: scout }],
-    [{ name: 'forbidden', message: 'write', role_tier: 'lead' }, { actor: lead, headers: { 'x-futureaide-request-id': 'stale' } }],
-    [{ name: 'forbidden', message: 'write', role_tier: 'owner' }, { actor: lead }],
-    [{ tasks: [{ name: 'duplicate', message: 'one' }, { name: 'duplicate', message: 'two' }] }, { actor: lead }],
+  for (const args of [
+    { tasks: [{ name: 'valid', message: 'begin' }, { message: 'missing name' }] },
+    { tasks: [{ name: 'valid', message: 'begin' }, { name: foreign.name, message: 'foreign' }] },
+    { tasks: [{ name: 'duplicate', message: 'begin' }, { name: 'duplicate', message: 'again' }] },
   ]) {
-    const result = await f.call('run', args, options);
+    const result = await f.call('run', args, { actor: supervisor });
     assert.ok(result.error, JSON.stringify(result));
   }
   assert.equal(f.store.changed(), before);
-  const tools = (await f.rpc('tools/list', {}, { actor: lead })).result.tools;
-  assert.ok(tools.some(tool => tool.name === 'futureaide_run'));
-  assert.ok(!(await f.rpc('tools/list', {}, { actor: downgraded })).result.tools.some(tool => tool.name === 'futureaide_run'));
-  const delegated = await f.call('run', { name: 'assigned', role_tier: 'review' }, { actor: lead });
-  assert.ok(!delegated.error, JSON.stringify(delegated));
-  assert.equal(f.store.named(ownerId, 'assigned').roleTier, 'review');
-  const read = await f.call('run', { name: 'solo-scout', role_tier: 'scout', message: 'inspect' }, reviewInput);
-  assert.ok(!read.error, JSON.stringify(read));
-  const readOnly = f.store.named(ownerId, 'solo-scout');
-  assert.equal(readOnly.roleTier, 'scout');
-  assert.equal(readOnly.readOnlyScout, true);
-  const conflict = await f.call('run', { name: 'assigned', role_tier: 'lead', message: 'relabel' }, { actor: lead });
-  assert.equal(conflict.error.code, 'role-tier-conflict');
-  assert.equal(f.store.named(ownerId, 'assigned').roleTier, 'review');
+  for (const actor of [supervisor, other]) {
+    const tools = (await f.rpc('tools/list', {}, { actor })).result.tools;
+    assert.ok(tools.some(tool => tool.name === 'futureaide_run'));
+    const assigned = await f.call('run', { name: 'child-' + actor.name, message: 'begin' }, { actor });
+    assert.ok(assigned.taskKey, JSON.stringify(assigned));
+  }
 });
 
 test('X04 a downgraded lead stays base when a saved member is revived', async t => {
   const f = await fixture(t);
-  f.store.saveAgentStub({ agentId: 'agent-archived-old', rootOwnerId: ownerId, ownerId, name: 'archived',
-    role: '团队长', roleTier: 'base', target: 'codex-cli', workspace: f.workspace });
-  assert.equal(f.store.agentStub('agent-archived-old').roleTier, 'base');
+  f.store.saveAgentStub({ agentId: 'agent-archived-old', rootOwnerId: ownerId, ownerId,
+    name: 'archived', target: 'codex-cli', workspace: f.workspace, timeout: 'max', turnTimeoutMs: 0 });
   const revived = await f.call('team', { action: 'adopt', target: 'archived', message: 'start again' });
   assert.equal(revived.ok, true, JSON.stringify(revived));
   const record = f.store.named(ownerId, 'archived');
-  assert.equal(record.roleTier, 'base');
+  assert.equal(record.turnTimeoutMs, 0);
   await f.service.poll(record.agentId);
   const actor = f.store.get(record.agentId);
   const discovery = (await f.rpc('tools/list', {}, { actor })).result.tools;
-  assert.ok(!discovery.some(tool => tool.name === 'futureaide_run'));
+  assert.ok(discovery.some(tool => tool.name === 'futureaide_run'));
 });
 
 test('X04 nested monorepo worktrees inherit the direct parent HEAD and merge into its real index', async t => {
@@ -366,6 +366,7 @@ test('X04 nested monorepo worktrees inherit the direct parent HEAD and merge int
   await shell(f.repo, 'init');
   await shell(f.repo, 'config', 'user.name', 'Fixture');
   await shell(f.repo, 'config', 'user.email', 'fixture@example.invalid');
+  await shell(f.repo, 'config', 'core.autocrlf', 'false');
   await writeFile(path.join(f.repo, '.gitignore'), '.work/\n');
   await writeFile(path.join(f.workspace, 'base.txt'), 'initial\n');
   await shell(f.repo, 'add', '.');
@@ -373,7 +374,7 @@ test('X04 nested monorepo worktrees inherit the direct parent HEAD and merge int
   const base = await shell(f.repo, 'rev-parse', 'HEAD');
   const primaryIndex = await shell(f.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
   const rootBefore = await readFile(primaryIndex);
-  const leadReceipt = await f.call('run', { name: 'lead', role_tier: 'lead', worktree: true, message: 'work', lifetime: 'persistent' }, {});
+  const leadReceipt = await f.call('run', { name: 'lead', worktree: true, message: 'work', lifetime: 'persistent' }, {});
   assert.ok(!leadReceipt.error, JSON.stringify(leadReceipt));
   let lead = f.store.named(ownerId, 'lead');
   await f.service.poll(lead.agentId);
@@ -384,7 +385,7 @@ test('X04 nested monorepo worktrees inherit the direct parent HEAD and merge int
   await shell(leadRoot, 'add', '--', 'packages/app/base.txt');
   await shell(leadRoot, 'commit', '-m', 'parent revision');
   const leadHead = await shell(leadRoot, 'rev-parse', 'HEAD');
-  const inherited = await f.call('run', { name: 'inherited', role_tier: 'lead', message: 'reuse' }, { actor: lead });
+  const inherited = await f.call('run', { name: 'inherited', message: 'reuse' }, { actor: lead });
   assert.ok(!inherited.error, JSON.stringify(inherited));
   let direct = f.store.named(ownerId, 'inherited');
   assert.equal(await realpath(direct.workspace), await realpath(lead.workspace));

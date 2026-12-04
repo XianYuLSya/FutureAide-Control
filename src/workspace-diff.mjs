@@ -21,7 +21,7 @@ const statusArgs = workspace => ['--no-optional-locks', '-C', workspace, 'status
 const topLevelArgs = workspace => ['-C', workspace, 'rev-parse', '--show-toplevel'];
 
 const execGitStatus = (file, args, options) => new Promise((resolve, reject) => {
-  execFile(file, args, options, (error, stdout) => error ? reject(error) : resolve(stdout));
+  execFile(file, args, { windowsHide: true, ...options }, (error, stdout) => error ? reject(error) : resolve(stdout));
 });
 
 /**

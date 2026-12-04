@@ -1,3 +1,5 @@
+import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
+import { COMPACT_SWITCH_SERVER, COMPACT_SWITCH_TOOLS, managedCompactSwitchServer } from './compact-switch-managed.mjs';
 import { managedCliEnv, callableNames } from './managed-cli-policy.mjs';
 // Headless Claude Code turns for the FutureAide shared state machine.
 //
@@ -46,16 +48,22 @@ import { managedCliEnv, callableNames } from './managed-cli-policy.mjs';
 //   returned.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
-import { buildCliProxyEnv, checkProxyReachable, redactProxyCredentials, resolveCliRoute } from './cli-proxy.mjs';
+import { buildCliProxyEnv, checkProxyReachable, publicRouteSummary, redactProxyCredentials, resolveCliRoute } from './cli-proxy.mjs';
+import { cliLoginGuidance } from './control-errors.mjs';
 import { previousTurnActivity, quotaTurnError } from './codex-cli-runner.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
+import * as processCage from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
+import {
+  ANONYMOUS_WAIT_ID, addInFlightWait, clearInFlightWaits, isWaitInvocation, removeInFlightWait,
+} from './wait-invocation.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -69,7 +77,7 @@ async function defaultFindClaudeCli(options) {
 
 /** Effort levels `--effort` accepts; anything else is refused before a process starts. */
 export const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
-export const DEFAULT_TURN_TIMEOUT_MS = 25 * 60 * 1000;
+export const DEFAULT_TURN_TIMEOUT_MS = resolveTurnTimeoutMs();
 /** The MCP server whose two callback tools are the only ones pre-allowed. */
 export const DEFAULT_MCP_SERVER_NAME = 'futureaide';
 /** Callback tools pre-allowed non-interactively; nothing else is widened. */
@@ -162,17 +170,7 @@ function cliCommand(cli) {
   throw fail('invalid-cli', 'A Claude CLI path (or a {command, prefixArgs} stand-in) is required. Use probeClaudeCli() to resolve it.');
 }
 
-export function resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config } = {}) {
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) return Math.max(1, Math.round(timeoutMs));
-  if (Number.isFinite(timeoutMinutes) && timeoutMinutes > 0) return Math.max(1, Math.round(timeoutMinutes * 60 * 1000));
-  if (Number.isFinite(config?.turnTimeoutMs) && config.turnTimeoutMs > 0) {
-    return Math.max(1, Math.round(config.turnTimeoutMs));
-  }
-  if (Number.isFinite(config?.turnTimeoutMinutes) && config.turnTimeoutMinutes > 0) {
-    return Math.max(1, Math.round(config.turnTimeoutMinutes * 60 * 1000));
-  }
-  return DEFAULT_TURN_TIMEOUT_MS;
-}
+export { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 
 function toNonNegInt(value, fallback = 0) {
   const num = Number(value);
@@ -225,9 +223,9 @@ export const mcpToolName = (server, tool) => 'mcp__' + server + '__' + tool;
  * @param {string} server MCP server name from mcpConfig.
  * @returns {string[]} Exact allowedTools values.
  */
-export function allowedCallbackTools(server = DEFAULT_MCP_SERVER_NAME, role, roleOptions) {
+export function allowedCallbackTools(server = DEFAULT_MCP_SERVER_NAME) {
   const name = String(server || DEFAULT_MCP_SERVER_NAME);
-  return callableNames(role, roleOptions).map(tool => mcpToolName(name, tool));
+  return callableNames().map(tool => mcpToolName(name, tool));
 }
 
 /** The one MCP server name a config may declare, so no other server gets a say. */
@@ -281,10 +279,70 @@ export function claudeTurnArguments({ sessionId, resume = false, model, effort, 
 }
 
 /** Read a CLI's own model catalog without sending a user message. */
-export async function discoverClaudeModels({ cli, workspace, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+export async function discoverClaudeModels({
+  cli,
+  workspace,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  route,
+  config,
+  env = process.env,
+  resolveRoute,
+  checkProxy,
+  spawn: spawnImpl = spawn,
+} = {}) {
   const command = cliCommand(cli);
-  const child = spawn(command.command, [...command.prefixArgs, '-p', '--input-format', 'stream-json',
-    '--output-format', 'stream-json', '--verbose'], { cwd: workspace, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  let resolvedRoute;
+  if (route && typeof route === 'object') {
+    if (route.ok === false) {
+      throw fail(route.code || 'proxy-unavailable',
+        route.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
+        { route });
+    }
+    if (route.mode === 'proxy' && route.proxyUrl) {
+      const probe = await (checkProxy ?? checkProxyReachable)(route.proxyUrl);
+      if (!probe.ok) {
+        throw fail('proxy-unavailable',
+          `Claude CLI proxy ${redactProxyCredentials(route.proxyUrl)} is unreachable: ${redactProxyCredentials(probe.error)}`,
+          { route: { ...route, ok: false, proxyReachable: false } });
+      }
+      resolvedRoute = { ...route, ok: true, proxyReachable: true };
+    } else {
+      resolvedRoute = { ok: true, ...route };
+    }
+  } else {
+    const shouldResolveRoute = Boolean(
+      resolveRoute
+      || config !== undefined
+      || env?.FUTUREAIDE_CLAUDE_CLI_PROXY
+      || env?.FUTUREAIDE_CLAUDE_CLI_PROXY_PORT
+      || env?.FUTUREAIDE_CLI_PROXY,
+    );
+    if (shouldResolveRoute) {
+      resolvedRoute = await (resolveRoute ?? resolveCliRoute)({
+        target: 'claude-cli',
+        client: 'claude',
+        config: config ?? {},
+        env,
+        ...(config?.requireProxy === true ? { requireProxy: true } : {}),
+        ...(checkProxy ? { checkProxy } : {}),
+      });
+      if (!resolvedRoute.ok) {
+        throw fail(resolvedRoute.code || 'proxy-unavailable',
+          resolvedRoute.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
+          { route: resolvedRoute });
+      }
+    }
+  }
+  const childEnv = resolvedRoute?.mode === 'proxy' || resolvedRoute?.mode === 'direct'
+    ? buildCliProxyEnv(env, resolvedRoute)
+    : (env !== process.env ? env : undefined);
+  const child = spawnImpl(command.command, [...command.prefixArgs, '-p', '--input-format', 'stream-json',
+    '--output-format', 'stream-json', '--verbose'], {
+    cwd: workspace,
+    ...(childEnv ? { env: childEnv } : {}),
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
   const lines = createInterface({ input: child.stdout });
   const pending = new Map();
   let seq = 0;
@@ -326,7 +384,9 @@ export function claudeCatalog(catalog, settings) {
       reasoning: Array.isArray(row.supportedEffortLevels) ? { efforts: row.supportedEffortLevels.map(id => ({ id })) }
         : row.supportsEffort === false ? { efforts: [] } : {},
       effortCapabilityKnown: Array.isArray(row.supportedEffortLevels) || row.supportsEffort === false }));
-  return { default: { provider: 'claude-cli', model: settings.applied.model,
+  const defaultModelExplicit = Boolean(process.env.ANTHROPIC_MODEL)
+    || (Array.isArray(settings.sources) && settings.sources.some(source => typeof source?.settings?.model === 'string'));
+  return { defaultModelExplicit, default: { provider: 'claude-cli', model: settings.applied.model,
     ...(settings.applied.effort ? { reasoningEffort: settings.applied.effort } : {}) },
   routableProviders: ['claude-cli'], groups: [{ id: 'claude-cli', models: entries }] };
 }
@@ -413,6 +473,7 @@ export function authMethodKind(method) {
  */
 export async function probeClaudeCli({
   explicit,
+  cliPath,
   config,
   env = process.env,
   findCli = defaultFindClaudeCli,
@@ -428,7 +489,13 @@ export async function probeClaudeCli({
     || (findCli === defaultFindClaudeCli && exec === undefined),
   );
   const route = shouldResolveRoute
-    ? await (resolveRoute ?? resolveCliRoute)({ target: 'claude-cli', client: 'claude', config: config ?? {}, env })
+    ? await (resolveRoute ?? resolveCliRoute)({
+      target: 'claude-cli',
+      client: 'claude',
+      config: config ?? {},
+      env,
+      ...(config?.requireProxy === true ? { requireProxy: true } : {}),
+    })
     : { ok: true, source: 'inherit', mode: 'inherit', proxyUrl: null, port: null };
   if (!route.ok) {
     throw fail(route.code || 'proxy-unavailable',
@@ -436,7 +503,7 @@ export async function probeClaudeCli({
       { route });
   }
   const childEnv = route.mode === 'proxy' || route.mode === 'direct' ? buildCliProxyEnv(env, route) : env;
-  const cli = await findCli({ explicit, env: childEnv });
+  const cli = await findCli({ explicit: explicit ?? cliPath ?? config?.claudeCliPath, env: childEnv });
   if (!cli) {
     throw fail('claude-cli-not-found', 'The Claude Code CLI was not found: put claude on PATH, install Claude Code, or pass an explicit path. Nothing was started.');
   }
@@ -446,7 +513,8 @@ export async function probeClaudeCli({
     throw fail('claude-cli-probe-failed', '`claude auth status` did not return JSON, so this CLI cannot be used. Nothing was started.');
   }
   if (status.loggedIn !== true) {
-    throw fail('claude-cli-auth-required', 'The Claude Code CLI is installed but not signed in (`claude auth status` reports loggedIn=false). Sign in with the CLI, then dispatch again. Nothing was started.');
+    throw fail('claude-cli-auth-required', 'The Claude Code CLI is not signed in. '
+      + cliLoginGuidance('claude-cli'), { route: publicRouteSummary(route) });
   }
   if (auth.code !== 0) throw fail('claude-cli-probe-failed',
     `claude auth status exited with code ${auth.code}; login could not be verified.`);
@@ -454,7 +522,7 @@ export async function probeClaudeCli({
   if (kind !== 'oauth') {
     throw fail('claude-cli-auth-unsupported', 'This managed Claude turn has to use the subscription the CLI signed in to itself, '
       + 'but `claude auth status` reports authMethod ' + JSON.stringify(status.authMethod ?? null)
-      + ', which is not that sign-in. Sign the CLI in with its own OAuth login and dispatch again. Nothing was started.');
+      + ', which is not that sign-in. ' + cliLoginGuidance('claude-cli'), { route: publicRouteSummary(route) });
   }
   const help = await runCli(cli, ['--help'], { exec, ...(childEnv !== process.env ? { env: childEnv } : {}) });
   if (help.code !== 0 || !help.stdout.trim()) {
@@ -492,9 +560,10 @@ export async function probeClaudeCli({
 export function createClaudeTurnState({ requestId, sessionId, workspace, message, mcpRequired } = {}) {
   const time = new Date().toISOString();
   const state = {
-    version: 1, requestId: requestId ?? null, sessionId: sessionId ?? null, cliSessionId: null,
+    version: 2, requestId: requestId ?? null, sessionId: sessionId ?? null, cliSessionId: null,
     workspace: workspace ?? null, state: 'running', phase: 'starting',
-    startedAt: time, updatedAt: time, heartbeatAt: time, lastEventAt: time, lastStep: null, endedAt: null,
+    startedAt: time, updatedAt: time, heartbeatAt: time, lastEventAt: time, lastStep: null,
+    waitingInFlight: false, inFlightWaits: [], endedAt: null,
     model: null, permissionMode: null, sessionStarted: false,
     messages: [], messagesDropped: 0,
     warnings: [], mcp: { required: mcpRequired ?? null, servers: [], errors: [] },
@@ -621,6 +690,15 @@ function applyMcpWarnings(state, servers, errors) {
   }
 }
 
+function isClaudeWaitToolUse(part) {
+  const name = String(part?.name ?? '').trim();
+  if (!name) return false;
+  if (/^(?:bash|shell)$/i.test(name)) {
+    return isWaitInvocation({ command: part?.input?.command });
+  }
+  return isWaitInvocation({ tool: name, input: part?.input });
+}
+
 function applyAssistantEvent(state, value) {
   const content = Array.isArray(value.message?.content) ? value.message.content : [];
   const raw = content.filter(part => part?.type === 'text' && typeof part.text === 'string')
@@ -629,9 +707,18 @@ function applyAssistantEvent(state, value) {
   if (rawToolUses.length) {
     const latestTool = rawToolUses.at(-1);
     state.lastActivity = state.lastStep = describeClaudeToolStep(latestTool.name, latestTool.input);
+    for (const part of rawToolUses) {
+      if (isClaudeWaitToolUse(part)) {
+        addInFlightWait(state, part.id ? String(part.id) : ANONYMOUS_WAIT_ID);
+      } else if (!part.id) {
+        removeInFlightWait(state, ANONYMOUS_WAIT_ID);
+      }
+    }
   } else if (raw.trim()) {
+    removeInFlightWait(state, ANONYMOUS_WAIT_ID);
     state.lastActivity = state.lastStep = '输出回复中';
   } else if (content.some(part => part?.type === 'thinking')) {
+    removeInFlightWait(state, ANONYMOUS_WAIT_ID);
     state.lastActivity = state.lastStep = '思考推理中';
   }
   if (value.message?.usage && typeof value.message.usage === 'object') {
@@ -657,6 +744,8 @@ function applyUserEvent(state, value) {
       const isError = part.is_error === true;
       const denied = isError && PERMISSION_DENIED_TEXT.test(raw);
       const toolUseId = typeof part.tool_use_id === 'string' ? part.tool_use_id : undefined;
+      if (toolUseId) removeInFlightWait(state, toolUseId);
+      else removeInFlightWait(state, ANONYMOUS_WAIT_ID);
       if (denied) {
         // The tool name lives on the assistant message that requested it; a denial is
         // recorded by name so the caller can see which call was refused.
@@ -688,6 +777,7 @@ function applyResultEvent(state, value) {
   const isError = value.is_error === true || Boolean(subtype && subtype !== 'success');
   if (!isError && (subtype !== 'success' || value.is_error !== false || typeof value.result !== 'string')) return false;
 
+  clearInFlightWaits(state);
   state.resultSeen = true;
   state.resultSubtype = subtype;
   state.resultIsError = isError;
@@ -742,16 +832,28 @@ export function applyClaudeLine(state, line) {
   state.updatedAt = new Date().toISOString();
   state.lastEventAt = state.updatedAt;
   if (value.type === 'system') { applySystemEvent(state, value); return { kind: 'system' }; }
+  const businessSession = state.cliSessionId ?? state.sessionId;
   if (value.type === 'user' && state.businessSubmitted === true && state.inputUuid
-      && value.uuid === state.inputUuid && value.session_id === state.sessionId) state.businessAccepted = true;
+      && value.uuid === state.inputUuid && value.session_id === businessSession) state.businessAccepted = true;
   if (value.type === 'assistant') {
     const error = value.error ?? value.message?.error;
-    if (error) state.failureQuota ??= quotaTurnError(error?.code ?? error);
+    if (error) {
+      clearInFlightWaits(state);
+      state.failureQuota ??= quotaTurnError(error?.code ?? error);
+    }
     if (!error) applyAssistantEvent(state, value);
     return { kind: 'assistant' };
   }
   if (value.type === 'user') { applyUserEvent(state, value); return { kind: 'user' }; }
-  if (value.type === 'result' && applyResultEvent(state, value)) return { kind: 'result' };
+  if (value.type === 'result' && state.businessSubmitted === true
+      && value.session_id !== businessSession && (value.session_id || value.subtype === 'success')) {
+    return { kind: 'other' };
+  }
+  if (value.type === 'result' && applyResultEvent(state, value)) {
+    if (!state.resultIsError && state.businessSubmitted === true && state.inputUuid
+        && value.session_id === businessSession) state.businessResultSeen = true;
+    return { kind: 'result' };
+  }
   return { kind: 'other' };
 }
 
@@ -889,9 +991,10 @@ export function startClaudeTurn(input = {}, deps = {}) {
 async function startClaudeTurnWithSlot(input, deps) {
   const {
     directory, cli, workspace, sessionId, resume = false, message, model, effort,
-    mcpConfig, name, role, requestId: originalRequestId, callerEnv, reportConfig, route: explicitRoute, config,
-    timeoutMs, timeoutMinutes,
+    mcpConfig, name, requestId: originalRequestId, callerEnv, reportConfig, route: inputRoute, config, compactSwitchFrom,
+    timeout, timeoutMs, timeoutMinutes,
   } = input;
+  const explicitRoute = inputRoute ?? deps?.route;
   if (typeof directory !== 'string' || !directory.trim() || !path.isAbsolute(directory)) {
     throw fail('invalid-directory', 'directory must be an absolute per-request path; the caller owns one private directory per request.');
   }
@@ -934,6 +1037,7 @@ async function startClaudeTurnWithSlot(input, deps) {
       client: 'claude',
       config: config ?? {},
       env: baseEnv,
+      ...(config?.requireProxy === true ? { requireProxy: true } : {}),
       ...(deps.checkProxy ? { checkProxy: deps.checkProxy } : {}),
     });
     if (!resolvedRoute.ok) {
@@ -989,6 +1093,7 @@ async function startClaudeTurnWithSlot(input, deps) {
   const mcpFile = serverName === undefined ? undefined : path.join(directory, CLAUDE_TURN_FILES.mcp);
   const resolvedCallerEnv = callerEnv ?? mcpConfig?.callerEnv ?? reportConfig?.callerEnv ?? null;
   const resolvedReportConfig = reportConfig ?? null;
+  const compactSwitch = serverName && managedCompactSwitchServer(config, resolvedCallerEnv, directory, baseEnv);
   const state = createClaudeTurnState({ requestId, sessionId, workspace, message, mcpRequired: serverName });
   let turn;
   try {
@@ -1016,24 +1121,25 @@ async function startClaudeTurnWithSlot(input, deps) {
           },
         };
       }
+      if (compactSwitch) mcpDocument = {
+        ...mcpDocument,
+        mcpServers: { ...mcpDocument.mcpServers, [COMPACT_SWITCH_SERVER]: { type: 'stdio', ...compactSwitch } },
+      };
       await writeFile(mcpFile, JSON.stringify(mcpDocument, null, 2) + '\n', { encoding: 'utf8' });
     }
     await writeFile(path.join(directory, CLAUDE_TURN_FILES.prompt), message, { encoding: 'utf8' });
     turn = {
       version: 1, requestId, sessionId, resume: resume === true, workspace, name: nameValue ?? null,
+      ...(compactSwitchFrom ? { compactSwitchFrom } : {}),
       command: command.command, prefixArgs: command.prefixArgs,
       args: claudeTurnArguments({
         sessionId, resume: resume === true, model: modelValue, effort: effortValue,
         systemPrompt: claudeSystemPrompt({ serverName, name: nameValue }),
-        mcpFile, allowedTools: mcpFile ? allowedCallbackTools(serverName, {
-          callerRole: role, callerRoleTier: resolvedCallerEnv?.FUTUREAIDE_CALLER_ROLE_TIER,
-        }, {
-          teamConfigPath: config?.teamConfigPath, env: { ...process.env, ...resolvedCallerEnv },
-        }) : undefined,
+        mcpFile, allowedTools: mcpFile ? [...allowedCallbackTools(serverName), ...(compactSwitch ? COMPACT_SWITCH_TOOLS.map(tool => mcpToolName(COMPACT_SWITCH_SERVER, tool)) : [])] : undefined,
         name: nameValue,
       }),
       selectedModel: modelValue ?? null, selectedEffort: effortValue ?? null,
-      timeoutMs: resolveTurnTimeoutMs({ timeoutMs, timeoutMinutes, config }),
+      timeoutMs: resolveTurnTimeoutMs({ timeout, timeoutMs, timeoutMinutes, config }),
       stagedControl: input.stagedControl === true,
       inputUuid: input.stagedControl === true ? randomUUID() : null,
       mcpServer: serverName ?? null,
@@ -1123,7 +1229,8 @@ async function readTurnState(directory, turn, { checkTerminal = false } = {}) {
     if (terminal) return terminal;
     throw error;
   }
-  if (state && (!turn || !Object.hasOwn(turn, 'requestId') || state.requestId !== turn.requestId)) {
+  if (state && (!turn || !Object.hasOwn(turn, 'requestId') || state.requestId !== turn.requestId
+      || (turn.sessionId && state.sessionId !== turn.sessionId))) {
     return readTerminalSnapshot(directory, turn);
   }
   if (checkTerminal && !TERMINAL_STATES.includes(state?.state)) {
@@ -1137,6 +1244,25 @@ async function workerLostError(directory, message) {
   const diagnostic = stderr.split(/\r?\n/).find(line => line.startsWith(CLAUDE_WORKER_ERROR_PREFIX))
     ?.slice(CLAUDE_WORKER_ERROR_PREFIX.length, CLAUDE_WORKER_ERROR_PREFIX.length + 400);
   return { code: 'claude-turn-worker-lost', message: diagnostic ? message + ' Worker error: ' + diagnostic : message };
+}
+
+async function legacyBusinessResult(directory, sessionId) {
+  const input = createReadStream(path.join(directory, CLAUDE_TURN_FILES.stdout));
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      let value;
+      try { value = JSON.parse(line); } catch { continue; }
+      if (value?.type === 'result' && value.subtype === 'success' && value.is_error === false
+          && typeof value.result === 'string' && value.session_id === sessionId) return true;
+    }
+  } catch {
+    // An unreadable legacy log cannot establish input acceptance.
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+  return false;
 }
 
 /**
@@ -1161,8 +1287,9 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
       sessionId: turn.sessionId ?? null, cliSessionId: null, model: null, usage: null, messages: [], sessionStarted: false,
       ...(alive ? {} : { error: await workerLostError(directory,
         'The detached Claude worker is gone and never wrote a state file. Nothing can be recovered from this turn.') }),
-      workerPid: turn.workerPid ?? null, lastStep: null, lastEventAt: turn.startedAt ?? null,
+      workerPid: turn.workerPid ?? null, waitingInFlight: false, lastStep: null, lastEventAt: turn.startedAt ?? null,
       startedAt: turn.startedAt ?? null, endedAt: null,
+      ...(alive ? { executionPending: true } : {}),
     };
   }
   const marker = await readJson(path.join(directory, CLAUDE_TURN_FILES.cancel));
@@ -1174,10 +1301,10 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
   const workerAlive = workerPid !== null && live.get(workerPid) === true;
   const heartbeat = Date.parse(state.heartbeatAt ?? state.updatedAt ?? state.startedAt ?? '');
   const fresh = Number.isFinite(heartbeat) && Date.now() - heartbeat <= LOST_HEARTBEAT_MS;
-  // The worker writes its final state and then exits, so a state read just before that
-  // write can meet pids that are already gone. Only a read taken after they died may call
-  // the turn lost; otherwise a finished turn would be reported failed.
-  if ((!workerAlive || !fresh) && !TERMINAL_STATES.includes(state.state)) {
+  // The worker may publish the final state between the first read and the PID
+  // checks. After an exit, check both snapshots before classifying the turn.
+  const claudeExited = claudePid !== null && live.get(claudePid) === false;
+  if ((!workerAlive || claudeExited || !fresh) && !TERMINAL_STATES.includes(state.state)) {
     const latest = await readTurnState(directory, turn, { checkTerminal: true });
     if (TERMINAL_STATES.includes(latest?.state)) state = latest;
   }
@@ -1209,6 +1336,22 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
         'The detached Claude worker stopped updating this turn for longer than the heartbeat window, so it is treated as gone.');
     }
   }
+  // The dedicated stream carries one business input. A session-matched success
+  // proves it ran even if Claude omitted the replay of that input. Keep the
+  // outcome separate from the parent callback, which the monitor settles.
+  const staged = turn?.stagedControl === true;
+  const matchingInput = staged && reported === 'ended' && state.businessSubmitted === true
+    && typeof state.inputUuid === 'string' && state.inputUuid === turn.inputUuid;
+  const businessSession = state.cliSessionId ?? state.sessionId;
+  const legacySessionChanged = state.version === 1 && businessSession !== state.sessionId;
+  const businessAccepted = (!legacySessionChanged && state.businessAccepted === true) || (matchingInput && (
+    (!legacySessionChanged && state.businessResultSeen === true)
+    || (state.version === 1 && (legacySessionChanged || state.businessResultSeen === undefined)
+      && await legacyBusinessResult(directory, businessSession))));
+  if (staged && reported === 'ended' && !businessAccepted) {
+    reported = 'failed';
+    error = { code: 'claude-input-unconfirmed', message: 'Claude exited without confirming the submitted task input.' };
+  }
   return {
     directory,
     state: reported,
@@ -1221,7 +1364,7 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
     ...(state.capabilities ? { capabilities: state.capabilities } : {}),
     ...(state.applied ? { applied: state.applied } : {}),
     ...(state.effortAdjustment ? { effortAdjustment: state.effortAdjustment } : {}),
-    businessAccepted: state.businessAccepted === true,
+    businessAccepted,
     ...(state.businessAccepted === true && state.inputUuid ? { inputUuid: state.inputUuid } : {}),
     messages: state.messages ?? [],
     ...(error ? { error } : {}),
@@ -1237,10 +1380,13 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
     usage: state.usage ?? null,
     resultText: state.resultText ?? null,
     phase: state.phase ?? null,
+    waitingInFlight: reported === 'running' && state.waitingInFlight === true,
     lastStep: state.lastStep ?? null,
     lastActivity: state.lastActivity ?? previousTurnActivity(state.lastStep),
     lastEventAt: state.lastEventAt ?? state.updatedAt ?? state.startedAt ?? turn?.startedAt ?? null,
     startedAt: state.startedAt ?? null,
+    executionStartedAt: state.executionStartedAt ?? null,
+    ...(reported === 'running' && state.phase === 'starting' ? { executionPending: true } : {}),
     endedAt: state.endedAt ?? null,
     exitCode: state.exitCode ?? null,
     messagesDropped: state.messagesDropped ?? 0,
@@ -1271,7 +1417,7 @@ export async function stopClaudeTree(pid) {
 const IDENTITY_TIMEOUT_MS = 20000;
 
 /**
- * Identity of each pid that is still there, read one by one: `{ text, ok }`, where `ok` says the
+ * Identity of each pid that is still there: `{ text, creationDate, ok }`, where `ok` says the
  * identity request itself could be answered and `text` is the command line (null when the
  * process is already gone). Node has no pid→command-line read on Windows, and CIM is where this
  * project already reads process identity; every pid is answered by one call because the whole
@@ -1297,7 +1443,7 @@ async function readCommandLines(pids) {
     '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
     '$ErrorActionPreference = "SilentlyContinue"',
     ...ids.map(pid =>
-      `$process = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($process) { "${pid}" + [char]9 + $process.CommandLine }`),
+      `$process = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($process) { $dt = if ($process.CreationDate) { $process.CreationDate.ToUniversalTime().ToString("o") } else { "" }; "${pid}" + [char]9 + $dt + [char]9 + $process.CommandLine }`),
   ].join('\n');
   try {
     const { stdout } = await execFileAsync('powershell.exe',
@@ -1305,10 +1451,13 @@ async function readCommandLines(pids) {
       { encoding: 'utf8', windowsHide: true, timeout: IDENTITY_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
     for (const pid of ids) lines.set(pid, { text: null, ok: true });
     for (const line of String(stdout ?? '').split(/\r?\n/)) {
-      const tab = line.indexOf('\t');
-      if (tab <= 0) continue;
-      const pid = Number.parseInt(line.slice(0, tab), 10);
-      if (Number.isSafeInteger(pid) && lines.has(pid)) lines.set(pid, { text: line.slice(tab + 1).trim(), ok: true });
+      const firstTab = line.indexOf('\t');
+      const secondTab = line.indexOf('\t', firstTab + 1);
+      if (firstTab <= 0 || secondTab < 0) continue;
+      const pid = Number.parseInt(line.slice(0, firstTab), 10);
+      if (!lines.has(pid)) continue;
+      const creationDate = line.slice(firstTab + 1, secondTab).trim() || null;
+      lines.set(pid, { text: line.slice(secondTab + 1).trim(), creationDate, ok: true });
     }
   } catch {
     // An answer that never came proves nothing, so every pid stays unknown rather than trusted.
@@ -1351,7 +1500,15 @@ async function markCancelled(directory, state) {
  * @param {object} [deps] Test seams: isAlive, killTree, commandLines (pid → {text, ok}).
  * @returns {Promise<{cancelled: boolean, stopped: boolean, state: string, pids: object, remaining: number[], note?: string}>}
  */
-export async function cancelClaudeTurn(directory, { expectedRequestId, isAlive = processAlive, killTree = stopClaudeTree,
+export async function cancelClaudeTurn(directory, options = {}) {
+  try { return await stopClaudeTurn(directory, options); }
+  catch (error) {
+    if (error.code !== 'turn-cage-unverified' || options.expectedRequestId !== undefined) throw error;
+    return { ok: false, cancelled: false, stopped: false, cleanupPending: true, state: 'running', note: error.message };
+  }
+}
+
+async function stopClaudeTurn(directory, { expectedRequestId, isAlive = processAlive, killTree = stopClaudeTree,
   killCage = killTree === stopClaudeTree ? killProcessCage : async () => ({ ok: true, killed: [] }),
   commandLines = readCommandLines } = {}) {
   const turn = await readJson(path.join(directory, CLAUDE_TURN_FILES.turn));
@@ -1359,10 +1516,12 @@ export async function cancelClaudeTurn(directory, { expectedRequestId, isAlive =
     return { ok: false, stopped: false, note: 'The original turn request does not match.' };
   }
   // A native session survives multiple turns. Scope preemption to this request.
-  const stopCage = async options => {
-    const result = await killCage(expectedRequestId === undefined ? options : { ...options, sessionId: undefined });
-    if (expectedRequestId !== undefined && result?.ok === false) {
-      throw fail('preempt-cage-still-running', 'The original process cage could not be reaped.');
+  const stopCage = async () => {
+    const result = await killCage({ pids: [], turnDir: directory, runId: requestId,
+      sessionId: expectedRequestId === undefined ? sessionId : undefined });
+    if (result?.ok !== true) {
+      throw fail(expectedRequestId === undefined ? 'turn-cage-unverified' : 'preempt-cage-still-running',
+        'The original process cage could not be reaped.');
     }
     return result;
   };
@@ -1374,106 +1533,146 @@ export async function cancelClaudeTurn(directory, { expectedRequestId, isAlive =
       note: 'No Claude turn is recorded in this directory, so there is nothing to stop.' };
   }
   const recorded = [...new Set([pids.worker, pids.claude].filter(pid => Number.isSafeInteger(pid) && pid > 0))];
-  const alive = () => recorded.filter(pid => isAlive(pid));
+  const exited = new Set();
+  const reused = [];
+  const markReused = pid => { if (!reused.includes(pid)) reused.push(pid); };
+  const isStillActive = pid => {
+    if (reused.includes(pid)) return false;
+    if (!isAlive(pid)) {
+      exited.add(pid);
+      return false;
+    }
+    if (!exited.has(pid)) return true;
+    markReused(pid);
+    return false;
+  };
   const requestedAt = new Date().toISOString();
   const requestId = state?.requestId ?? turn?.requestId ?? null;
   const sessionId = state?.sessionId ?? turn?.sessionId ?? null;
   const markers = { directory, sessionId: expectedRequestId === undefined ? sessionId : undefined, requestId };
+  const sameCreationDate = (a, b) => !(a?.creationDate && b?.creationDate && a.creationDate !== b.creationDate);
+  const killOwnedTrees = async (ours, initialIdentities) => {
+    for (const [index, pid] of ours.entries()) {
+      if (!isStillActive(pid)) continue;
+      let identity = index === 0 ? initialIdentities.get(pid) : undefined;
+      if (index > 0) {
+        // Killing an earlier tree can free this pid before the next kill.
+        try { identity = (await commandLines([pid]))?.get?.(pid); } catch { /* leave to the cage sweep */ }
+        if (!isStillActive(pid) || !identity?.ok || !identity.text) continue;
+        if (!ownsRequest(identity.text, markers) || !sameCreationDate(initialIdentities?.get?.(pid), identity)) {
+          markReused(pid);
+          continue;
+        }
+      }
+      if (killTree === stopClaudeTree && typeof processCage.killVerifiedProcessTree === 'function') {
+        const result = await processCage.killVerifiedProcessTree(pid, { creationDate: identity?.creationDate,
+          turnDir: directory, runId: requestId, sessionId: expectedRequestId === undefined ? sessionId : undefined });
+        if (result?.reused === true) markReused(pid);
+        if (result?.exited === true) exited.add(pid);
+      } else {
+        await killTree(pid);
+      }
+      isStillActive(pid);
+    }
+  };
+  const waitForStop = async (waitFor, initialIdentities) => {
+    const deadline = Date.now() + CANCEL_CONFIRM_MS;
+    let remaining = recorded.filter(isStillActive);
+    while (remaining.some(pid => waitFor.includes(pid)) && Date.now() < deadline) {
+      await delay(100);
+      remaining = recorded.filter(isStillActive);
+    }
+    const toRecheck = remaining.filter(pid => waitFor.includes(pid));
+    if (!toRecheck.length) return remaining;
+
+    let identities;
+    try { identities = await commandLines(toRecheck); } catch { /* ownership remains unknown */ }
+    for (const pid of toRecheck) {
+      const identity = identities?.get?.(pid);
+      if (identity?.ok && identity.text
+        && (!ownsRequest(identity.text, markers) || !sameCreationDate(initialIdentities?.get?.(pid), identity))) {
+        markReused(pid);
+      }
+    }
+    return recorded.filter(isStillActive);
+  };
 
   if (TERMINAL_STATES.includes(state?.state)) {
-    const surviving = alive();
+    const surviving = recorded.filter(isStillActive);
+    const ours = [];
+    let lines;
     if (surviving.length) {
-      const lines = await commandLines(surviving);
-      const ours = [];
-      const reused = [];
+      try { lines = await commandLines(surviving); } catch { /* ownership remains unknown */ }
       for (const pid of surviving) {
         const identity = lines?.get?.(pid) ?? { text: null, ok: false };
         if (!identity.ok || !identity.text) continue;
         if (ownsRequest(identity.text, markers)) ours.push(pid);
-        else reused.push(pid);
+        else markReused(pid);
       }
-      if (ours.length) {
-        for (const pid of ours) await killTree(pid);
-        await stopCage({ pids: ours, turnDir: directory, runId: requestId, sessionId });
-        const deadline = Date.now() + CANCEL_CONFIRM_MS;
-        let stillOurs = ours.filter(pid => isAlive(pid));
-        while (stillOurs.length && Date.now() < deadline) {
-          await delay(100);
-          stillOurs = ours.filter(pid => isAlive(pid));
-        }
-        if (stillOurs.length) {
-          return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining: stillOurs,
-            note: 'Still running and not confirmed stopped: ' + stillOurs.join(', ') + '.' };
-        }
-        return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [] };
-      }
-      const swept = await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
-      const stillSurviving = surviving.filter(pid => isAlive(pid) && !reused.includes(pid));
-      if (stillSurviving.length) {
-        return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining: stillSurviving,
-          note: 'This turn already reached a terminal state; its recorded processes are alive but are never killed by pid again. Retry with a fresh request.' };
-      }
-      return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [],
-        ...(state.state === 'cancelled' || swept.killed?.length ? {} : { note: 'This turn already ended; nothing was killed.' }) };
+      await killOwnedTrees(ours, lines);
     }
-    const swept = await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+    const swept = await stopCage();
+    const remaining = await waitForStop(ours, lines);
+    const stillOurs = remaining.filter(pid => ours.includes(pid));
+    if (stillOurs.length) {
+      return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining: stillOurs,
+        note: 'Still running and not confirmed stopped: ' + stillOurs.join(', ') + '.' };
+    }
+    if (remaining.length) {
+      return { ok: false, cancelled: false, stopped: false, state: state.state, pids, remaining,
+        note: 'This turn already reached a terminal state; its recorded processes are alive but are never killed by pid again. Retry with a fresh request.' };
+    }
     return { ok: true, cancelled: state.state === 'cancelled', stopped: true, state: state.state, pids, remaining: [],
-      ...(state.state === 'cancelled' || swept.killed?.length ? {} : { note: 'This turn already ended; nothing was killed.' }) };
+      ...(surviving.length || reused.length ? { reusedPids: reused } : {}),
+      ...(state.state === 'cancelled' || ours.length || swept.killed?.length ? {} : { note: 'This turn already ended; nothing was killed.' }) };
   }
 
   if (!recorded.length) {
     // The claim exists but the worker never recorded a pid: it may be starting right now.
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+    await stopCage();
     return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining: [],
       note: 'The worker has not recorded any process yet, so nothing can be confirmed stopped. Retry cancel shortly.' };
   }
 
   await writeJsonFile(directory, CLAUDE_TURN_FILES.cancel, { requestId, requestedAt, stopped: null, pids });
-  const targets = alive();
+  const targets = recorded.filter(isStillActive);
   if (!targets.length) {
     // Every recorded process is already gone: sweep any broken-chain orphans, then record stopped.
-    await stopCage({ pids: [], turnDir: directory, runId: requestId, sessionId });
+    await stopCage();
+    for (const pid of recorded) isStillActive(pid);
     const latest = await readTurnState(directory, turn, { checkTerminal: true });
     const current = TERMINAL_STATES.includes(latest?.state) ? latest.state : 'cancelled';
     if (!TERMINAL_STATES.includes(latest?.state)) await markCancelled(directory, latest ?? state ?? createClaudeTurnState({ requestId, sessionId, workspace: turn?.workspace }));
     await writeJsonFile(directory, CLAUDE_TURN_FILES.cancel, { requestId, requestedAt, stopped: true, remaining: [], pids });
-    return { ok: true, cancelled: current === 'cancelled', stopped: true, state: current, pids, remaining: [] };
+    return { ok: true, cancelled: current === 'cancelled', stopped: true, state: current, pids, remaining: [],
+      ...(reused.length ? { reusedPids: reused } : {}) };
   }
 
   // Every recorded pid is judged on its own, and only a pid that still names this request is
   // killed. A pid whose process answers to something else has been reused, so it is left alone
   // and counts as "the original process has left"; a pid whose identity cannot be read yet
   // proves nothing and is neither killed nor counted as stopped.
-  const lines = await commandLines(targets);
+  let lines;
+  try { lines = await commandLines(targets); } catch { /* ownership remains unknown */ }
   const ours = [];
-  const reused = [];
   const unknown = [];
   for (const pid of targets) {
     const identity = lines?.get?.(pid) ?? { text: null, ok: false };
     if (!identity.ok) { unknown.push(pid); continue; }
     if (!identity.text) continue;                                    // gone while it was read
     if (ownsRequest(identity.text, markers)) ours.push(pid);
-    else reused.push(pid);                                           // another program holds this pid now
+    else markReused(pid);                                            // another program holds this pid now
   }
-  if (!ours.length && !reused.length) {
-    // Nothing could be proven either way, so nothing is killed and nothing is recorded as
-    // stopped: the turn stays open instead of reporting a stop that never happened.
+  await killOwnedTrees(ours, lines);
+  await stopCage();
+  const remaining = await waitForStop(ours, lines);
+  if (remaining.length && !ours.length && !reused.length) {
     await writeJsonFile(directory, CLAUDE_TURN_FILES.cancel,
-      { requestId, requestedAt, stopped: false, remaining: targets, pids, unknown });
-    return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining: targets,
-      note: 'The identity of the recorded processes (' + targets.join(', ') + ') could not be read, so nothing was killed and nothing is confirmed stopped. The turn stays running.' };
+      { requestId, requestedAt, stopped: false, remaining, pids, unknown });
+    return { ok: false, cancelled: false, stopped: false, state: 'running', pids, remaining,
+      note: 'The identity of the recorded processes (' + remaining.join(', ') + ') could not be read. Retry cancel shortly.' };
   }
 
-  for (const pid of ours) await killTree(pid);
-  await stopCage({ pids: ours, turnDir: directory, runId: requestId, sessionId });
-  // A reused pid is another program and never blocks a stop; anything else still running does.
-  const blocking = () => recorded.filter(pid => isAlive(pid) && !reused.includes(pid));
-  const deadline = Date.now() + CANCEL_CONFIRM_MS;
-  let remaining = blocking();
-  while (remaining.length && Date.now() < deadline) {
-    await delay(100);
-    remaining = blocking();
-  }
   if (remaining.length) {
     // Nothing is recorded as cancelled while a process still runs; the marker says the
     // attempt failed so a retry is the obvious next step.
@@ -1491,9 +1690,9 @@ export async function cancelClaudeTurn(directory, { expectedRequestId, isAlive =
     : {};
   if (TERMINAL_STATES.includes(latest?.state)) {
     await writeJsonFile(directory, CLAUDE_TURN_FILES.cancel, { requestId, requestedAt, stopped: true, remaining: [], pids });
-    return { ok: true, cancelled: latest.state === 'cancelled', stopped: true, state: latest.state, pids, remaining: [], ...reusedNote };
+    return { ok: true, cancelled: latest.state === 'cancelled', stopped: true, state: latest.state, pids, remaining: [], reusedPids: reused, ...reusedNote };
   }
   await writeJsonFile(directory, CLAUDE_TURN_FILES.cancel, { requestId, requestedAt, stopped: true, remaining: [], pids });
   await markCancelled(directory, latest ?? state ?? createClaudeTurnState({ requestId, sessionId, workspace: turn?.workspace }));
-  return { ok: true, cancelled: true, stopped: true, state: 'cancelled', pids, remaining: [], ...reusedNote };
+  return { ok: true, cancelled: true, stopped: true, state: 'cancelled', pids, remaining: [], reusedPids: reused, ...reusedNote };
 }

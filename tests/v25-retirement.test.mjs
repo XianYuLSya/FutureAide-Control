@@ -3,7 +3,7 @@ import { spawnSync, execFileSync, fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -31,7 +31,12 @@ import { installCliShims, installPlugin } from '../scripts/install-plugin.mjs';
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const repoRoot = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', windowsHide: true }).trim();
 const prefix = execFileSync('git', ['-C', root, 'rev-parse', '--show-prefix'], { encoding: 'utf8', windowsHide: true }).trim().replace(/\/$/, '');
-const frozenSha = prefix ? '98028c7dc33e29fcac36b2a4b17696f9350cd815' : '1fc8a8288e51876969a0ef388499e8f15b75da0e';
+const publicFrozenSha = '1fc8a8288e51876969a0ef388499e8f15b75da0e';
+const frozenSha = prefix ? '98028c7dc33e29fcac36b2a4b17696f9350cd815' : publicFrozenSha;
+const ORPHAN_BASELINE_SKIP = 'Historical v2.4 baseline commit is omitted from stateless orphan public repository';
+const orphanPublicBaselineMissing = !prefix && spawnSync(
+  'git', ['-C', repoRoot, 'cat-file', '-e', `${publicFrozenSha}^{commit}`], { windowsHide: true },
+).status !== 0;
 const retiredSource = 'agents cleanup-dsh-evidence cleanup-dsh-residual cleanup-dsh cleanup-temp codex-target control discovery dispatch futureaide-api host-install host-plugin peer-watch-worker peers watch-worker'.split(' ')
   .map(name => 'src/' + name + '.mjs');
 const retiredTests = ['test/assembly/dsh.mjs', 'test/claude-dsh-assembly.test.mjs', 'test/futureaide-api.test.mjs',
@@ -50,18 +55,33 @@ function isolatedEnv(home) {
   return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !sensitive.test(key))),
     HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home,
     CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'), AGY_HOME: path.join(home, '.agy'),
+    GEMINI_CLI_HOME: home, ANTIGRAVITY_APP_DATA_DIR: path.join(home, 'antigravity'),
+    FUTUREAIDE_TEST_ADMISSION_BASE: home,
     TEMP: home, TMP: home, TMPDIR: home, GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1', NO_PROXY: 'localhost,127.0.0.1' };
 }
 
+const onSystemDriveC = dir => process.platform === 'win32'
+  && path.parse(path.resolve(dir)).root.slice(0, 1).toLowerCase() === 'c';
+
 async function box(t) {
-  const home = await mkdtemp(path.join(tmpdir(), 'fa-d1-'));
+  const defaultTmp = tmpdir();
+  const usePluginTemp = onSystemDriveC(defaultTmp) && !onSystemDriveC(root);
+  const tempBase = usePluginTemp ? path.join(root, '.runtime', 't') : defaultTmp;
+  if (usePluginTemp) await mkdir(tempBase, { recursive: true });
+  const home = await mkdtemp(path.join(tempBase, 'fa-d1-'));
   const workspace = path.join(home, 'workspace');
   await mkdir(workspace);
   const cleanup = [];
   t.after(async () => {
     try { for (const close of cleanup.reverse()) await close(); }
-    finally { await rm(home, { recursive: true, force: true, maxRetries: 8 }); }
+    finally {
+      await rm(home, { recursive: true, force: true, maxRetries: 8 });
+      if (usePluginTemp) {
+        await rmdir(tempBase).catch(() => undefined);
+        await rmdir(path.dirname(tempBase)).catch(() => undefined);
+      }
+    }
   });
   return { home, workspace, env: isolatedEnv(home), cleanup: fn => cleanup.push(fn),
     configFile: path.join(home, 'config.json'), roster: path.join(home, 'state', 'roster.sqlite'),
@@ -78,6 +98,7 @@ function gitSync(f, args, options) {
 }
 
 async function frozen(t) {
+  if (orphanPublicBaselineMissing) return null;
   const f = await box(t);
   const out = path.join(f.home, 'frozen');
   const archive = path.join(f.home, 'frozen.tar');
@@ -156,7 +177,7 @@ function graph(folder, additions = {}) {
     const parsed = Object.entries(files).map(([file, text]) => [file,
       new SourceTextModule(text).moduleRequests.map(request => request.specifier)]);
     process.stdout.write(JSON.stringify(parsed));
-  `], { input: JSON.stringify(supplied), encoding: 'utf8', env: isolatedEnv(folder), maxBuffer: 8 * 1024 * 1024 });
+  `], { input: JSON.stringify(supplied), encoding: 'utf8', env: isolatedEnv(folder), maxBuffer: 8 * 1024 * 1024, windowsHide: true });
   assert.equal(result.status, 0, result.stderr);
   return new Map(JSON.parse(result.stdout).map(([file, specifiers]) => {
     const pathSpecifiers = [...supplied[file].matchAll(/(['"`])(\.{1,2}\/[^'"\n`]+?\.(?:mjs|js)(?:[?#][^'"\n`]*)?)\1/g)].map(match => match[2]);
@@ -304,23 +325,30 @@ test('D05 the frozen retirement list removes exactly 15 sources, 25 dedicated te
   assert.deepEqual([retiredSource.length, retiredTests.length, retiredAssets.length], [15, 25, 7]);
   assert.equal(new Set(gone).size, 47);
   for (const file of gone) assert.equal(await exists(path.join(root, file)), false, file);
-  const frozenPaths = gitSync(f, ['ls-tree', '-r', '--name-only', frozenSha, ...(prefix ? ['--', prefix] : [])], { encoding: 'utf8' });
-  assert.ok(gone.every(file => frozenPaths.split(/\r?\n/).includes(prefix ? prefix + '/' + file : file)));
+  if (!orphanPublicBaselineMissing) {
+    const frozenPaths = gitSync(f, ['ls-tree', '-r', '--name-only', frozenSha, ...(prefix ? ['--', prefix] : [])], { encoding: 'utf8' });
+    assert.ok(gone.every(file => frozenPaths.split(/\r?\n/).includes(prefix ? prefix + '/' + file : file)));
+  }
   const spec = await json(path.join(root, 'package.json'));
-  assert.equal(spec.version, '2.6.1');
+  assert.equal(spec.version, '2.7.1');
   assert.ok(spec.files.every(item => !item.includes('dsh-plugin')));
   assert.ok((await readFile(path.join(root, 'src/scoped-agents.mjs'), 'utf8')).split('\n').length <= 1400);
+  if (orphanPublicBaselineMissing) t.skip(ORPHAN_BASELINE_SKIP);
 });
 
 test('D06 no new static or dynamic cycles, with red controls for each edge kind', async t => {
   const baseline = await frozen(t);
   const current = graph(root);
-  const oldCycles = new Set(cyclicEdges(graph(baseline.folder)));
   assert.ok(current.get('src/agent-backend.mjs').includes('src/claude-cli-backend.mjs'));
   for (const [edge, extra] of [['static', "\nimport './agent-backend.mjs';"], ['dynamic', "\nawait import('./agent-backend.mjs');"]]) {
     const mixed = graph(root, { 'src/config.mjs': extra });
     assert.ok(cyclicEdges(mixed).some(item => item === 'src/config.mjs -> src/agent-backend.mjs'), edge);
   }
+  if (!baseline) {
+    t.skip(ORPHAN_BASELINE_SKIP);
+    return;
+  }
+  const oldCycles = new Set(cyclicEdges(graph(baseline.folder)));
   assert.deepEqual(cyclicEdges(current).filter(edge => !oldCycles.has(edge)), []);
 });
 
@@ -329,10 +357,12 @@ test('D07 the launcher reads an isolated user configuration without touching wor
   const workflow = path.join(f.workspace, 'AGENTS.md');
   const roles = path.join(f.home, 'roles.md');
   await writeFile(workflow, 'user workflow sentinel\n');
-  await writeFile(roles, '# My own roles\n');
-  await writeFile(f.configFile, JSON.stringify({ teamConfigPath: 'roles.md', agentAutoCleanup: false }));
+  await writeFile(roles, 'untouched user input\n');
+  await writeFile(f.configFile, JSON.stringify({ teamConfigPath: 'roles.md', timeoutTiers: { low: 45 }, agentAutoCleanup: false }));
   const original = [sha(await readFile(workflow)), sha(await readFile(roles))];
-  assert.equal((await loadConfig(f.configFile)).teamConfigPath, roles);
+  const config = await loadConfig(f.configFile);
+  assert.equal(config.teamConfigPath, undefined);
+  assert.equal(config.timeoutTiers.low, 45);
   const result = run(f, 'src/cli.mjs', ['profiles', '--config', f.configFile]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).defaultProfile.workspace, f.workspace);
@@ -366,11 +396,13 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   await mkdir(codexHome);
   await writeFile(path.join(codexHome, 'config.toml'), codexConfig);
   const calls = [];
-  const runClaude = async (_cli, args) => { calls.push(args); return { newVersion: '2.6.1' }; };
+  const runClaude = async (_cli, args) => { calls.push(args); return { newVersion: '2.7.1' }; };
   const install = () => installPlugin({ sourceRoot, codexHome, configFile: f.configFile, antigravityPluginDir, binDir,
     claudeCli: { command: 'offline-fixture' }, runClaude });
   const installed = await install();
   assert.ok(installed.codex.registered && installed.claude.registered && installed.antigravity.registered && installed.shims.registered);
+  assert.equal(installed.claude.version, '2.7.1');
+  assert.equal(installed.antigravity.version, '2.7.1');
   await writeFile(f.configFile, JSON.stringify({ reportPort: 0, agentAutoCleanup: false, idleSessionCleanup: false }));
   await install();
   assert.ok(calls.every(args => args[1] !== 'install'));
@@ -379,11 +411,11 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   const args = ['--names', 'lead/\u4e2d\u6587 with space', '--dry-run', '19'];
   const nodeExe = path.join(f.home, path.basename(process.execPath));
   await cp(process.execPath, nodeExe);
+  const bindings = await installCliShims({ sourceRoot, configFile: f.configFile, binDir, nodeExecutable: nodeExe });
   if (process.platform === 'win32') {
-    await installCliShims({ sourceRoot, configFile: f.configFile, binDir, nodeExecutable: nodeExe });
     for (const [file, expectedConfig, actualArgs] of [['futureaide.cmd', f.configFile, args], ['futureaide-wait.cmd', otherConfig, ['wait', ...args]]]) {
       const shim = path.join(binDir, file);
-      assert.ok((await readFile(shim)).every(byte => byte < 128));
+      assert.ok(bindings.files.includes(shim));
       const cmdline = '"' + [shim, ...args].map(arg => '"' + arg + '"').join(' ') + '"';
       const env = { ...f.env, ...(file.includes('-wait') ? { FUTUREAIDE_CONFIG: otherConfig } : {}) };
       const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', cmdline],
@@ -395,17 +427,17 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   }
 
   // Use an actual POSIX shell under Git for Windows, and /bin/sh on Unix.
-  const posix = path.join(f.home, 'posix');
   const gitLocation = process.platform === 'win32'
-    ? execFileSync('where.exe', ['git.exe'], { encoding: 'utf8', env: f.env }).split(/\r?\n/)[0]
+    ? execFileSync('where.exe', ['git.exe'], { encoding: 'utf8', env: f.env, windowsHide: true }).split(/\r?\n/)[0]
     : undefined;
   const sh = gitLocation ? path.resolve(path.dirname(gitLocation), '..', 'bin', 'sh.exe') : 'sh';
   if (gitLocation) assert.ok(existsSync(sh), 'POSIX shim requires the Git for Windows shell');
   const shellPath = filename => process.platform === 'win32'
     ? '/' + filename[0].toLowerCase() + filename.slice(2).replaceAll('\\', '/') : filename;
-  const posixBinding = await installCliShims({ sourceRoot, configFile: f.configFile, binDir: posix, nodeExecutable: shellPath(nodeExe), platform: 'posix' });
-  const result = spawnSync(sh, [shellPath(posixBinding.files[0]), ...args], {
-    env: { ...f.env, MSYS2_ARG_CONV_EXCL: '*' }, encoding: 'utf8', timeout: 15000, windowsHide: true,
+  const shellWait = path.join(binDir, 'futureaide-wait');
+  assert.ok(bindings.files.includes(shellWait));
+  const result = spawnSync(sh, [shellPath(shellWait), ...args], {
+    env: f.env, encoding: 'utf8', timeout: 15000, windowsHide: true,
   });
   assert.equal(result.stderr, '');
   assert.equal(result.status, 19, result.stdout);
@@ -505,13 +537,18 @@ async function assertOpenRequiresListenerAuthentication(t) {
 test('I02 seal fences frozen stdio and only a verified replacement monitor can open intake after a crash', async t => {
   const f = await box(t);
   const old = await frozen(t);
+  if (!old) {
+    await assertOpenRequiresListenerAuthentication(t);
+    t.skip(ORPHAN_BASELINE_SKIP);
+    return;
+  }
   const store = new RosterStore(f.roster);
   f.cleanup(() => store.close());
+  store.db.exec('ALTER TABLE team_board_messages ADD COLUMN authorRole TEXT');
   const lead = seed(store, f, 'lead');
   const child = seed(store, f, 'scout', { parentAgentId: lead.agentId, role: 'scout', readOnlyScout: true });
-  const teamConfigPath = path.join(f.home, 'roles.md');
   const settings = { configFile: f.configFile, stateDirectory: path.dirname(f.roster), workspace: f.workspace,
-    reportPort: 0, antigravityCallerTokenFile: f.desktopToken, teamConfigPath, agentAutoCleanup: false,
+    reportPort: 0, antigravityCallerTokenFile: f.desktopToken, agentAutoCleanup: false,
     idleSessionCleanup: false, antigravityColdStartMonitor: false };
   await writeFile(f.configFile, JSON.stringify(settings));
   const config = await loadConfig(f.configFile);
@@ -524,7 +561,7 @@ test('I02 seal fences frozen stdio and only a verified replacement monitor can o
   } finally { await legacy.close(); }
   const live = await predecessorListener(f);
   const online = await legacyBridge(f, old, lead, live.port);
-  assert.ok((await tools(online)).includes('futureaide_run_agent'), 'frozen bridge sees compatible online tool list');
+  assert.ok((await tools(online)).includes('futureaide_team'), 'frozen bridge sees compatible online tool list');
   const token = sha(await readFile(f.managedToken));
   const originalBearer = (await json(f.managedToken)).token;
   const originalDesktopBearer = (await json(f.desktopToken)).token;
@@ -542,7 +579,7 @@ test('I02 seal fences frozen stdio and only a verified replacement monitor can o
   const before = rows(store);
   const deny = await call(online, 'futureaide_board_post', { message: '@scout through compatible listener' });
   assert.equal(deny.error?.code, 'intake-sealed', JSON.stringify(deny));
-  assert.equal((await call(online, 'futureaide_run_agent', { role: 'scout', message: 'sealed' })).error?.code, 'intake-sealed');
+  assert.equal((await call(online, 'futureaide_run_agent', { name: 'scout', message: 'sealed' })).error?.code, 'intake-sealed');
   assert.equal(store.claimLease('idle-monitor', 'incoming-monitor', 60000), false);
   assert.deepEqual(rows(store), before);
   assert.equal(sha(await readFile(f.managedToken)), token);
@@ -676,6 +713,10 @@ test('I02 seal fences frozen stdio and only a verified replacement monitor can o
 test('I03 verified online backup round-trips cross-branch same-name stubs through a frozen writer', async t => {
   const f = await box(t);
   const old = await frozen(t);
+  if (!old) {
+    t.skip(ORPHAN_BASELINE_SKIP);
+    return;
+  }
   const store = new RosterStore(f.roster);
   const snapshot = path.join(f.home, 'verified-copy.sqlite');
   const entries = ['lead1', 'lead2'].map((branch, index) => {
@@ -692,6 +733,7 @@ test('I03 verified online backup round-trips cross-branch same-name stubs throug
       assert.equal(store.closeMergedOnce(record, { taskKey: record.taskKey, stub, receipt }).recordClosed, true);
       assert.equal(store.get(record.agentId), undefined);
     }
+    store.db.exec('ALTER TABLE team_agent_stubs ADD COLUMN role TEXT; ALTER TABLE team_agent_stubs ADD COLUMN readOnlyScout INTEGER');
     await backup(store.db, snapshot);
   } finally { store.close(); }
   const OldStore = (await old.load('roster-store')).RosterStore;

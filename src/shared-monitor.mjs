@@ -11,12 +11,17 @@
 // up to a minute. The worker records its PID and OS creation time in a separate
 // lease. A missing PID or a different creation time permits replacing the worker.
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { statSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { processStartTime } from './claude-caller-identity.mjs';
+import { PROXY_ENV_KEY } from './cli-proxy.mjs';
+import { managedBindingFromEnv } from './managed-cli-policy.mjs';
+import { assertMonitorCanLaunch, spawnWin32Monitor } from './process-cage.mjs';
 
 export const MONITOR_LEASE = 'idle-monitor';
 export const MONITOR_READY_LEASE = 'idle-monitor:ready';
@@ -27,13 +32,20 @@ export const MONITOR_PROCESS_TTL_MS = 60000;
 const LEASE_HOLDER = /^monitor-[0-9a-f-]{36}$/;
 const PROCESS_HOLDER = /^(monitor-[0-9a-f-]{36}):([1-9]\d*)(?::(\d+))?$/;
 
+const pathKey = filename => process.platform === 'win32' ? path.resolve(filename).toLowerCase() : path.resolve(filename);
+const rosterPathKey = stateDirectory => pathKey(path.join(stateDirectory, 'roster.sqlite'));
+
 export function monitorHandoverBinding(config, store) {
-  const pathKey = filename => process.platform === 'win32' ? path.resolve(filename).toLowerCase() : path.resolve(filename);
   if (!config.configFile || !config.stateDirectory
-      || pathKey(store.location) !== pathKey(path.join(config.stateDirectory, 'roster.sqlite'))) {
+      || pathKey(store.location) !== rosterPathKey(config.stateDirectory)) {
     throw Object.assign(new Error('The configuration does not select this roster.'), { code: 'handover-binding-changed' });
   }
   return JSON.stringify([pathKey(config.configFile), config.profile ?? null]);
+}
+
+export function monitorLaunchBinding(config, store) {
+  monitorHandoverBinding(config, store);
+  return store.identity();
 }
 
 /**
@@ -377,10 +389,16 @@ export async function monitorAlive(store, now = Date.now(), options = {}) {
 export function cleanProxyEnv(baseEnv = process.env) {
   const env = { ...(baseEnv ?? {}) };
   for (const key of Object.keys(env)) {
-    if (/^(?:http|https|all|no)_proxy$/i.test(key)) delete env[key];
+    if (PROXY_ENV_KEY.test(key)) delete env[key];
   }
   env.NO_PROXY = '127.0.0.1,localhost,::1';
   return env;
+}
+
+// A detached child still inherits its worker's KILL_ON_JOB_CLOSE Job on Windows.
+function inManagedWorker(env) {
+  return env?.FUTUREAIDE_MANAGED_CLI === '1' || Boolean(env?.FUTUREAIDE_WORKER_SLOT || env?.FUTUREAIDE_TURN_DIR)
+    || Object.values(managedBindingFromEnv(env)).some(value => value !== undefined);
 }
 
 /** Spawn the single detached monitor. A PID alone never confirms a successful spawn. */
@@ -390,12 +408,24 @@ export function monitorSpawn(configFile, lease, spawnOrOptions = spawn, configOr
   const extra = isFn ? configOrOptions : spawnOrOptions;
   const config = extra?.config ?? extra;
   const env = extra?.env || process.env;
+  assertMonitorCanLaunch(env);
   if (!configFile) throw new Error('The installed plugin has no private configuration path for recovery.');
   if (!/^monitor-[0-9a-f-]{36}$/.test(lease ?? '')) throw new Error('Invalid shared monitor lease.');
+  if (inManagedWorker(process.env) || (env !== process.env && inManagedWorker(env))) {
+    throw new Error('Only the host can start the shared monitor.');
+  }
   const script = fileURLToPath(new URL('./scoped-worker.mjs', import.meta.url));
   const args = [script, '--config', configFile, '--lease', lease];
   if (config?.profile) args.push('--profile', config.profile);
   if (config?.stateDirectory) args.push('--state', path.resolve(config.stateDirectory));
+  if (process.platform === 'win32' && spawnProcess === spawn) {
+    args[2] = path.resolve(configFile);
+    // Explicit handover has already bound and claimed its roster before calling here.
+    const stateDirectory = config?.stateDirectory ?? path.join(path.dirname(args[2]), 'state',
+      ...(config?.profile ? ['profiles', config.profile] : []));
+    const roster = extra?.roster ?? createHash('sha256').update(rosterPathKey(stateDirectory)).digest('hex');
+    return spawnWin32Monitor(args, env, { invokeWmi: extra?.invokeWmi, roster });
+  }
   const child = spawnProcess(process.execPath, args, {
     detached: true, stdio: 'ignore', windowsHide: true,
     env: cleanProxyEnv(env),
@@ -435,10 +465,19 @@ export function monitorSpawn(configFile, lease, spawnOrOptions = spawn, configOr
  * an attempt, as it always did.
  */
 export async function ensureSharedMonitor(config, store, { spawnProcess = spawn, isProcessAlive = processAlive, startTime = processStartTime,
-  idleSessionCleanup = lifecycleEnabled(config), env } = {}) {
+  idleSessionCleanup = lifecycleEnabled(config), env, invokeWmi } = {}) {
   if (!config.configFile) return false;
+  const confirmBeforeClaim = process.platform === 'win32' && spawnProcess === spawn;
+  const roster = confirmBeforeClaim ? monitorLaunchBinding(config, store) : undefined;
+  const checkBinding = () => {
+    if (monitorLaunchBinding(config, store) !== roster) {
+      throw Object.assign(new Error('The configuration does not select this roster.'), { code: 'handover-binding-changed' });
+    }
+  };
   const state = await monitorState(store, Date.now(), { isProcessAlive, startTime, idleSessionCleanup });
   if (state.alive) return true;
+  assertMonitorCanLaunch(env);
+  if (inManagedWorker(process.env) || (env && inManagedWorker(env))) return false;
   if (!idleSessionCleanup) {
     // The switch is off: leases alone, and an unexpired holder is taken at its word.
     const { owner } = monitorLeases(store).live;
@@ -458,15 +497,47 @@ export async function ensureSharedMonitor(config, store, { spawnProcess = spawn,
     }
   }
   const holder = `monitor-${randomUUID()}`;
-  if (!store.claimLease(MONITOR_LEASE, holder, 30000)) {
+  function currentOwner() {
     const { owner } = monitorLeases(store).live;
-    if (!owner) return false;
+    if (!owner) return undefined;
     const unknownIdentity = state.reason === 'identity-unverified' || state.reason === 'identity-unknown';
     // The unmatched rows stay: an unreadable holder is waited out on its own lease, never
     // taken over. The caller is simply told the truth about what that means.
     if (owner && owner.holder === state.holder && unknownIdentity) return false;
     return true;
   }
+  if (confirmBeforeClaim) {
+    const current = currentOwner();
+    if (current !== undefined) return current;
+    // SQLite's separate launch lock is released by the OS on process exit.
+    // Keep it through confirmation and lease claim without locking the roster.
+    const launchLock = new DatabaseSync(store.location + '.monitor-launch-lock');
+    const deadline = performance.now() + 25000;
+    try {
+      for (;;) {
+        const confirmed = currentOwner();
+        if (confirmed !== undefined) return confirmed;
+        try { launchLock.exec('BEGIN IMMEDIATE'); break; }
+        catch (error) {
+          if (![5, 6].includes(error.errcode & 0xff)) throw error;
+          if (performance.now() >= deadline) return false;
+          await delay(25);
+        }
+      }
+      const confirmed = currentOwner();
+      if (confirmed !== undefined) return confirmed;
+      if (store.intakeSealed?.()) return false;
+      checkBinding();
+      try { await monitorSpawn(config.configFile, holder, { config, env, invokeWmi, roster }); }
+      catch (error) {
+        if (currentOwner() === true) return true;
+        throw error;
+      }
+      checkBinding();
+      return store.claimLease(MONITOR_LEASE, holder, 30000) || currentOwner() === true;
+    } finally { launchLock.close(); }
+  }
+  if (!store.claimLease(MONITOR_LEASE, holder, 30000)) return currentOwner() === true;
   try { await monitorSpawn(config.configFile, holder, spawnProcess, env ? { config, env } : config); }
   catch (error) { store.releaseLease(MONITOR_LEASE, holder); throw error; }
   return true;

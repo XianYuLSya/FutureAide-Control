@@ -1,6 +1,6 @@
 import { activeManagedRequestId } from './roster-store.mjs';
 import { managedTokenFile, verifyManagedCaller, callableNames } from './managed-cli-policy.mjs';
-import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, SERVER_VERSION, SURFACE_HEADER,
+import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, SERVER_INSTRUCTIONS, SERVER_VERSION, SURFACE_HEADER,
   isWaitTool, isWakeConversationId } from './tool-contract.mjs';
 // Loopback management tool surface for Claude Desktop sessions.
 //
@@ -25,7 +25,7 @@ import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, SER
 // approval noise, no failing server icon), so registering this service at the
 // workspace level shows the user's own chats nothing to approve.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { homedir } from 'node:os';
@@ -55,9 +55,7 @@ export const BOARD_DATA_PATH = '/board/data';
 // die between two ordinary tool calls.
 export const DEFAULT_KEEP_ALIVE_MS = 600000;
 
-export const INSTRUCTIONS = `FutureAide Control management tools.
-
-The connection verifies the calling session. After dispatch, use the wait tool with the original task keys and any returned wake command. Pass nextCursor as after to continue. A timeout leaves the task running.`;
+export const INSTRUCTIONS = SERVER_INSTRUCTIONS;
 
 /**
  * The trusted caller record the shared service reads from `calling-context`
@@ -165,12 +163,12 @@ export function trustedContextOf(caller) {
  *   `{ server, caller, trusted }`. The caller is the verified one above.
  */
 export function createClaudeReportServer({ resolveCaller, management,
-  instructions = INSTRUCTIONS, version = SERVER_VERSION, waitSignal, managedCaller, roleOptions,
+  instructions = INSTRUCTIONS, version = SERVER_VERSION, waitSignal, managedCaller,
   surface = CURRENT_SURFACE, contract = CURRENT_CONTRACT } = {}) {
   if (typeof resolveCaller !== 'function') throw new TypeError('createClaudeReportServer requires resolveCaller');
   const server = new McpServer({ name: SERVER_NAME, version }, { instructions });
   if (typeof management === 'function') {
-    management({ server, waitSignal, managedCaller, roleOptions, surface, contract, caller: async () => resolveCaller(),
+    management({ server, waitSignal, managedCaller, surface, contract, caller: async () => resolveCaller(),
       trusted: async () => trustedContextOf(await resolveCaller()) });
   }
   return server;
@@ -294,9 +292,8 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
   resolveCaller, instructions, identity = {}, management, rosterId = undefined, board = undefined,
   store = undefined, onCliSubmission = undefined,
   runtimeDir = undefined, antigravityCallerTokenFile = undefined, antigravityCallerToken = undefined,
-  managedCliTokenFile = undefined, teamConfigPath = undefined, reuseCallerTokens = false,
+  managedCliTokenFile = undefined, reuseCallerTokens = false,
   keepAliveTimeoutMs = DEFAULT_KEEP_ALIVE_MS, log = () => {} } = {}) {
-  const roleOptions = { teamConfigPath };
   // The board is a private roster view: refusing every other address here means the
   // option cannot be widened by accident, and nothing is bound or imported when it is off.
   if (board && host !== '127.0.0.1') {
@@ -307,7 +304,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
   const stats = { requests: 0, identified: 0, unidentified: 0, served: 0 };
   const tokenFile = antigravityCallerTokenFile
     || (runtimeDir ? path.join(runtimeDir, ANTIGRAVITY_CALLER_TOKEN_FILENAME) : undefined);
-  const managedFile = managedCliTokenFile || managedTokenFile(tokenFile);
+  const managedFile = managedCliTokenFile === false ? undefined : managedCliTokenFile || managedTokenFile(tokenFile);
   if (tokenFile && managedFile && path.resolve(tokenFile).toLowerCase() === path.resolve(managedFile).toLowerCase()) {
     throw Object.assign(new Error('Managed and desktop token files must use separate destinations.'), { code: 'report-token-file-conflict' });
   }
@@ -466,7 +463,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
     const isAntigravityRequest = agyConvHeader !== undefined || callerHeader === 'antigravity';
     const isManagedCliRequest = !isAntigravityRequest && callerHeader === 'managed-cli';
 
-    let caller = null;
+    let caller = null, managedBinding;
     if (isManagedCliRequest) {
       if (!isLoopbackRemote(req.socket?.remoteAddress)) {
         stats.unidentified += 1;
@@ -489,7 +486,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
         if (!rosterId || headerString(req.headers, 'x-futureaide-roster-id') !== rosterId) {
           throw Object.assign(new Error('The managed roster does not match.'), { code: 'report-service-foreign-roster' });
         }
-        caller = verifyManagedCaller(store, {
+        managedBinding = {
           agentId: headerString(req.headers, 'x-futureaide-agent-id'),
           taskId: headerString(req.headers, 'x-futureaide-task-id'),
           requestId: headerString(req.headers, 'x-futureaide-request-id'),
@@ -498,8 +495,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
           workspace: headerString(req.headers, 'x-futureaide-workspace-b64')
             ? Buffer.from(headerString(req.headers, 'x-futureaide-workspace-b64'), 'base64').toString('utf8')
             : headerString(req.headers, 'x-futureaide-workspace'),
-          role: headerString(req.headers, 'x-futureaide-role'),
-        });
+        };
       } catch (error) {
         stats.unidentified += 1;
         sendJson(res, 403, {
@@ -508,7 +504,6 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
         });
         return;
       }
-      stats.identified += 1;
     } else if (isAntigravityRequest) {
       if (!isLoopbackRemote(req.socket?.remoteAddress)) {
         stats.unidentified += 1;
@@ -583,11 +578,23 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
     let body;
     try { body = await readBody(req); }
     catch (error) { sendJson(res, 400, { error: { code: error.code ?? 'invalid-request', message: error.message } }); return; }
-    if (isManagedCliRequest && body?.method === 'tools/call'
-        && !callableNames(caller, roleOptions).includes(body.params?.name)) {
+    if (isManagedCliRequest) {
+      const allowFinal = body?.method === 'tools/call' && body.params?.name === 'report_parent'
+        && body.params.arguments?.final === true;
+      try { caller = verifyManagedCaller(store, managedBinding, { allowFinal }); }
+      catch (error) {
+        stats.unidentified += 1;
+        sendJson(res, 403, { jsonrpc: '2.0', id: body?.id ?? null,
+          error: { code: -32001, message: 'The managed dispatch is no longer verified. Reopen the active dispatch.',
+            data: { code: error.code ?? 'permission-denied' } } });
+        return;
+      }
+      stats.identified += 1;
+    }
+    if (isManagedCliRequest && body?.method === 'tools/call' && !callableNames().includes(body.params?.name)) {
       sendJson(res, 200, { jsonrpc: '2.0', id: body.id,
         result: { isError: true, content: [{ type: 'text', text: JSON.stringify({
-          error: { code: 'permission-denied', message: 'This tool is outside the caller’s managed role.' },
+          error: { code: 'permission-denied', message: 'This tool is unavailable to managed callers. List the available tools.' },
         }) }] } });
       return;
     }
@@ -600,7 +607,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
     // Only a verified caller gets a surface; an unidentified peer gets nothing.
     const mcp = caller
       ? createClaudeReportServer({ resolveCaller: async () => caller, instructions, management, surface, contract, waitSignal: waitController.signal,
-        ...(isManagedCliRequest ? { managedCaller: caller, roleOptions } : {}) })
+        ...(isManagedCliRequest ? { managedCaller: caller } : {}) })
       : createUnavailableReportServer();
     const close = () => { if (!res.writableFinished) waitController.abort(); void transport.close().catch(() => {}); void mcp.close().catch(() => {}); };
     res.once('close', close);
@@ -655,13 +662,33 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
   };
 }
 
+function tokenDestination(file) {
+  let parent = path.dirname(path.resolve(file));
+  const components = [path.basename(file)];
+  while (true) {
+    try { return path.join(realpathSync.native(parent), ...components); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const ancestor = path.dirname(parent);
+    if (ancestor === parent) return path.resolve(file);
+    components.unshift(path.basename(parent));
+    parent = ancestor;
+  }
+}
+
 export function reportCallerTokenPaths({ store, runtimeDir, antigravityCallerTokenFile, managedCliTokenFile } = {}) {
   const storeDir = typeof store?.location === 'string' && store.location !== ':memory:'
     ? path.dirname(store.location) : undefined;
   const directory = runtimeDir ?? storeDir;
-  const desktop = antigravityCallerTokenFile || process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE
-    || (directory ? path.join(directory, ANTIGRAVITY_CALLER_TOKEN_FILENAME) : undefined);
-  const managed = managedCliTokenFile || process.env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE || managedTokenFile(desktop);
+  const rosterPath = process.env.FUTUREAIDE_ROSTER_PATH;
+  const inheritedDesktop = process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE;
+  const inheritedManaged = process.env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE;
+  const sameRoster = storeDir && rosterPath && path.relative(store.location, rosterPath) === '';
+  const foreign = sameRoster ? [] : [inheritedDesktop, inheritedManaged, managedTokenFile(inheritedDesktop)]
+    .filter(Boolean).map(tokenDestination);
+  const usable = file => file && (!foreign.length || !foreign.some(value => path.relative(tokenDestination(file), value) === ''));
+  const localDesktop = directory && path.join(directory, ANTIGRAVITY_CALLER_TOKEN_FILENAME);
+  const desktop = [antigravityCallerTokenFile, inheritedDesktop, localDesktop].find(usable);
+  const managed = [managedCliTokenFile, inheritedManaged, managedTokenFile(desktop), managedTokenFile(localDesktop)].find(usable);
   return { desktop, managed };
 }
 
@@ -674,12 +701,12 @@ export function reportCallerTokenPaths({ store, runtimeDir, antigravityCallerTok
  */
 export async function startReportService({ store, port = DEFAULT_PORT, host = '127.0.0.1',
   management, board = undefined, onCliSubmission = undefined, runtimeDir = undefined,
-  antigravityCallerTokenFile = undefined, antigravityCallerToken = undefined, managedCliTokenFile = undefined, teamConfigPath = undefined,
+  antigravityCallerTokenFile = undefined, antigravityCallerToken = undefined, managedCliTokenFile = undefined,
   reuseCallerTokens = false, log = () => {} } = {}) {
   if (!store) throw new TypeError('startReportService requires the shared RosterStore');
   const tokens = reportCallerTokenPaths({ store, runtimeDir, antigravityCallerTokenFile, managedCliTokenFile });
-  return startHttpService({ port, host, log, store, management, teamConfigPath, reuseCallerTokens,
-    managedCliTokenFile: tokens.managed, ...(board ? { board } : {}),
+  return startHttpService({ port, host, log, store, management, reuseCallerTokens,
+    managedCliTokenFile: tokens.managed ?? false, ...(board ? { board } : {}),
     ...(onCliSubmission ? { onCliSubmission } : {}),
     ...(tokens.desktop ? { antigravityCallerTokenFile: tokens.desktop } : {}),
     ...(antigravityCallerToken ? { antigravityCallerToken } : {}),

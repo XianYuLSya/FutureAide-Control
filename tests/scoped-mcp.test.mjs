@@ -158,10 +158,12 @@ const fullEntry = () => ({
 
 test('list and wait answer compactly and return the full structure only for detail', async () => {
   const entry = fullEntry();
+  const historical = { ...entry, role: 'worker', roleTier: 'review', readOnlyScout: true,
+    tree: { ...entry.tree, nodes: [entry.tree.nodes[0], { ...entry.tree.nodes[1], role: 'reviewer', role_tier: 'base' }] } };
   const { client, close } = await connected({
     async resume() {},
-    async list() { return { items: [entry], total: 1 }; },
-    async wait() { return { items: [entry], notListed: ['gone'], note: 'Absence alone does not prove completion.', timedOut: false }; },
+    async list() { return { items: [historical], total: 1 }; },
+    async wait() { return { items: [historical], notListed: ['gone'], note: 'Absence alone does not prove completion.', timedOut: false }; },
   });
   try {
     const listed = await client.callTool({ name: 'futureaide_list_agents', arguments: {} });
@@ -173,7 +175,7 @@ test('list and wait answer compactly and return the full structure only for deta
       files: { count: 1 }, team: [{ path: 'helper', state: 'running', activity: 'writing', files: 1 }] });
     assert.equal(compact.total, 1);
     const detail = await client.callTool({ name: 'futureaide_list_agents', arguments: { detail: true } });
-    assert.deepEqual(JSON.parse(detail.content[0].text), { items: [entry], total: 1 }, 'detail is the unchanged structure');
+    assert.deepEqual(JSON.parse(detail.content[0].text), { items: [entry], total: 1 });
 
     const waited = JSON.parse((await client.callTool({ name: 'futureaide_wait_agents', arguments: { timeout_seconds: 0 } })).content[0].text);
     assert.equal(waited.items[0].task, 'x'.repeat(80) + '…');
@@ -195,11 +197,9 @@ test('a compact view still reports a failed status as an error', async () => {
     const shown = await client.callTool({ name: 'futureaide_status', arguments: {} });
     assert.notEqual(shown.isError, true);
     const status = JSON.parse(shown.content[0].text);
-    assert.deepEqual(status.backends.dsh, { ready: true, connected: true });
-    assert.equal('methods' in status.backends['codex-desktop'], false, 'advertised method lists stay out of the text');
-    assert.equal(status.backends['codex-desktop'].treeProtocol, 1, 'readiness evidence is kept');
+    assert.deepEqual(status, { ready: true, backends: ['codex-desktop'], capacity: {} });
     const full = JSON.parse((await client.callTool({ name: 'futureaide_status', arguments: { detail: true } })).content[0].text);
-    assert.deepEqual(full.backends['codex-desktop'].methods, ['probe', 'create'], 'detail keeps the advertised methods');
+    assert.deepEqual(full, status);
     response = { ...response, ready: false, backends: { ...response.backends, dsh: { ready: false, connected: false, reason: { code: 'managed-host-required' } } } };
     const refused = await client.callTool({ name: 'futureaide_status', arguments: {} });
     assert.equal(refused.isError, true, 'isError is decided on the full result, not the view');
@@ -209,7 +209,7 @@ test('a compact view still reports a failed status as an error', async () => {
 test('inspect keeps each message list once and clips only long text', async () => {
   const rootMessage = 'the root reply that must appear once';
   const { client, close } = await connected({ async resume() {}, async inspect() { return {
-    name: '助手', lifetime: 'once', target: 'dsh', state: 'idle',
+    name: '助手', lifetime: 'once', target: 'dsh', state: 'idle', role: 'worker',
     task: { text: 'draw the diagram', state: 'completed', startedAt: '2026-11-04T01:00:00.000Z',
       result: { state: 'completed', summary: 'duplicate body', files: [], coverage: { workspace: {} } } },
     changes: { count: 1, files: [{ path: 'a.mjs', operation: 'update', agentPath: ['助手'], attribution: 'unconfirmed' }],
@@ -221,20 +221,29 @@ test('inspect keeps each message list once and clips only long text', async () =
       { name: '助手', parentName: null, agentPath: ['助手'], depth: 0, status: 'idle', activity: 'idle', changes: [], coverage: 'root writes',
         messages: [{ seq: 1, role: 'assistant', text: rootMessage }], hasMore: false },
       { name: 'helper', parentName: '助手', agentPath: ['助手', 'helper'], depth: 1, status: 'running', activity: 'writing', changes: [],
-        coverage: 'child writes', messages: [{ seq: 2, role: 'assistant', text: 'w'.repeat(5000) }], hasMore: true },
+        role: 'reviewer', roleTier: 'review', coverage: 'child writes', messages: [
+          { seq: 2, role: 'assistant', text: 'w'.repeat(5000) },
+          { seq: 3, role: 'user', text: 'Check this' },
+          { seq: 4, role: 'tool', text: 'Checked' },
+        ], hasMore: true },
     ] },
     inspectionIncomplete: false, historyCount: 1,
-    history: [{ task: 1, message: 'draw the diagram', state: 'completed', startedAt: '2026-11-04T01:00:00.000Z' }],
+    history: [{ task: 1, message: 'draw the diagram', state: 'completed', startedAt: '2026-11-04T01:00:00.000Z', role: 'worker' }],
   }; } });
   try {
     const text = (await client.callTool({ name: 'futureaide_inspect_agent', arguments: { name: '助手' } })).content[0].text;
     const inspected = JSON.parse(text);
     assert.equal(text.split(rootMessage).length - 1, 1, 'the root page is not repeated at the top level');
     assert.equal('messages' in inspected, false);
+    assert.equal('role' in inspected, false);
     assert.equal(inspected.tree.nodes.length, 2);
     assert.equal('coverage' in inspected.tree.nodes[0], false, 'per-node coverage stays out of the text');
     assert.equal(inspected.tree.nodes[1].messages[0].text.length, 4001);
     assert.equal(inspected.tree.nodes[1].messages[0].truncated, true);
+    assert.deepEqual(inspected.tree.nodes[1].messages.map(message => message.role), ['assistant', 'user', 'tool']);
+    assert.equal('role' in inspected.tree.nodes[1], false);
+    assert.equal('roleTier' in inspected.tree.nodes[1], false);
+    assert.equal('role' in inspected.history[0], false);
     assert.equal(inspected.tree.nodes[1].hasMore, true);
     assert.deepEqual(inspected.reports.items, [{ message: 'duplicate body', final: true, delivery: 'delivered' }]);
     assert.equal(text.split('duplicate body').length - 1, 1, 'the report body appears once');
@@ -244,14 +253,24 @@ test('inspect keeps each message list once and clips only long text', async () =
     assert.equal(full.messages.length, 1, 'detail keeps the top-level page');
     assert.equal(full.tree.nodes[0].coverage, 'root writes');
     assert.equal(full.tree.nodes[1].messages[0].text.length, 5000, 'detail is not clipped by this tool');
+    assert.equal('role' in full, false);
+    assert.equal('role' in full.tree.nodes[1], false);
+    assert.deepEqual(full.tree.nodes[1].messages.map(message => message.role), ['assistant', 'user', 'tool']);
     // The node filter lives in the view, so the registrar has to hand it the arguments.
     const oneNode = JSON.parse((await client.callTool({ name: 'futureaide_inspect_agent', arguments: { name: '助手', node: 'helper' } })).content[0].text);
     assert.equal(oneNode.node, 'helper');
     assert.deepEqual(oneNode.tree.nodes[0], { name: '助手', status: 'idle' }, 'the other node keeps only its name and status');
-    assert.equal(oneNode.tree.nodes[1].messages.length, 1);
+    assert.equal(oneNode.tree.nodes[1].messages.length, 3);
     const oneNodeDetail = JSON.parse((await client.callTool({ name: 'futureaide_inspect_agent',
       arguments: { name: '助手', node: 'helper', detail: true } })).content[0].text);
     assert.equal(oneNodeDetail.tree.nodes[1].messages[0].text.length, 5000, 'detail filters by node as well');
+    const summary = JSON.parse((await client.callTool({ name: 'futureaide_inspect',
+      arguments: { name: '助手', view: 'summary' } })).content[0].text);
+    assert.doesNotMatch(JSON.stringify(summary), /"role(?:Tier)?":/);
+    const messages = JSON.parse((await client.callTool({ name: 'futureaide_inspect',
+      arguments: { name: '助手', view: 'messages' } })).content[0].text);
+    assert.deepEqual(messages.tree.nodes[1].messages.map(message => message.role), ['assistant', 'user', 'tool']);
+    assert.equal('role' in messages.tree.nodes[1], false);
     const missing = await client.callTool({ name: 'futureaide_inspect_agent', arguments: { name: '助手', node: 'nobody' } });
     assert.equal(missing.isError, true);
     assert.match(JSON.parse(missing.content[0].text).error.message, /助手|helper/, 'the refusal lists the nodes that exist');
@@ -381,7 +400,7 @@ test('run answers an existing name normally and a creation failure as an error',
   } finally { await close(); }
 });
 
-test('both task entries advertise the same optional mode and no other tool does', async () => {
+test('cached task entries still accept mode while the current directory hides it', async () => {
   const { client, close } = await connected({ async resume() {} }, 'v2.4');
   const current = await connected({ async resume() {} });
   try {
@@ -395,10 +414,7 @@ test('both task entries advertise the same optional mode and no other tool does'
       assert.ok(!('mode' in (tool.inputSchema.properties ?? {})), `${tool.name} takes no mode`);
     }
     const currentTools = (await current.client.listTools()).tools;
-    const run = currentTools.find(tool => tool.name === 'futureaide_run');
-    assert.deepEqual(run.inputSchema.properties.mode.enum, ['steer', 'queue', 'urgent']);
-    assert.ok(!run.inputSchema.required?.includes('mode'));
-    assert.deepEqual(currentTools.filter(tool => 'mode' in (tool.inputSchema.properties ?? {})).map(tool => tool.name), ['futureaide_run']);
+    assert.deepEqual(currentTools.filter(tool => 'mode' in (tool.inputSchema.properties ?? {})), []);
   } finally { await current.close(); await close(); }
 });
 

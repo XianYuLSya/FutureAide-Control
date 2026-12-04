@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { devNull } from 'node:os';
 import path from 'node:path';
 import {
   captureWorktreeArtifact, fileBytes, gitRecords, ignoreProof, ignoreRules, plainFile, verifyPath,
@@ -22,6 +23,7 @@ const present = meta => [String(meta.dev), String(meta.ino)];
 const samePath = (a, b) => worktreePathKey(a) === worktreePathKey(b);
 const append = (root, relative) => path.join(root, ...relative.split('/'));
 const noGitRefresh = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: '0' });
+const noHooks = ['-c', 'core.hooksPath=' + devNull];
 const pathSort = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 function safePaths(paths) {
@@ -252,6 +254,67 @@ async function trialApply(target, files, patchFile, scratch, objectOptions) {
   return { before, after, threeWay };
 }
 
+async function trackedClean(directory) {
+  const opts = { env: noGitRefresh() };
+  const status = await gitRecords(directory, ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-z', '--untracked-files=no'], opts);
+  if (status.length) return false;
+  // Status omits entries marked assume-unchanged or skip-worktree.
+  return (await gitRecords(directory, ['ls-files', '-v', '-z'], opts)).every(line => line.startsWith('H '));
+}
+
+const ancestor = (root, from, to) => git(root, ['merge-base', '--is-ancestor', from, to]).then(() => true, error => {
+  if (error.code === 1) return false;
+  throw error;
+});
+
+async function prepareFastForward({ source, target, common, scan, fs }) {
+  if (scan.selected.some(name => !scan.tracked.has(name))) return;
+  const from = await git(target, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).then(({ stdout }) => stdout.trim(), error => {
+    if (error.code !== 1) throw error;
+  });
+  if (!from || from === scan.head || !await ancestor(target, scan.base, from) || !await ancestor(target, from, scan.head)) return;
+  const clean = await Promise.all([trackedClean(source), trackedClean(target)]);
+  if (!clean.every(Boolean)) return;
+
+  const changes = await gitRecords(target, ['diff', '--name-status', '--no-renames', '-z', from, scan.head, '--']);
+  const files = changes.filter((_, index) => index % 2 === 1).sort(pathSort);
+  safePaths(files);
+  let before;
+  try {
+    before = await workspaceEvidence(target, files);
+  } catch (error) {
+    if (error.code === 'worktree-unverified') return;
+    throw error;
+  }
+  const conflicts = [];
+  for (let i = 0; i < changes.length; i += 2) {
+    const name = changes[i + 1];
+    if (changes[i] === 'A' && await exists(append(target, name))) conflicts.push(name);
+  }
+  if (conflicts.length) throw worktreeError('worktree-merge-conflict', 'The destination has local changes on the patch paths.', { conflictingFiles: conflicts });
+
+  const after = files.length ? await privateScratch(common, fs, async scratch => {
+    const indexFile = path.join(scratch, 'index');
+    const shadow = path.join(scratch, 'target');
+    await mkdir(shadow);
+    const opts = { indexFile, env: noGitRefresh() };
+    await git(target, [...noHooks, 'read-tree', scan.head], opts);
+    const checkoutFiles = files.filter(name => scan.tracked.has(name));
+    if (checkoutFiles.length) {
+      const prefix = shadow.split(path.sep).join('/') + '/';
+      await git(target, [...noHooks, 'checkout-index', '--prefix=' + prefix, '--stdin', '-z'],
+        { ...opts, input: checkoutFiles.join('\0') + '\0' });
+    }
+    return workspaceEvidence(shadow, files, { gitRoot: target, indexFile });
+  }) : before;
+  return { from, files, before, after };
+}
+
+async function applicationMatches(phase) {
+  return (!phase.targetHead || await commitSha(phase.target, 'HEAD') === phase.targetHead)
+    && await workspaceEvidence(phase.target, phase.files) === phase.after;
+}
+
 async function privateScratch(common, fs, fn) {
   const scratch = path.join(common, 'fa-stage-' + randomUUID());
   await fs.private(scratch);
@@ -319,43 +382,42 @@ function rankedEntries(manifest) {
       || b.name.split('/').length - a.name.split('/').length || pathSort(a.name, b.name));
 }
 
-export async function worktreeDirectoryMissing(record) {
-  if (!record.worktreePath) return false;
-  try { await lstat(record.worktreePath); }
-  catch (error) { if (error.code === 'ENOENT') return true; throw error; }
-  return false;
-}
-
 export async function removeVerifiedWorktree(record, options, { force = false, recheck = () => true } = {}) {
   if (record.worktreeMerge?.worktreeRemoved) {
     await assertWorktreeRemoved(await gitRoot(record.repoRoot ?? record.rootWorkspace ?? options?.workspace), record.worktreeMerge);
     return;
   }
   if (record.worktreeMerge?.isolation) throw retained('The isolated worktree must be removed through its journal.');
-  if (force && !record.worktreeMerge && await worktreeDirectoryMissing(record)) {
-    if (await recheck() === false) throw worktreeError('worktree-binding-changed', 'The roster changed before the worktree could be removed.');
-    return;
-  }
-  const identity = await worktreeIdentity(record, options);
+  const identity = await worktreeIdentity(record, { ...options, requireIdentity: true });
   if (identity.missing) {
-    if (force) return;
+    if (force) {
+      if (await recheck() === false) throw worktreeError('worktree-binding-changed', 'The roster changed before the worktree could be removed.');
+      return;
+    }
     throw worktreeError('worktree-unverified', 'The worktree disappeared before its removal could be verified.');
   }
   if (!force) {
-    if ((await inspectWorktree(record, options)).state !== 'clean') {
+    if ((await inspectWorktree(record, { ...options, requireIdentity: true })).state !== 'clean') {
       throw retained('The worktree has changes or its state could not be verified.');
     }
     return reclaimCleanWorktree(record, options, identity, recheck);
   }
-  if (await recheck() === false) throw worktreeError('worktree-binding-changed', 'The roster changed before the worktree could be removed.');
-  await git(identity.root, ['worktree', 'remove', '--force', '--', identity.worktreePath]);
+  const check = async () => {
+    if (await recheck() === false) throw worktreeError('worktree-binding-changed', 'The roster changed before the worktree could be removed.');
+  };
+  await check();
+  await git(identity.root, ['worktree', 'remove', '--force', '--', identity.worktreePath], { beforeRemove: async () => {
+    await worktreeIdentity(record, { ...options, requireIdentity: true, expected: identity.registration });
+    await check();
+  } });
   if (!(await worktreeIdentity(record, options)).missing) {
     throw worktreeError('worktree-remove-unverified', 'The worktree directory or Git registration remains.');
   }
 }
 
-async function reclaimCleanWorktree(record, options, { root, worktreePath: tree }, recheck) {
+async function reclaimCleanWorktree(record, options, identity, recheck) {
   if (!windows) throw retained('Exclusive file reclamation is unavailable on this platform.');
+  const { root, worktreePath: tree, registration } = identity;
   const check = async () => {
     if (await recheck() === false) throw worktreeError('worktree-binding-changed', 'The roster changed before the worktree could be removed.');
     if (await options?.shared?.(tree)) throw retained('Another roster references the worktree.');
@@ -363,6 +425,9 @@ async function reclaimCleanWorktree(record, options, { root, worktreePath: tree 
   const common = await commonDir(root);
   await withWorktreeFilesystem(fs => privateScratch(common, fs, async lane => {
     const scan = await scanSource(tree, record.worktreeBaseHead.toLowerCase(), common, root, fs);
+    if (digest(scan.rootId) !== digest(identity.rootId) || digest(scan.registration.adminId) !== digest(identity.adminId)) {
+      throw retained('The original worktree changed during the cleanup scan.');
+    }
     const proof = sourceProof(scan);
     if (String((await lstat(lane, { bigint: true })).dev) !== proof.rootId[0]) {
       throw retained('No verified same-volume worktree isolation directory is available.');
@@ -379,6 +444,7 @@ async function reclaimCleanWorktree(record, options, { root, worktreePath: tree 
     };
     await unlocked();
     await check();
+    await worktreeIdentity(record, { ...options, requireIdentity: true, expected: registration });
     const ranked = rankedEntries(manifest);
     const owned = new Set(manifest.residuals);
     for (const item of ranked.filter(({ name }) => owned.has(name))) {
@@ -423,7 +489,7 @@ async function reclaimWorktree({ root, common, options, fs, state, save, check, 
   let phase = state();
   const { path: original, source: proof } = phase;
   const confirmTarget = async () => {
-    if (await workspaceEvidence(phase.target, phase.files) !== phase.after) {
+    if (!await applicationMatches(phase)) {
       throw worktreeError('worktree-apply-unknown', 'The destination worktree or real index no longer matches the application.');
     }
   };
@@ -431,7 +497,7 @@ async function reclaimWorktree({ root, common, options, fs, state, save, check, 
   await check();
   if (!phase.isolation) {
     if (!windows) throw retained('Exclusive file reclamation is unavailable on this platform.');
-    const identity = await worktreeIdentity({ ...options.record, worktreePath: original }, options);
+    const identity = await worktreeIdentity({ ...options.record, worktreeMerge: phase }, { ...options, requireIdentity: true });
     if (identity.missing) throw retained('The source worktree disappeared before reclamation.');
     const scan = await scanSource(original, proof.base, common, root, fs);
     assertSource(scan, proof);
@@ -456,7 +522,7 @@ async function reclaimWorktree({ root, common, options, fs, state, save, check, 
       await check();
       await confirmTarget();
       await verifyLane(common, phase, fs, false);
-      await worktreeIdentity(options.record, options);
+      await worktreeIdentity({ ...options.record, worktreeMerge: phase }, { ...options, requireIdentity: true });
       const scan = await scanSource(original, proof.base, common, root, fs);
       assertSource(scan, proof);
       if (digest(await removalManifest(original, scan, ownership, fs)) !== digest(manifest) || await exists(tree)) {
@@ -588,7 +654,7 @@ function receipt(record, phase, closeRequired, error) {
  */
 export async function mergeScopedWorktree({
   record, target, options = {}, closeRequired, journal, recheck, atomicClose,
-  ownership = new Map(record.worktreeArtifacts), checkpoint,
+  ownership = new Map(record.worktreeArtifacts), checkpoint, signal,
 }) {
   let phase = record.worktreeMerge;
   closeRequired = phase?.closeRequired ?? closeRequired === true;
@@ -618,48 +684,75 @@ export async function mergeScopedWorktree({
       await check();
       if (!phase?.applied && !phase?.worktreeRemoved) {
         if (phase?.stage === 'applying') {
-          if (await workspaceEvidence(destination, phase.files) !== phase.after) {
+          if (!await applicationMatches(phase)) {
             throw worktreeError('worktree-apply-unknown', 'The earlier application cannot be proved; it will not be replayed.');
           }
           await save({ ...phase, stage: 'applied', applied: true });
         } else {
-          const { worktreePath: source, missing } = await worktreeIdentity(record, options);
-          if (missing) throw retained('The source worktree is unavailable.');
+          const identity = await worktreeIdentity(record, { ...options, requireIdentity: true });
+          if (identity.missing) throw retained('The source worktree is unavailable.');
+          const source = identity.worktreePath;
           const base = record.worktreeBaseHead;
           if (!fullSha(base) || await commitSha(source, base) !== base.toLowerCase()) {
             throw worktreeError('invalid-base-sha', 'The worktree has no verified original base.');
           }
           const scan = await scanSource(source, base, common, root, fs);
+          if (digest(scan.rootId) !== digest(identity.rootId) || digest(scan.registration.adminId) !== digest(identity.adminId)) {
+            throw worktreeError('worktree-unverified', 'The source worktree identity changed while it was scanned.');
+          }
           if (phase) assertSource(scan, phase.source);
           await step('after-source-scan', { source });
-          const prepared = await privateScratch(common, fs, async scratch => {
-            await step('before-stage', { source });
-            assertSource(await scanSource(source, base, common, root, fs), sourceProof(scan));
-            const { trial, ...snapshot } = await buildPatch({ source, target: destination, common, scan, scratch, fs });
-            const evidence = phase ? {} : snapshot.files.length ? await trial() : { after: await workspaceEvidence(destination, []) };
-            return { ...snapshot, evidence };
-          });
-          const { files, patch, sourceTree, indexTree, patchSha, evidence } = prepared;
-          if (!phase) {
-            await save({ version: 2, key: randomUUID(), path: source, target: destination, closeRequired,
-              source: sourceProof(scan), files, sourceTree, indexTree, patchSha, stage: 'prepared', ...evidence });
-          } else if (patchSha !== phase.patchSha || sourceTree !== phase.sourceTree || indexTree !== phase.indexTree
-              || digest(files) !== digest(phase.files)) throw retained('The prepared patch no longer matches its journal.');
-
-          if (files.length) {
+          const proof = sourceProof(scan);
+          const newPhase = fields => ({ version: 2, key: randomUUID(), path: source, target: destination,
+            closeRequired, source: proof, ...fields });
+          const recheckSource = () => worktreeIdentity({ ...record, worktreeMerge: phase },
+            { ...options, requireIdentity: true, expected: identity.registration });
+          const fastForward = !phase && await prepareFastForward({ source, target: destination, common, scan, fs });
+          if (fastForward) {
+            const { from, files, before, after } = fastForward;
             await step('before-apply', { source });
-            assertSource(await scanSource(source, base, common, root, fs), phase.source);
-            if (await workspaceEvidence(destination, files) !== phase.before) {
+            assertSource(await scanSource(source, base, common, root, fs), proof);
+            if (await commitSha(destination, 'HEAD') !== from || !await trackedClean(destination)
+                || await workspaceEvidence(destination, files) !== before) {
               throw worktreeError('worktree-apply-unknown', 'The destination changed before application.');
             }
-            const apply = applyArgs(phase.threeWay);
-            const opts = { env: noGitRefresh(), input: patch };
-            await git(destination, [...apply, '--check', '-'], opts);
-            await save({ ...phase, stage: 'applying' });
-            await git(destination, [...apply, '-'], opts);
+            await recheckSource();
+            await save(newPhase({ files, before, after, targetHead: scan.head, stage: 'applying' }));
+            await git(destination, [...noHooks, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', scan.head]);
             await step('after-apply', { source });
-            if (await workspaceEvidence(destination, files) !== phase.after) {
-              throw worktreeError('worktree-apply-unknown', 'The application could not be verified in the target worktree and index.');
+            if (!await applicationMatches(phase)) {
+              throw worktreeError('worktree-apply-unknown', 'The fast-forward could not be verified in the target worktree and index.');
+            }
+          } else {
+            const prepared = await privateScratch(common, fs, async scratch => {
+              await step('before-stage', { source });
+              assertSource(await scanSource(source, base, common, root, fs), proof);
+              const { trial, ...snapshot } = await buildPatch({ source, target: destination, common, scan, scratch, fs });
+              const evidence = phase ? {} : snapshot.files.length ? await trial() : { after: await workspaceEvidence(destination, []) };
+              return { ...snapshot, evidence };
+            });
+            const { files, patch, sourceTree, indexTree, patchSha, evidence } = prepared;
+            if (!phase) {
+              await save(newPhase({ files, sourceTree, indexTree, patchSha, stage: 'prepared', ...evidence }));
+            } else if (patchSha !== phase.patchSha || sourceTree !== phase.sourceTree || indexTree !== phase.indexTree
+                || digest(files) !== digest(phase.files)) throw retained('The prepared patch no longer matches its journal.');
+
+            if (files.length) {
+              await step('before-apply', { source });
+              assertSource(await scanSource(source, base, common, root, fs), phase.source);
+              if (await workspaceEvidence(destination, files) !== phase.before) {
+                throw worktreeError('worktree-apply-unknown', 'The destination changed before application.');
+              }
+              const apply = applyArgs(phase.threeWay);
+              const opts = { env: noGitRefresh(), input: patch };
+              await git(destination, [...apply, '--check', '-'], opts);
+              await recheckSource();
+              await save({ ...phase, stage: 'applying' });
+              await git(destination, [...apply, '-'], opts);
+              await step('after-apply', { source });
+              if (!await applicationMatches(phase)) {
+                throw worktreeError('worktree-apply-unknown', 'The application could not be verified in the target worktree and index.');
+              }
             }
           }
           await save({ ...phase, stage: 'applied', applied: true });
@@ -671,7 +764,7 @@ export async function mergeScopedWorktree({
       await step('before-close', {});
       await check();
       await assertWorktreeRemoved(root, phase);
-      if (await workspaceEvidence(destination, phase.files) !== phase.after) {
+      if (!await applicationMatches(phase)) {
         throw worktreeError('worktree-apply-unknown', 'The destination changed before the roster was closed.');
       }
       const complete = { ...phase, recordClosed: closeRequired, stubSaved: closeRequired,
@@ -682,7 +775,7 @@ export async function mergeScopedWorktree({
         throw worktreeError('worktree-record-close-failed', 'The worktree was removed, but the roster and stub were not committed.');
       }
       return result;
-    }));
+    }), { operation: 'merge', signal });
   } catch (error) {
     if (!phase && ['worktree-merge-conflict', 'worktree-busy'].includes(error?.code)) throw error;
     const safe = typeof error?.code === 'string' && /^(?:worktree-|invalid-base-sha|agent-running|permission-denied)/.test(error.code)

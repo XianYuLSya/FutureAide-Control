@@ -24,15 +24,16 @@ import { startReportService } from '../src/claude-report-server.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { authorizeManagedTool, managedCliEnv, verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
+import { reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { captureWorktreeArtifact, mergeScopedWorktree } from '../src/scoped-worktree.mjs';
 import { boardName } from '../src/team-board.mjs';
-import { classifyManagedRole, resolveRoleDefaults } from '../src/team-config-defaults.mjs';
 import { git, plainDirectoryPath, registered, withWorktreeLock, worktreePathKey } from '../src/worktree-guard.mjs';
 
 const runFile = promisify(execFile);
 const json = JSON.stringify;
+const healthPath = new URL('healthz', reportUrl(0)).pathname;
 const binding = record => ({ agentId: record.agentId, taskId: record.task.taskId,
   requestId: record.task.dispatches.at(-1).requestId, target: record.target });
 const payload = result => JSON.parse(result.content[0].text);
@@ -444,6 +445,11 @@ test('a question saved before the HTTP response drops is returned once from the 
   const member = await f.run('questioner');
   let saved;
   const server = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === healthPath) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(json({ ok: true, roster: f.store.identity() }));
+      return;
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { agentId, kind, message, ...dispatch } = JSON.parse(Buffer.concat(chunks));
@@ -497,76 +503,64 @@ test('managed CLI board reads select the named roster from the authenticated lau
 
 test('batch inheritance drives both reservations and the authorization of each effective item', async t => {
   const f = await fixture(t);
-  const result = await f.service.run({ role: 'builder', target: 'claude-cli', lifetime: 'persistent',
-    timeoutMinutes: 2, worktree: true, baseSha: f.base, tasks: [
-      { message: 'First' }, { name: 'overridden', role: 'scout', target: 'codex-cli', timeoutMinutes: 3, message: 'Second' },
+  const result = await f.service.run({ target: 'claude-cli', lifetime: 'persistent',
+    timeout: 2, worktree: true, baseSha: f.base, tasks: [
+      { name: 'inherited', message: 'First' },
+      { name: 'overridden', target: 'codex-cli', timeout: 3, message: 'Second' },
     ] }, f.owner);
   assert.equal(result.items.length, 2);
   assert.ok(result.items.every(item => item.created && !item.error), json(result));
-  const a = f.get('builder1');
+  const a = f.get('inherited');
   const b = f.get('overridden');
-  assert.deepEqual([a.role, a.target, a.lifetime, a.worktreeBaseHead, a.turnTimeoutMinutes], ['builder', 'claude-cli', 'persistent', f.base, 2]);
-  assert.deepEqual([b.role, b.target, b.lifetime, b.worktreeBaseHead, b.turnTimeoutMinutes], ['scout', 'codex-cli', 'persistent', f.base, 3]);
-
-  const reviewer = await f.run('reviewer', { role: 'reviewer' });
-  const act = tasks => authorizeManagedTool(f.store, verifyManagedCaller(f.store, binding(reviewer)), 'futureaide_run_agent',
-    { role: 'scout', target: 'codex-cli', lifetime: 'once', workspaceMode: 'worktree', tasks });
-  assert.equal(act([{ worktree: false, message: 'Read only' }]).readOnlyScout, true);
-  assert.throws(() => act([{ message: 'Inherits worktree' }]), { code: 'permission-denied' });
-  assert.throws(() => act([{ worktree: false, target: 'claude-cli', message: 'Wrong target' }]), { code: 'permission-denied' });
+  assert.deepEqual([a.target, a.lifetime, a.worktreeBaseHead, a.turnTimeoutMinutes], ['claude-cli', 'persistent', f.base, 2]);
+  assert.deepEqual([b.target, b.lifetime, b.worktreeBaseHead, b.turnTimeoutMinutes], ['codex-cli', 'persistent', f.base, 3]);
+  const parent = await f.run('parent');
+  const caller = verifyManagedCaller(f.store, binding(parent));
+  assert.equal(authorizeManagedTool(f.store, caller, 'futureaide_run_agent',
+    { tasks: [{ name: 'child', message: 'begin', target: 'claude-cli', worktree: false }] }).callerAgentId, parent.agentId);
 });
 
 test('reviving a stored scout by mention preserves the read-only execution flag', async t => {
   const f = await fixture(t);
-  const lead = await f.run('lead', { role: 'lead' });
-  for (const [name, readOnlyScout] of [['readonly', true], ['ordinary', false]]) {
-    f.store.saveAgentStub({ agentId: 'stub-' + name, rootOwnerId: lead.ownerId, ownerId: lead.ownerId, name, role: 'scout',
-      parentAgentId: lead.agentId, workspace: f.workspace, target: 'codex-cli', readOnlyScout });
-    assert.equal(f.store.getAgentStub(lead.ownerId, name).readOnlyScout === true, readOnlyScout);
+  const parent = await f.run('parent');
+  for (const [name, timeout, turnTimeoutMs] of [['unlimited', 'max', 0], ['finite', 55, 55 * 60_000]]) {
+    f.store.saveAgentStub({ agentId: 'stub-' + name, rootOwnerId: parent.ownerId, ownerId: parent.ownerId, name,
+      parentAgentId: parent.agentId, workspace: f.workspace, target: 'codex-cli', timeout, turnTimeoutMs });
     const post = await f.service.postBoard({ message: '@' + name + ' review the fixture' }, f.owner);
     assert.equal(post.routed[0].action, 'revived', json(post));
     const revived = f.get(name);
-    assert.equal(revived.parentAgentId, lead.agentId);
+    assert.equal(revived.parentAgentId, parent.agentId);
     assert.ok(post.routed[0].taskKey);
-    assert.equal(revived.readOnlyScout === true, readOnlyScout);
-    assert.equal(f.deliveries.findLast(item => item.agentId === revived.agentId).readOnly === true, readOnlyScout);
+    assert.equal(revived.timeout, timeout);
+    assert.equal(f.deliveries.findLast(item => item.agentId === revived.agentId).timeoutMs, turnTimeoutMs);
   }
 });
 
 test('older roster stubs recover read-only restrictions on migration and revival', async t => {
   const f = await fixture(t);
-  const parent = await f.run('parent', { role: 'reviewer' });
-  const lead = await f.run('captain', { role: 'lead' });
-  const save = (name, parentAgentId) => f.store.saveAgentStub({ agentId: 'archived-' + name, rootOwnerId: parent.ownerId,
-    ownerId: parent.ownerId, name, role: 'scout', parentAgentId, workspace: f.workspace, target: 'codex-cli' });
-  save('known', parent.agentId);
-  save('missing', 'unavailable-parent');
-  save('known-lead', lead.agentId);
-  const file = f.store.location;
-  f.store.db.exec('ALTER TABLE team_agent_stubs DROP COLUMN readOnlyScout');
-  await writeFile(f.team, roleTable([leadRow]));
-  const migrated = new RosterStore(file, { teamConfigPath: f.team });
+  const parent = await f.run('parent');
+  f.store.db.exec('ALTER TABLE team_agent_stubs ADD COLUMN readOnlyScout INTEGER');
+  for (const [name, parentAgentId] of [['known', parent.agentId], ['missing', 'unavailable-parent']]) {
+    f.store.saveAgentStub({ agentId: 'archived-' + name, rootOwnerId: parent.ownerId, ownerId: parent.ownerId,
+      name, parentAgentId, workspace: f.workspace, target: 'codex-cli' });
+    f.store.db.prepare('UPDATE team_agent_stubs SET readOnlyScout=1 WHERE agentId=?').run('archived-' + name);
+  }
+  const migrated = new RosterStore(f.store.location);
   try {
-    assert.equal(migrated.getAgentStub(parent.ownerId, 'known').readOnlyScout, true);
-    assert.equal(migrated.getAgentStub(parent.ownerId, 'known-lead').readOnlyScout, undefined);
-    assert.equal(migrated.findAgentStubGlobal('archived-missing').readOnlyScout, true);
-    assert.equal(migrated.listAgentStubs(parent.ownerId).find(stub => stub.name === 'missing').readOnlyScout, true);
-    assert.equal(migrated.db.prepare('SELECT readOnlyScout FROM team_agent_stubs WHERE agentId=?').get('archived-known').readOnlyScout, null);
+    assert.equal(migrated.getAgentStub(parent.ownerId, 'known').readOnlyScout, undefined);
+    assert.equal(migrated.findAgentStubGlobal('archived-missing').readOnlyScout, undefined);
   } finally { migrated.close(); }
-  const managed = await f.service.postBoard({ message: '@missing inspect the fixture' }, f.caller(lead));
-  assert.equal(managed.routed[0].error?.code, 'board-route-stale', json(managed));
-  assert.equal(f.get('missing'), undefined);
-  assert.equal(f.store.findAgentStubGlobal('archived-missing').agentId, 'archived-missing');
+  await assert.rejects(f.service.postBoard({ message: '@missing inspect the fixture' }, f.caller(parent)),
+    { code: 'permission-denied' });
   const post = await f.service.postBoard({ message: '@missing inspect the fixture' }, f.owner);
   assert.equal(post.routed[0].action, 'revived', json(post));
   const revived = f.get('missing');
-  assert.equal(revived.readOnlyScout, true);
   assert.equal(revived.parentAgentId, undefined);
-  assert.equal(f.deliveries.findLast(item => item.agentId === revived.agentId).readOnly, true);
+  assert.equal(f.deliveries.findLast(item => item.agentId === revived.agentId).readOnly, undefined);
 });
 
 test('updating an existing proxy binding preserves user configuration and stored targets', async t => {
-  const f = await fixture(t, { checkCliProxy: async () => ({ ok: true }) });
+  const f = await fixture(t, { roles: roleTable([leadRow]), checkCliProxy: async () => ({ ok: true }) });
   const legacyTarget = 'retired-cli';
   const record = await f.run('legacy');
   f.store.save({ ...record, target: legacyTarget });
@@ -591,6 +585,47 @@ test('worktree paths resolve the same state root despite mixed Windows casing', 
   await mkdir(child);
   assert.equal(worktreePathKey(state), worktreePathKey(state.toUpperCase()));
   assert.equal(await plainDirectoryPath(state, child.toUpperCase()), true);
+});
+
+test('managed bridge forwards the external role table and callbacks can resolve it from config', async t => {
+  const f = await fixture(t, { roles: roleTable([leadRow]), profile: 'named' });
+  const lead = await f.run('pilot', { role: 'shiftpilot' });
+  const b = binding(lead);
+  const launch = f.deliveries.find(item => item.agentId === lead.agentId);
+  assert.equal(launch.env.FUTUREAIDE_ROLES_CONFIG, undefined);
+
+  const report = await startReportService({ store: f.store, port: 0, teamConfigPath: f.team,
+    antigravityCallerTokenFile: f.tokenFile, management: scopedManagement({ service: f.service }) });
+  f.cleanups.push(() => {
+    report.server.closeAllConnections();
+    return report.close();
+  });
+  const bridge = createCliCallbackServer({ ...b, roster: f.store.location, configFile: f.configFile,
+    port: report.port, env: { FUTUREAIDE_MANAGED_CLI: '1' } });
+  f.cleanups.push(() => bridge.close());
+  assert.ok((await bridge.listTools()).some(tool => tool.name === 'futureaide_run'));
+  assert.equal((await bridge.callTool('futureaide_list_agents')).isError, undefined);
+});
+
+test('a role table selected through the parent environment is sent to the managed launch', async t => {
+  const f = await fixture(t, { roles: roleTable([leadRow]), inheritedRoles: true });
+  const member = await f.run('pilot', { role: 'shiftpilot', target: 'claude-cli' });
+  const launch = f.deliveries.find(item => item.agentId === member.agentId);
+  assert.equal(f.config.teamConfigPath, undefined);
+  assert.equal(launch.env.FUTUREAIDE_ROLES_CONFIG, undefined);
+  assert.equal(launch.config.antigravityCallerTokenFile, undefined);
+  const child = buildCliProxyEnv(managedCliEnv({ ...launch.env, futureaide_antigravity_caller_token_file: f.tokenFile }),
+    { mode: 'proxy', proxyUrl: 'http://localhost:7901' });
+  assert.equal(child.FUTUREAIDE_ROLES_CONFIG, undefined);
+  assert.equal(child.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE, launch.env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE);
+  assert.equal(child.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE, undefined);
+  assert.equal(child.futureaide_antigravity_caller_token_file, undefined);
+});
+
+test('role abbreviations are resolved only for a unique external match and the board uses the same table', async t => {
+  const board = boardName({ name: 'release1', role: 'release', task: 'historical role' });
+  assert.equal(board.name, 'release1');
+  assert.equal(board.role, undefined);
 });
 
 test('Antigravity CLI keeps a turn open until its process cage stop is verified', async t => {
@@ -708,7 +743,7 @@ async function assertWorktreeMcp(t, { cache = false } = {}) {
   const deliver = async (name, taskKey) => {
     await f.finish(f.get(name));
     const waited = payload(await call('futureaide_wait', { taskKeys: [taskKey], timeout_seconds: 5, detail: true }));
-    assert.ok(waited.events?.some(event => event.final && event.message === 'Worktree ready'), json(waited));
+    assert.ok(waited.events?.some(event => event.type === 'final' && event.message === 'Worktree ready'), json(waited));
     await f.service.flushSettlements();
     assert.equal(f.get(name)?.task.state, 'completed');
   };

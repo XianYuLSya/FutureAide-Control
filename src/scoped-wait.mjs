@@ -1,17 +1,84 @@
 import path from 'node:path';
 import { watch } from 'node:fs';
 import {
-  assertMemberPath, waitItem, terminalRound, terminalNotice, compactText, isPullOwner, isHeadlessCli, targetOf, ACTIVE,
+  assertMemberPath, waitItem, activeChildCount, terminalRound as taskTerminalRound, failedOrCancelledRound, terminalNotice, compactText, isPullOwner, isHeadlessCli, targetOf, ACTIVE,
   bareReportId, assertName, storedBodyText, effectiveTrustedCaller, sameReportId,
-  answerProjection, ownedTree,
+  answerProjection, ownedTree, managedReader, readsMemberNotices, awaitingNoticeReceipt,
 } from './scoped-projections.mjs';
-import { createHmac, createHash } from 'node:crypto';
+import { createHmac, createHash, randomUUID } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import {
   reportBodyReference, finalReportReady, REPORT_BODY_PAGE_CHARS, reportBodyPage,
   INLINE_REPORT_CHARACTERS, publishReport, reportCharacters,
 } from './report-delivery.mjs';
-import { activeManagedRequestId, submissionRef, captureNativeQuestionHistory } from './roster-store.mjs';
+import { taskFailureError } from './control-errors.mjs';
+import { isWakeConversationId } from './tool-contract.mjs';
+import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
+import { CALLBACK_EXIT_GRACE_MS } from './worker-exit-grace.mjs';
+import { activeManagedRequestId, submissionRef, captureNativeQuestionHistory, taskKeyWaitRound } from './roster-store.mjs';
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+function terminalRound(record) {
+  return record?.state === 'cleanup_failed' ? 'failed' : taskTerminalRound(record);
+}
+
+function failureFields(record, cause) {
+  const task = record?.task;
+  const cleanup = record?.state === 'cleanup_failed';
+  const failure = cause ?? (cleanup ? { ...record.error,
+    code: record.error?.code ?? 'cleanup-failed', action: 'Check the remaining processes and retry cleanup.' }
+    : task?.failure ?? task?.error ?? record?.error ?? task?.cancelError
+      ?? task?.dispatches?.findLast(dispatch => dispatch.state === 'failed')?.failure
+      ?? task?.dispatches?.findLast(dispatch => dispatch.state === 'failed')?.error);
+  const error = taskFailureError(failure, record?.lifetime);
+  return { error, reason: error };
+}
+
+function storedTaskFailure(mapping, supplement, record) {
+  if (mapping?.failure) return mapping.failure;
+  const code = mapping?.failureReason ?? (supplement?.status === 'blocked' ? supplement.reason ?? 'dispatch-failed' : undefined);
+  if (!code) return;
+  return record?.error?.code === code ? record.error : { code, message: 'The dispatched input failed.' };
+}
+
+function armDeadline(notify, deadline) {
+  if (Number.isFinite(deadline)) return setTimeout(notify, Math.min(MAX_TIMER_MS, Math.max(0, deadline - Date.now())));
+}
+
+export function cliWaitDeadline(entries, startedAt, config, store) {
+  let deadline = startedAt;
+  for (const entry of entries) {
+    const { record = entry, queued, supplementId, current } = entry ?? {};
+    const headless = record && isHeadlessCli(targetOf(record));
+    if (headless && queued) return Infinity;
+    if (!record?.task || terminalRound(record)) continue;
+    const task = record.task;
+    const dispatch = headless && supplementId
+      ? task.dispatches?.find(item => item.requestId === supplementId)
+      : task.dispatches?.findLast(item => !item.reminder && item.kind !== 'reminder');
+    // Store notifications supply the deadline when this request is admitted.
+    if (headless) {
+      if (!dispatch) return Infinity;
+      if (!dispatch.admittedAt && (dispatch.admissionAttemptAt
+          || (dispatch.accepted !== true && ['queued', 'retrying', 'sending', 'unknown'].includes(dispatch.state)))) return Infinity;
+    }
+    // A round can also wait between workers, before the next supplement has a dispatch.
+    if (headless && current && !supplementId && dispatch.state === 'completed'
+        && store?.supplements(record.agentId).some(row => row.task === task.taskId
+          && row.requestId !== dispatch.requestId && ['queued', 'sending'].includes(row.status))) return Infinity;
+    const timeout = resolveTurnTimeoutMs({
+      timeoutMs: dispatch?.timeoutMs ?? (dispatch?.timeoutMinutes === undefined ? task.turnTimeoutMs ?? record.turnTimeoutMs : undefined),
+      timeoutMinutes: dispatch?.timeoutMinutes ?? task.turnTimeoutMinutes ?? record.turnTimeoutMinutes,
+      config: config?.behavior ?? config,
+    });
+    if (timeout === 0) return Infinity;
+    const dispatchedAt = Date.parse(dispatch?.admittedAt ?? dispatch?.startedAt ?? task.startedAt);
+    const turnStart = Number.isFinite(dispatchedAt) ? (headless ? dispatchedAt : Math.max(startedAt, dispatchedAt)) : startedAt;
+    deadline = Math.max(deadline, turnStart + timeout + CALLBACK_EXIT_GRACE_MS + 1000);
+  }
+  return deadline;
+}
 
 const chainIdentity = (owner, root, byKey, selection) =>
   [owner.ownerId, owner.callerAgentId ?? null, root, byKey, selection];
@@ -43,7 +110,40 @@ function decodeChainCursor(store, owner, after) {
   return JSON.parse(payload.toString('utf8'));
 }
 
-const keyBinding = (key, mapping) => ({ id: mapping.agentId, task: mapping.taskId, key, owner: mapping.ownerId });
+const keyBinding = (key, mapping) => ({ id: mapping.agentId, task: mapping.taskId, key,
+  owner: mapping.ownerId, request: mapping.requestId });
+const hasInputBoundary = (position, baseline) =>
+  Boolean(position.input || baseline?.wake || baseline?.count || baseline?.reportCount || baseline?.nativeCount);
+const archivedPushDuringWait = (mapping, startedAt) =>
+  mapping.baseline?.pushedFinal === true && Date.parse(mapping.receipt?.deliveredAt ?? '') >= startedAt;
+const waitRoundKey = (agentId, taskId) => JSON.stringify([agentId, taskId]);
+
+export function retainedWaitMember(store, mapping, record) {
+  return record ?? mapping.baseline?.reportArchive?.member ?? mapping.baseline?.mergedOnce?.stub
+    ?? store.agentStub(mapping.agentId);
+}
+
+export function readsWaitReceipt(store, owner, mapping, member, canClaim, {
+  pullAck = mapping.baseline?.finalPullAck, allowLegacyOwnerReceipt = false,
+} = {}) {
+  if (mapping.ownerId !== owner.ownerId) return false;
+  const callerAgentId = owner.callerAgentId ?? null;
+  const knownReader = pullAck?.ownerId === owner.ownerId && Object.hasOwn(pullAck, 'callerAgentId');
+  if (pullAck && (pullAck.ownerId !== owner.ownerId || (knownReader && pullAck.callerAgentId !== callerAgentId))) return false;
+  if (!member) {
+    if (callerAgentId) return store.readsManagedWaitReceipt(mapping, owner);
+    // Pre-upgrade owner receipts can be read by their explicit key after GC.
+    return knownReader || mapping.baseline?.pushedFinal === true
+      || (allowLegacyOwnerReceipt && !pullAck && Boolean(mapping.receipt?.finalSubmissionId));
+  }
+  if (member.ownerId !== owner.ownerId || member.agentId !== mapping.agentId || (canClaim && !canClaim(member))) return false;
+  const originalRound = { ...member, task: { taskId: mapping.taskId } };
+  return readsMemberNotices(store, owner, originalRound, mapping.taskId)
+    && (!knownReader || !callerAgentId
+      || (pullAck.callerTaskId === owner.callerTaskId && Boolean(owner.callerRequestId)
+        && pullAck.callerRequestId === owner.callerRequestId
+        && owner.callerRequestId === activeManagedRequestId(managedReader(store, originalRound, mapping.taskId)?.task)));
+}
 
 export function inputWakeCursor(store, owner, root, taskKeys) {
   const selection = [...new Set(taskKeys)].sort();
@@ -98,6 +198,7 @@ export function createScopedWait({
   acknowledgePulledDeliveries, runtime, context, rootOwnerIdForRecord, permissionDenied, config,
 }) {
   const waitListeners = new Set();
+  const emptyMcpWaits = new Map();
 
   let waitWatcher, waitTimer, waitVersion, waitChanges;
 
@@ -110,15 +211,65 @@ export function createScopedWait({
     && !store.childrenOf(record.agentId).some(child => !child.closed && ACTIVE.has(child.state));
   const cliHeadlessFinal = record => terminalRound(record) === 'completed'
     && record.observation?.running !== true && unblockedHeadlessFinal(record);
-  const ownsDelivery = (owner, record, taskId) => ownsRound(record, owner.ownerId, taskId)
-    && (!owner.callerAgentId || record.parentAgentId === owner.callerAgentId);
-  const hasPendingFinal = (owner, record, submissions) => ownsDelivery(owner, record, record.task.taskId)
+  const readsMember = (owner, record, taskId) => record.ownerId !== owner.ownerId
+    || readsMemberNotices(store, owner, record, taskId);
+  const ownsDelivery = (owner, record, taskId, legacy = false) => ownsRound(record, owner.ownerId, taskId)
+    && readsMemberNotices(store, owner, record, taskId, legacy && !owner.callerAgentId);
+  const ownsFailure = (owner, record, taskId) => Boolean(record?.task?.taskId === taskId
+    && record.ownerId === owner.ownerId && readsMember(owner, record, taskId));
+  const archivedMember = mapping => mapping?.baseline?.reportArchive?.member
+    ?? mapping?.baseline?.mergedOnce?.stub ?? (mapping && store.agentStub(mapping.agentId));
+  const waitOwner = (owner, extra) => {
+    if (!owner.callerAgentId) return owner;
+    const caller = effectiveTrustedCaller(extra);
+    return { ...owner, callerTaskId: caller?.callerTaskId, callerRequestId: caller?.callerRequestId };
+  };
+  const HOLD_MS = 20_000;
+  const HOLD_RENEW_MS = 5_000;
+  /**
+   * A session's own wait claims the notices of the rounds it reads. While it listens it
+   * holds those rounds, so the monitor leaves their new notices for this wait instead of
+   * also pushing them into the session. Holds renew while the wait runs and lapse on
+   * their own if the waiting process dies. Holding is best-effort: without a hold the
+   * notice is pushed exactly as before.
+   */
+  function waitHolds(owner, claims) {
+    if (!claims || owner.callerAgentId || isPullOwner(owner)) return { set() {}, release() {} };
+    const holder = randomUUID();
+    const registered = new Map();
+    let held, selection, renewal;
+    return {
+      set(rounds) {
+        const keys = rounds.map(round => JSON.stringify([round.agentId, round.taskId]));
+        const key = JSON.stringify([...keys].sort());
+        if (key === selection || (!held && !rounds.length)) return;
+        const next = rounds.map((round, index) => ({
+          ...round, since: registered.get(keys[index]),
+        }));
+        try {
+          held = store.holdWaitRounds(holder, next, HOLD_MS);
+        } catch { return; }
+        selection = key;
+        for (const round of held) registered.set(JSON.stringify([round.agentId, round.taskId]), round.since);
+        renewal ??= setInterval(() => {
+          try { store.holdWaitRounds(holder, held, HOLD_MS); } catch { /* the next renewal retries */ }
+        }, HOLD_RENEW_MS);
+        renewal.unref?.();
+      },
+      release() {
+        clearInterval(renewal);
+        if (held !== undefined) try { store.releaseWaitHolds(holder); } catch { /* the hold lapses on its own */ }
+      },
+    };
+  }
+  const hasPendingFinal = (owner, record, submissions, selecting = false) => (selecting
+    ? ownsRound(record, owner.ownerId, record.task.taskId) : ownsDelivery(owner, record, record.task.taskId))
     && !store.hasFinalDeliveryReceipt(record.agentId, owner.ownerId, record.task.taskId)
     && (submissions.some(row => row.ownerId === owner.ownerId && row.final && row.delivery?.state !== 'blocked'
       && row.delivery?.pullAck?.ownerId !== owner.ownerId)
       || record.task.reports?.some(report => report.final && !report.failure && report.delivery?.state !== 'blocked'
         && report.delivery?.pullAck?.ownerId !== owner.ownerId));
-  const managedAnswerBinding = (owner, extra) => {
+  const managedWaitBinding = (owner, extra) => {
     const caller = effectiveTrustedCaller(extra);
     if (!owner.callerAgentId || !caller?.callerTaskId || !caller.callerRequestId) return undefined;
     return { ownerId: owner.ownerId, agentId: owner.callerAgentId,
@@ -133,15 +284,53 @@ export function createScopedWait({
       event.reportFile = publishReport(configFile, { ...event, message });
     }
   }
-  const withoutExpiredQuestions = (record, expired) => expired.size && record.observation?.questions
+  const withoutHiddenQuestions = (record, hidden) => hidden.size && record.observation?.questions
     ? { ...record, observation: { ...record.observation,
-      questions: record.observation.questions.filter(question => !expired.has(question.id)) } } : record;
+      questions: record.observation.questions.filter(question => !hidden.has(question.id)) } } : record;
+  function pushVisibility(startedAt, suppressDeliveredQuestions = false) {
+    const inFlight = new Set();
+    return (id, row, mirror, kind) => {
+      const notices = [row, mirror];
+      if (notices.some(awaitingNoticeReceipt)) {
+        inFlight.add(id);
+        return true;
+      }
+      return notices.some(notice => {
+        const attemptedAt = Date.parse(notice?.attemptedAt ?? '');
+        if (notice?.state !== 'pull_ready' && !notice?.pullAck && attemptedAt > startedAt) return true;
+        if (notice?.state !== 'delivered') return false;
+        if (kind === 'ask' && suppressDeliveredQuestions) return true;
+        const pushed = Boolean(notice.receipt) || (!notice.pullAck && Number.isFinite(attemptedAt));
+        return pushed && (inFlight.has(id) || Date.parse(notice.deliveredAt ?? '') > startedAt);
+      });
+    };
+  }
+  function hiddenQuestionIds(owner, record, submissions, pushSuppressed, expired = store.expiredQuestionIds(record)) {
+    const hidden = new Set(expired);
+    const hideEnded = owner.callerAgentId && failedOrCancelledRound(record);
+    if (hideEnded) {
+      for (const question of record.observation?.questions ?? []) hidden.add(question.id);
+    }
+    const mirrors = new Map(Object.entries(record.task?.questionNotices ?? {}).filter(([ref]) => ref.startsWith('submission:')));
+    for (const row of submissions) {
+      if (row.kind !== 'ask') continue;
+      const ref = submissionRef(row.id);
+      if (hideEnded || pushSuppressed?.(row.id, row.delivery, mirrors.get(ref), 'ask')) hidden.add(ref);
+      mirrors.delete(ref);
+    }
+    for (const [ref, notice] of mirrors) if (hideEnded || pushSuppressed?.(bareReportId(ref), undefined, notice, 'ask')) hidden.add(ref);
+    return hidden;
+  }
+
   function acknowledgeBatch(owner, deliveries, batch, pullOwnerId, rounds, options) {
     if (cliPullOwner(owner, pullOwnerId)) {
       return acknowledgePulledDeliveries(owner, deliveries, batch, pullOwnerId, rounds, options);
     }
-    if (pullOwnerId === undefined && (isPullOwner(owner) || options)) {
+    if (pullOwnerId === undefined && (isPullOwner(owner) || options?.prepare)) {
       return acknowledgePulledDeliveries(owner, deliveries, batch, undefined, rounds, options);
+    }
+    if (pullOwnerId === undefined && options?.retainedReceipts?.length) {
+      return acknowledgePulledDeliveries(owner, [], batch, undefined, [], options);
     }
   }
 
@@ -172,32 +361,48 @@ export function createScopedWait({
     return () => { waitListeners.delete(wake); if (!waitListeners.size) { waitWatcher?.close(); waitWatcher = undefined; clearInterval(waitTimer); waitTimer = undefined; } };
   }
 
-  async function waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout }, extra, pullOwnerId) {
-    const currentContract = extra?.contract === '2.6';
+  async function waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract }, extra, pullOwnerId) {
+    const startedAt = Date.now();
     const compact = currentContract && !raw;
-    const implicit = currentContract && names === undefined && taskKeys === undefined;
+    let implicit = currentContract && names === undefined && taskKeys === undefined;
     const unavailable = () => Object.assign(new Error('The original member or task is unavailable in this scope.'), {
       code: 'task-receipt-unavailable',
     });
     const invalidCursor = () => Object.assign(new Error('The wait cursor does not match this owner and task selection.'), {
       code: 'invalid-cursor',
     });
-    const byKey = implicit || taskKeys !== undefined;
-    const owner = await queryContext(extra);
-    const answerBinding = currentContract && managedAnswerBinding(owner, extra);
+    let byKey = implicit || taskKeys !== undefined;
+    const owner = waitOwner(await queryContext(extra), extra);
+    const canSee = record => (!owner.callerAgentId && record?.ownerId === owner.ownerId) || canAccessMember(owner, extra, record);
+    const managedBinding = managedWaitBinding(owner, extra);
+    const answerBinding = currentContract && managedBinding;
+    const canClaim = owner.callerAgentId ? canSee : undefined;
     const rootOwner = resolveTeamRootOwnerId(owner, extra);
-    let supplied = byKey ? taskKeys : names;
+    const continuationScope = JSON.stringify([owner.ownerId, rootOwner, owner.callerAgentId,
+      owner.callerTaskId, answerBinding?.requestId]);
+    let parsed;
+    if (after?.startsWith('wait-')) {
+      if (!implicit || !allowExtendedTimeout) throw invalidCursor();
+      const resumed = store.waitContinuation(after, continuationScope);
+      if (!resumed || resumed.barrier !== barrier) throw invalidCursor();
+      ({ implicit, parsed } = resumed);
+      byKey = parsed.identity[3];
+    }
+    const pushSuppressed = currentContract ? pushVisibility(startedAt, implicit && !raw && timeoutSeconds !== 0) : undefined;
+    const mcpWait = currentContract && extra?.mcpWait && timeoutSeconds > 0 && isWakeConversationId(owner.ownerId);
+    const caller = mcpWait && JSON.stringify([owner.ownerId, owner.callerAgentId]);
+    const lastEmpty = mcpWait && emptyMcpWaits.get(caller);
+    let supplied = parsed?.identity[4] ?? (byKey ? taskKeys : names);
     if (implicit && after === undefined) {
       supplied = [...new Set(permittedRecords(owner, extra).filter(record => {
-        if (record.closed || !record.task?.taskId || !canAccessMember(owner, extra, record)) return false;
+        if ((record.closed && record.state !== 'cleanup_failed') || !record.task?.taskId || !canSee(record)) return false;
         const state = terminalRound(record);
-        const pending = hasPendingFinal(owner, record, store.submissionsInOrder(record.agentId, record.task.taskId));
+        const pending = hasPendingFinal(owner, record, store.submissionsInOrder(record.agentId, record.task.taskId), true);
         return pending || ((!state && ACTIVE.has(record.state) && record.state !== 'idle')
-          || (state === 'failed' && ownsDelivery(owner, record, record.task.taskId) && !store.waitFailureClaimed(record)));
+          || (state === 'failed' && ownsFailure(owner, record, record.task.taskId) && !store.waitFailureClaimed(record)));
       }).map(record => store.taskChainKey(record.agentId, record.task.taskId)).filter(Boolean))];
     }
-    let parsed;
-    if (implicit && after !== undefined) {
+    if (implicit && after !== undefined && !parsed) {
       try {
         parsed = decodeChainCursor(store, owner, after);
         supplied = parsed.identity[4];
@@ -212,10 +417,10 @@ export function createScopedWait({
     if (!byKey) selection.forEach(assertMemberPath);
     const cliPull = cliPullOwner(owner, pullOwnerId);
     const resolveKey = key => store.resolveTaskKeyAnyOwner(key, { readOnly: true });
-    const member = id => store.get(id) ?? store.agentStub(id);
     const identity = chainIdentity(owner, rootOwner, byKey, selection);
     let bindings;
     let positions = {};
+    const unreadableRounds = new Set();
     if (after !== undefined) {
       try {
         parsed ??= decodeChainCursor(store, owner, after);
@@ -225,7 +430,9 @@ export function createScopedWait({
           || !parsed.positions || typeof parsed.positions !== 'object') throw invalidCursor();
       ({ bindings, positions } = parsed);
     }
-    const cursor = () => encodeChainCursor(store, owner, identity, bindings, positions, currentContract);
+    const cursor = value => encodeChainCursor(store, owner, identity, bindings, value, currentContract);
+    // The same rule acknowledgeBatch uses to decide that this wait claims what it returns.
+    const holds = waitHolds(owner, currentContract && (cliPull || pullOwnerId === undefined));
     const initialBinding = value => {
       if (byKey) {
         const mapping = resolveKey(value);
@@ -244,7 +451,8 @@ export function createScopedWait({
       return { id: record.agentId, task: record.task.taskId,
         key: store.taskChainKey(record.agentId, record.task.taskId), owner: record.ownerId };
     };
-    const deadline = timeoutSeconds === undefined ? Infinity : Date.now() + timeoutSeconds * 1000;
+    const deadline = timeoutSeconds === undefined ? Infinity : startedAt + timeoutSeconds * 1000;
+    const useTurnDeadline = allowExtendedTimeout && timeoutSeconds === undefined;
     const signal = extra?.signal;
     let timer, wake;
     let pending = new Promise(resolve => { wake = resolve; });
@@ -259,8 +467,8 @@ export function createScopedWait({
       while (true) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         if (runtime.waitsClosed) throw Object.assign(new Error('The service closed while waiting.'), { code: 'transport-lost' });
-        if (answerBinding && !store.managedWaitRecord(answerBinding)) throw unavailable();
-        const items = [], events = [], deliveries = [], rounds = [];
+        if (managedBinding && !store.managedWaitRecord(managedBinding)) throw unavailable();
+        const items = [], events = [], deliveries = [], rounds = [], heldRounds = [], inFlight = [];
         let blockers = false, settled = 0;
         const emitted = new Set();
         const candidates = [];
@@ -268,65 +476,106 @@ export function createScopedWait({
           const binding = bindings[index];
           const mapping = binding.key ? resolveKey(binding.key) : null;
           const position = positions[index] ?? {};
-          const boundary = position.input ? mapping?.baseline?.wake : undefined;
-          if (position.input && !boundary) throw unavailable();
-          const current = member(binding.id) ?? mapping?.baseline?.mergedOnce?.stub;
-          if (mapping && (mapping.agentId !== binding.id || (binding.task && mapping.taskId && mapping.taskId !== binding.task))) throw unavailable();
-          if (!canAccessMember(owner, extra, current)
-              && !(!current && !owner.callerAgentId && mapping?.ownerId === owner.ownerId && mapping.receipt)) {
+          const input = position.input === true;
+          const mappedTask = taskKeyWaitRound(mapping, input);
+          const boundary = input ? mapping?.baseline?.wake : undefined;
+          if (input && !mappedTask) throw unavailable();
+          const live = store.get(binding.id);
+          const current = live ?? archivedMember(mapping) ?? (mapping ? undefined : store.agentStub(binding.id));
+          if (binding.key && (!mapping || mapping.ownerId !== binding.owner || mapping.agentId !== binding.id
+              || (binding.request && mapping.requestId !== binding.request) || (binding.task && mappedTask !== binding.task))) {
             if (implicit) { settled++; continue; }
             throw unavailable();
           }
-          if (implicit && current?.task?.taskId !== binding.task) { settled++; continue; }
-          binding.task ??= mapping?.taskId ?? boundary?.taskId;
-          if (boundary && binding.task !== boundary.taskId) throw unavailable();
+          if (unreadableRounds.has(waitRoundKey(binding.id, mappedTask ?? binding.task))) { settled++; continue; }
+          const receiptFailure = storedTaskFailure(mapping, undefined, current);
+          const ownsRetainedReceipt = !current && mapping?.ownerId === owner.ownerId
+            && (owner.callerAgentId ? byKey && !implicit && store.readsManagedWaitReceipt(mapping, owner)
+              : mapping.receipt || receiptFailure);
+          if (!canSee(current) && !ownsRetainedReceipt) {
+            if (implicit) { settled++; continue; }
+            throw unavailable();
+          }
+          if (implicit && current?.task?.taskId !== binding.task && (live || !receiptFailure)) { settled++; continue; }
+          binding.task ??= mappedTask;
+          binding.request ??= mapping?.requestId;
           const supplement = currentContract && store.supplement(mapping?.requestId);
-          const storedFailure = mapping?.failureReason ?? (supplement?.status === 'blocked'
-            ? supplement.reason ?? 'dispatch-failed' : undefined);
-          if (storedFailure) {
-            if (currentContract && current?.task?.taskId === binding.task && hasRunningDescendants(store, current)) continue;
+          const storedFailure = receiptFailure ?? storedTaskFailure(mapping, supplement, current);
+          const isCurrent = Boolean(current?.task && current.task.taskId === binding.task);
+          const reader = !currentContract || !isCurrent || readsMember(owner, current, binding.task);
+          const failureRound = ownsFailure(owner, current, binding.task);
+          if (!reader && !(failureRound && (storedFailure || terminalRound(current) === 'failed'))) {
+            if (current.closed || terminalRound(current) || storedFailure) settled++;
+            continue;
+          }
+          if (storedFailure && !(implicit && isCurrent && terminalRound(current) === 'failed')) {
             settled++;
             blockers = true;
             if (!positions[index]?.terminal) candidates.push({ index, terminal: true,
-              event: { id: binding.key + ':failed', taskKey: binding.key, name: current?.name, type: 'failed', reason: { code: storedFailure } } });
+              event: { id: binding.key + ':failed', taskKey: binding.key,
+                name: mapping?.baseline?.failureName ?? current?.name, type: 'failed', ...failureFields(current, storedFailure) } });
             continue;
           }
-          const isCurrent = Boolean(current?.task && current.task.taskId === binding.task);
           const task = isCurrent ? current.task : binding.task ? store.historyTask(binding.id, binding.task) : null;
           if (!task) {
             if (mapping?.receipt) {
               settled++;
+              if (positions[index]?.terminal || (currentContract && archivedPushDuringWait(mapping, startedAt))
+                  || !readsWaitReceipt(store, owner, mapping, current, canClaim,
+                    { allowLegacyOwnerReceipt: byKey && !implicit })) continue;
               const envelope = mapping.receipt;
               const stored = store.storedReportBody(mapping.ownerId, binding.key, envelope.finalSubmissionId, { readOnly: true });
-              if (!positions[index]?.terminal) candidates.push({ index, terminal: true,
+              candidates.push({ index, terminal: true,
+                retainedReceipt: !current && owner.callerAgentId ? mapping : undefined,
                 ...(compact ? { finalText: stored?.body } : {}), event: {
                 id: envelope.finalSubmissionId, name: current?.name, type: 'delivered', final: true, taskKey: binding.key,
                 submissionId: envelope.finalSubmissionId, createdAt: envelope.deliveredAt,
                 ...(!compact && typeof stored?.body === 'string' ? {
+                  message: compactText(stored.body, 4000),
+                  ...(stored.body.length > 4000 ? { truncated: true } : {}),
                   body: reportBodyReference({ taskKey: binding.key, submissionId: envelope.finalSubmissionId, body: stored.body }),
                 } : {}),
               } });
               continue;
             }
-            if (!binding.task && current) { items.push({ name: current.name, state: 'queued', task: null }); continue; }
+            if (!binding.task && current) {
+              inFlight.push({ record: current, queued: true, supplementId: mapping?.requestId });
+              items.push({ name: current.name, state: 'queued', task: null });
+              continue;
+            }
             throw unavailable();
           }
           const record = isCurrent ? current : { ...current, task, state: task.state, observation: undefined, error: undefined };
-          const pullRound = ownsDelivery(owner, current, binding.task);
-          const deliveryMapping = { agentId: binding.id, taskId: binding.task };
-          if (pullRound) rounds.push(deliveryMapping);
+          const pullRound = ownsDelivery(owner, current, binding.task, !currentContract);
+          const deliveryMapping = { agentId: binding.id, taskId: binding.task, taskKey: binding.key,
+            requestId: binding.request, input };
+          if (pullRound) {
+            rounds.push(deliveryMapping);
+            if (!hasInputBoundary(position, mapping?.baseline)) heldRounds.push(deliveryMapping);
+          }
+          const submissions = store.submissionsInOrder(binding.id, binding.task);
           const expired = store.expiredQuestionIds(record);
-          const item = waitItem(withoutExpiredQuestions(record, expired), binding.key);
-          if (boundary) item.questions = [];
-          items.push(item);
+          const hidden = pushSuppressed || owner.callerAgentId
+            ? hiddenQuestionIds(owner, record, submissions, pushSuppressed, expired) : expired;
+          if (reader) {
+            const snapshotHidden = position.questions?.length ? new Set([...hidden, ...position.questions]) : hidden;
+            const item = waitItem(withoutHiddenQuestions(record, snapshotHidden), binding.key, undefined,
+              { runningChildren: isCurrent ? activeChildCount(store, binding.id) : 0 });
+            if (boundary) item.questions = [];
+            items.push(item);
+          }
           const dispatch = currentContract && task.dispatches?.find(item => item.requestId === mapping?.requestId);
           const dispatchFailure = dispatch?.state === 'failed' && dispatch.accepted !== true
             ? dispatch.failure ?? dispatch.error ?? { code: 'dispatch-failed' } : undefined;
           const state = terminalRound(record) ?? (dispatchFailure ? 'failed' : undefined);
-          if (currentContract && state === 'failed' && isCurrent && hasRunningDescendants(store, record)) continue;
+          if (currentContract && state === 'failed' && isCurrent && !failureRound && current.ownerId === owner.ownerId) {
+            settled++;
+            continue;
+          }
+          if (!state) inFlight.push({ record, current: isCurrent,
+            supplementId: supplement?.requestId ?? (dispatch?.kind === 'supplement' ? dispatch.requestId : undefined) });
           const { answered } = answerProjection(task);
           const dispatchRequestId = activeManagedRequestId(task);
-          const submissions = store.submissionsInOrder(binding.id, binding.task);
           const unanswered = new Map();
           if (isCurrent && !state && !task.cancelRequested && !task.preemption) {
             for (const [order, submission] of submissions.entries()) {
@@ -338,14 +587,14 @@ export function createScopedWait({
               });
             }
             for (const question of record.observation?.questions ?? []) {
-              if (question.state !== 'pending' || !question.id || answered.has(question.id) || expired.has(question.id)
+              if (question.state !== 'pending' || !question.id || answered.has(question.id) || hidden.has(question.id)
                   || (question.requestId && question.requestId !== dispatchRequestId)) continue;
               if (!unanswered.has(question.id)) unanswered.set(question.id, question);
             }
           }
           const oldNative = boundary && new Set(captureNativeQuestionHistory(record).slice(0, boundary.nativeCount).map(question => question.id));
           for (const question of unanswered.values()) {
-            if (position.questions?.includes(question.id)
+            if (hidden.has(question.id) || position.questions?.includes(question.id)
                 || (boundary && (question.order < boundary.count || oldNative.has(question.id)))) continue;
             blockers = true;
             candidates.push({ index, order: boundary ? question.order : undefined, question: question.id, event: {
@@ -354,10 +603,12 @@ export function createScopedWait({
             }, ...(question.submissionId && question.deliveryState !== 'blocked' && pullRound ? { delivery: { mapping: deliveryMapping,
               submissionId: question.submissionId, kind: 'ask', eventId: question.id } } : {}) });
           }
-          if (boundary && !position.terminal && (!currentContract || raw)) {
-            for (let order = Math.max(boundary.count, position.reportSubmissionIndex ?? 0); order < submissions.length; order++) {
+          if (reader && !position.terminal && boundary && (!currentContract || raw)) {
+            for (let order = Math.max(boundary?.count ?? 0, position.reportSubmissionIndex ?? 0); order < submissions.length; order++) {
               const report = submissions[order];
               if (report.kind !== 'report' || report.final || report.delivery?.silent) continue;
+              const mirror = task.reports?.find(entry => sameReportId(entry.id, report.id) || entry.sharedSubmission === report.id);
+              if (pushSuppressed?.(report.id, report.delivery, mirror?.delivery)) continue;
               blockers = true;
               candidates.push({ index, order, reportSubmissionIndex: order + 1, event: {
                 id: report.id, taskKey: binding.key, name: record.name, type: 'report', final: false,
@@ -367,9 +618,10 @@ export function createScopedWait({
                 mapping: deliveryMapping, submissionId: report.id, eventId: report.id, kind: 'report' } } : {}) });
             }
             const reports = (task.reports ?? []).filter(report => !report.failure && !report.id?.startsWith('submission:') && !report.sharedSubmission);
-            for (let offset = Math.max(boundary.reportCount, position.nativeReportIndex ?? 0); offset < reports.length; offset++) {
+            for (let offset = Math.max(boundary?.reportCount ?? 0, position.nativeReportIndex ?? 0); offset < reports.length; offset++) {
               const report = reports[offset];
               if (report.final) continue;
+              if (pushSuppressed?.(report.id, undefined, report.delivery)) continue;
               const id = report.id ?? binding.id + ':' + binding.task + ':report:' + offset;
               blockers = true;
               candidates.push({ index, nativeReportIndex: offset + 1, event: {
@@ -383,29 +635,36 @@ export function createScopedWait({
           const final = [...submissions].reverse().find(row => row.kind === 'report' && row.final === true
             && (!currentContract || row.ownerId === record.ownerId));
           const projectedFinal = [...(task.reports ?? [])].reverse().find(report => report.final && !report.failure);
+          const pullAck = final?.delivery?.pullAck ?? projectedFinal?.delivery?.pullAck;
+          if (pullAck && mapping?.ownerId === owner.ownerId
+              && !readsWaitReceipt(store, owner, { ...mapping, taskId: binding.task }, current, canClaim, { pullAck })) {
+            settled++;
+            continue;
+          }
           if (implicit && (state === 'failed' ? store.waitFailureClaimed(record)
               : (state || final || projectedFinal) && !hasPendingFinal(owner, record, submissions))) {
             settled++;
             continue;
           }
-          const reportReady = finalReportReady(projectedFinal)
+          const finalId = final?.id ?? bareReportId(projectedFinal?.id);
+          const reportReady = !pushSuppressed?.(finalId, final?.delivery, projectedFinal?.delivery) && (finalReportReady(projectedFinal)
             || ['delivered', 'pull_ready'].includes(final?.delivery?.state)
             || ((final || projectedFinal) && cliHeadlessFinal(record)
               && (!currentContract || !hasRunningDescendants(store, record)) && (cliPull
                 ? pullRound && (!final || final.ownerId === pullOwnerId)
-                : currentContract ? pullRound : Boolean(final) && isPullOwner(owner)));
+                : currentContract ? pullRound : Boolean(final) && isPullOwner(owner))));
           if ((!pendingInput && !unanswered.size && (reportReady || state === 'completed' && !projectedFinal && !final))
               || state === 'failed' || state === 'cancelled') {
             settled++;
             blockers ||= state === 'failed' || state === 'cancelled';
             if (position.terminal) continue;
-            const submissionId = final?.id ?? (projectedFinal && bareReportId(projectedFinal.id));
+            const submissionId = finalId;
             const includeReport = submissionId && reportReady && state !== 'failed' && state !== 'cancelled';
             const type = includeReport ? 'final' : state ?? 'completed';
             const id = includeReport ? submissionId : binding.id + ':' + binding.task + ':' + type;
             const stored = includeReport && mapping && store.storedReportBody(mapping.ownerId, binding.key, submissionId, { readOnly: true });
             const reportText = stored?.body ?? final?.message ?? projectedFinal?.message;
-            const reason = currentContract ? task.error ?? record.error ?? task.cancelError ?? dispatchFailure : record.error;
+            const reason = task.error ?? record.error ?? task.cancelError;
             const lastActivity = task.lastActivity ?? task.lastStep;
             candidates.push({ index, terminal: true, event: {
               id, type, taskKey: binding.key, name: record.name,
@@ -414,11 +673,11 @@ export function createScopedWait({
                 ...(!compact && binding.key && typeof reportText === 'string' ? {
                   body: reportBodyReference({ taskKey: binding.key, submissionId, body: reportText }),
                 } : {}) } : {}),
-              ...(!includeReport && (reason || lastActivity) ? { reason: {
+              ...(type === 'failed' ? failureFields(record, dispatchFailure) : !includeReport && (reason || lastActivity) ? { reason: {
                 ...(typeof reason === 'string' ? { message: reason } : reason), ...(lastActivity ? { lastActivity } : {}),
               } } : {}),
             }, ...(includeReport && compact ? { finalText: reportText } : {}),
-            ...(implicit && state === 'failed' && pullRound ? { failure: { ...deliveryMapping, eventId: id } } : {}),
+            ...(state === 'failed' && isCurrent && failureRound && terminalRound(record) === 'failed' ? { failure: { ...deliveryMapping, eventId: id } } : {}),
             ...(includeReport && pullRound && (final?.delivery ?? projectedFinal?.delivery)?.state !== 'blocked'
               && (!final || final.ownerId === owner.ownerId) ? { delivery: { mapping: deliveryMapping,
               submissionId, eventId: id, kind: 'report', final: true, taskReport: !final } } : {}) });
@@ -427,10 +686,26 @@ export function createScopedWait({
         const allSettled = settled === bindings.length;
         const answerReady = answerBinding && store.parentAnswers(answerBinding).length > 0;
         const ready = answerReady || (barrier === 'all' ? blockers || allSettled : candidates.length > 0 || allSettled);
-        const timedOut = Date.now() >= deadline;
+        const activeBinding = mcpWait && inFlight.length && JSON.stringify([
+          owner.callerTaskId, answerBinding?.requestId,
+          inFlight.map(({ record, supplementId, queued }) =>
+            JSON.stringify([record.agentId, queued ? null : record.task?.taskId, supplementId])).sort(),
+        ]);
+        if (activeBinding && activeBinding === lastEmpty && !ready && !candidates.length) {
+          const continuation = store.saveWaitContinuation(continuationScope, {
+            implicit, barrier, parsed: { v: 1, identity, bindings, positions },
+          });
+          throw Object.assign(new Error('Run wakeCmd in the background to continue waiting.'), {
+            code: 'wait-use-cli',
+            wakeCmd: `futureaide-wait -c ${owner.ownerId} --barrier ${barrier} --after ${continuation}`,
+          });
+        }
+        const waitUntil = useTurnDeadline && inFlight.length ? cliWaitDeadline(inFlight, startedAt, config, store) : deadline;
+        const timedOut = Date.now() >= waitUntil;
         if (ready || timedOut) {
           let size = 0;
-          const returned = [], failures = [];
+          const returned = [], failures = [], retainedReceipts = [];
+          const nextPositions = { ...positions };
           candidates.sort((a, b) => a.index - b.index || (a.order ?? Infinity) - (b.order ?? Infinity));
           for (const item of candidates) {
             const duplicate = emitted.has(item.event.id);
@@ -440,7 +715,7 @@ export function createScopedWait({
               if (compact) continue;
               break;
             }
-            const position = positions[item.index] ??= {};
+            const position = nextPositions[item.index] = { ...nextPositions[item.index] };
             if (item.question) position.questions = [...(position.questions ?? []), item.question];
             if (item.reportSubmissionIndex) position.reportSubmissionIndex = item.reportSubmissionIndex;
             if (item.nativeReportIndex) position.nativeReportIndex = item.nativeReportIndex;
@@ -452,42 +727,70 @@ export function createScopedWait({
             returned.push(item);
             if (item.delivery) deliveries.push(item.delivery);
             if (item.failure) failures.push(item.failure);
+            if (item.retainedReceipt) retainedReceipts.push({ mapping: item.retainedReceipt, submissionId: item.event.submissionId });
           }
           // The CLI uses the extended timeout path and only exposes cursors in raw mode.
-          const nextCursor = compact && allowExtendedTimeout ? undefined : cursor();
+          const nextCursor = compact && allowExtendedTimeout ? undefined : cursor(nextPositions);
           const prepare = (skipped = new Set(), configFile) => {
             for (const item of returned) {
               if (skipped.has(item.event.id) || typeof item.finalText !== 'string') continue;
               const binding = bindings[item.index];
+              if (!binding.key) {
+                const current = store.get(binding.id);
+                if (!canSee(current) || binding.owner !== owner.ownerId || !ownsDelivery(owner, current, binding.task)
+                    || !current.task.requestId) throw unavailable();
+                item.event.taskKey = store.saveTaskKey(owner.ownerId, binding.id, current.task.requestId, binding.task);
+                prepareFinal(item.event, item.finalText, configFile);
+                continue;
+              }
               const mapping = resolveKey(binding.key);
-              const current = member(binding.id) ?? mapping?.baseline?.mergedOnce?.stub
-                ?? store.archivedReportMembers(rootOwner).find(record => record.agentId === binding.id);
-              if (!mapping || mapping.agentId !== binding.id || mapping.taskId !== binding.task
-                  || (!canAccessMember(owner, extra, current) && (current || owner.callerAgentId || mapping.ownerId !== owner.ownerId))) {
-                throw unavailable();
+              if (!mapping || mapping.ownerId !== binding.owner || mapping.agentId !== binding.id
+                  || mapping.requestId !== binding.request
+                  || taskKeyWaitRound(mapping, positions[item.index]?.input === true) !== binding.task) throw unavailable();
+              const current = retainedWaitMember(store, mapping, store.get(binding.id));
+              if (mapping.receipt && mapping.receipt.finalSubmissionId === item.event.submissionId) {
+                if (!readsWaitReceipt(store, owner, mapping, current, canClaim,
+                  { allowLegacyOwnerReceipt: item.event.type === 'delivered' && byKey && !implicit })) throw unavailable();
+              } else {
+                const visible = current ?? store.archivedReportMembers(rootOwner).find(record => record.agentId === binding.id);
+                if (item.event.type === 'delivered'
+                    || (!canSee(visible) && (visible || owner.callerAgentId || mapping.ownerId !== owner.ownerId))) throw unavailable();
               }
               prepareFinal(item.event, item.finalText, configFile);
             }
           };
-          // Legacy waits retain their existing budget and receipt behaviour.
-          const options = currentContract ? { answerBinding, implicit, failures, prepare } : undefined;
+          const options = { startedAt, managedBinding, canClaim, retainedReceipts, legacy: !currentContract,
+            ...(currentContract ? { pushSuppressed, answerBinding, implicit, failures, prepare } : {}) };
           const reportResult = acknowledgeBatch(owner, deliveries, events, pullOwnerId, rounds, options);
+          if (reportResult?.rescan) {
+            for (const mapping of reportResult.unreadableRounds ?? []) {
+              unreadableRounds.add(waitRoundKey(mapping.agentId, mapping.taskId));
+            }
+            continue;
+          }
           if (compact && !reportResult) prepare();
           const parentAnswers = reportResult?.parentAnswers ?? [];
           const visible = reportResult?.skipped.size ? events.filter(event => !reportResult.skipped.has(event.id)) : events;
           if (currentContract && answerReady && !parentAnswers.length && !visible.length && !timedOut && !allSettled) continue;
-          return { items, events: visible, ...(nextCursor ? { nextCursor } : {}), notListed: [], timedOut: timedOut && !ready,
+          if (mcpWait) {
+            if (activeBinding && timedOut && !ready && !visible.length && !parentAnswers.length) emptyMcpWaits.set(caller, activeBinding);
+            else emptyMcpWaits.delete(caller);
+          }
+          return { items, events: visible,
+            ...(nextCursor ? { nextCursor } : {}), notListed: [], timedOut: timedOut && !ready,
             ...(currentContract ? { parentAnswers } : {}),
-            ...(Object.values(positions).some(position => position.input) ? { settled: allSettled } : {}),
+            ...(Object.values(nextPositions).some(position => position.input) ? { settled: allSettled } : {}),
             reason: visible.length || parentAnswers.length ? 'event' : timedOut && !ready ? 'timeout' : 'empty' };
         }
         const before = pending;
-        if (Number.isFinite(deadline)) timer = setTimeout(notify, Math.max(0, deadline - Date.now()));
+        holds.set(heldRounds);
+        timer = armDeadline(notify, waitUntil);
         await before;
         clearTimeout(timer);
       }
     } finally {
       clearTimeout(timer);
+      holds.release();
       unsubscribe();
       signal?.removeEventListener('abort', notify);
     }
@@ -496,8 +799,10 @@ export function createScopedWait({
   async function entryWait({ names, taskKeys, after, timeoutSeconds,
     barrier, allowExtendedTimeout = false,
     legacyKeys = false, followChain = false, surface, raw = false } = {}, extra, pullOwnerId) {
-    barrier ??= extra?.contract === '2.6' ? 'all' : 'any';
-    const maxTimeout = allowExtendedTimeout === true ? 86400 : 45;
+    const startedAt = Date.now();
+    const currentContract = !legacyKeys && extra?.contract === '2.6';
+    barrier ??= currentContract ? 'all' : 'any';
+    const maxTimeout = allowExtendedTimeout === true ? Number.MAX_SAFE_INTEGER / 1000 : 45;
     if (timeoutSeconds !== undefined && (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > maxTimeout)) {
       throw new Error(allowExtendedTimeout === true ? `Wait between 0 and ${maxTimeout} seconds.` : 'Wait between 0 and 45 seconds.');
     }
@@ -506,11 +811,14 @@ export function createScopedWait({
     }
     if (names && taskKeys) throw new Error('Use names or taskKeys, not both.');
     if (followChain || (names !== undefined && surface === 'v2.5')
-        || (extra?.contract === '2.6' && (!raw || (names === undefined && taskKeys === undefined)))) {
-      return waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout }, extra, pullOwnerId);
+        || (currentContract && (!raw || taskKeys === undefined))) {
+      return waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract }, extra, pullOwnerId);
     }
-    const owner = await (allowExtendedTimeout || extra?.contract === '2.6' ? queryContext(extra) : context(extra));
-    const answerBinding = extra?.contract === '2.6' && managedAnswerBinding(owner, extra);
+    const owner = waitOwner(await (allowExtendedTimeout || currentContract ? queryContext(extra) : context(extra)), extra);
+    const pushSuppressed = currentContract ? pushVisibility(startedAt) : undefined;
+    const managedBinding = managedWaitBinding(owner, extra);
+    const answerBinding = currentContract && managedBinding;
+    const canClaim = owner.callerAgentId ? record => canAccessMember(owner, extra, record) : undefined;
     const cliPull = cliPullOwner(owner, pullOwnerId);
     const legacyAntigravity = cliPull && legacyKeys && effectiveTrustedCaller(extra)?.source === 'antigravity';
     const keyOptions = { readOnly: allowExtendedTimeout };
@@ -532,14 +840,19 @@ export function createScopedWait({
         for (const id of selectedIds) {
           const record = store.get(id);
           if (!record) { notListed.add(selected.find(item => item.agentId === id).name); continue; }
+          if (currentContract && record.task?.taskId && !readsMember(owner, record, record.task.taskId)
+              && !(terminalRound(record) === 'failed' && ownsFailure(owner, record, record.task.taskId))) continue;
           const taskKey = record.task?.requestId
             ? store.taskKeyForRequest(record.ownerId, record.task.requestId)
               ?? store.saveTaskKey(record.ownerId, record.agentId, record.task.requestId, record.task.taskId)
             : undefined;
-          items.push(waitItem(withoutExpiredQuestions(record, store.expiredQuestionIds(record)),
-            taskKey, storedBodyText(store, record, taskKey)));
+          const hidden = pushSuppressed && record.task?.taskId
+            ? hiddenQuestionIds(owner, record, store.submissionsInOrder(record.agentId, record.task.taskId), pushSuppressed)
+            : store.expiredQuestionIds(record);
+          items.push(waitItem(withoutHiddenQuestions(record, hidden), taskKey, storedBodyText(store, record, taskKey),
+            { runningChildren: activeChildCount(store, record.agentId) }));
         }
-        if (!selectedIds.length || notListed.size || items.some(item => item.error ||
+        if (!items.length || notListed.size || items.some(item => item.error ||
             ['awaiting_input', 'awaiting_report', 'cancelled', 'idle', 'delivery_pending', 'cleanup_failed', 'failed'].includes(item.state))) break;
         if (Date.now() >= deadline) break;
         if (extra?.signal?.aborted) throw extra.signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -559,6 +872,8 @@ export function createScopedWait({
       store.taskKeyForRequest(record.ownerId, record.task.requestId)
       ?? store.saveTaskKey(record.ownerId, record.agentId, record.task.requestId, record.task.taskId));
     const selection = [...new Set(keys)].sort();
+    const bindings = new Map();
+    const unreadableRounds = new Set();
     const selectionHash = createHash('sha256').update(JSON.stringify([owner.ownerId, selection])).digest('base64url');
     const keyIndexes = new Map(selection.map((key, index) => [key, String(index)]));
     let positions = {};
@@ -573,7 +888,8 @@ export function createScopedWait({
       }
     }
     const cursor = value => Buffer.from(JSON.stringify({ selection: selectionHash, positions: value ?? positions })).toString('base64url');
-    const deadline = timeoutSeconds === undefined ? Infinity : Date.now() + timeoutSeconds * 1000;
+    const deadline = timeoutSeconds === undefined ? Infinity : startedAt + timeoutSeconds * 1000;
+    const useTurnDeadline = allowExtendedTimeout && timeoutSeconds === undefined;
     const signal = extra?.signal;
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     let timer, wake;
@@ -581,38 +897,41 @@ export function createScopedWait({
     const notify = () => { const resolve = wake; pending = new Promise(next => { wake = next; }); resolve(); };
     const unsubscribe = subscribeWait(notify);
     signal?.addEventListener('abort', notify, { once: true });
+    const holds = waitHolds(owner, currentContract && cliPull);
     try {
       while (true) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         if (runtime.waitsClosed) throw Object.assign(new Error('The service closed while waiting.'), { code: 'transport-lost' });
-        if (answerBinding && !store.managedWaitRecord(answerBinding)) {
+        if (managedBinding && !store.managedWaitRecord(managedBinding)) {
           throw Object.assign(new Error('The managed caller round changed during wait.'), { code: 'task-receipt-unavailable' });
         }
-        const events = [], items = [], initialPositions = new Map(), keySettled = new Map(), pullDeliveries = [], rounds = [];
+        const events = [], items = [], initialPositions = new Map(), keySettled = new Map(), pullDeliveries = [], failures = [], rounds = [], heldRounds = [], inFlight = [];
+        const retainedReceipts = [];
         const eventOffsets = new Map();
         for (const key of selection) {
           const cursorIndex = keyIndexes.get(key);
-          let mapping = store.resolveTaskKey(owner.ownerId, key, keyOptions);
-          if (!mapping) {
+          const binding = bindings.get(key);
+          let mapping = store.resolveTaskKey(binding?.ownerId ?? owner.ownerId, key, keyOptions);
+          if (!mapping && !binding) {
             const cross = store.resolveTaskKeyAnyOwner(key, keyOptions);
-            const crossRec = cross ? store.get(cross.agentId) : undefined;
+            const crossRec = cross && store.get(cross.agentId);
             if (cross && crossRec && rootOwnerIdForRecord(crossRec) === rootOwnerId) {
               mapping = cross;
             }
           }
-          if (mapping && effectiveTrustedCaller(extra)?.source === "managed-cli"
-              && !canAccessMember(owner, extra, store.get(mapping.agentId)
-                ?? store.listAgentStubs(rootOwnerId).find(stub => stub.agentId === mapping.agentId))) mapping = null;
+          if (mapping && effectiveTrustedCaller(extra)?.source === 'managed-cli') {
+            const member = store.get(mapping.agentId) ?? archivedMember(mapping);
+            if (!canAccessMember(owner, extra, member)
+                && !(!member && taskKeys && store.readsManagedWaitReceipt(mapping, owner))) mapping = null;
+          }
           if (!mapping) throw Object.assign(new Error('Task receipt is unavailable for this owner.'), { code: 'task-receipt-unavailable' });
           const effectiveKeyOwner = mapping.ownerId ?? owner.ownerId;
           if (mapping.receipt?.expired) throw Object.assign(new Error('Task receipt has expired.'), { code: 'task-receipt-expired' });
-          if (mapping.failureReason) throw Object.assign(new Error('The dispatched input failed.'), { code: mapping.failureReason, requestId: mapping.requestId });
           const record = store.get(mapping.agentId);
           if (record && record.ownerId !== owner.ownerId && rootOwnerIdForRecord(record) !== rootOwnerId) {
             throw Object.assign(new Error('Task receipt is unavailable.'), { code: 'task-receipt-unavailable' });
           }
           const supplement = store.supplement(mapping.requestId);
-          if (supplement?.status === 'blocked') throw Object.assign(new Error('The dispatched input failed.'), { code: supplement.reason ?? 'dispatch-failed', requestId: mapping.requestId });
           if (!mapping.taskId) {
             if (supplement?.status === 'accepted' && supplement.task) {
               store.saveTaskKey(effectiveKeyOwner, mapping.agentId, mapping.requestId, supplement.task);
@@ -620,33 +939,68 @@ export function createScopedWait({
             }
           }
           if (!record && !mapping?.receipt) mapping = store.resolveTaskKey(effectiveKeyOwner, key, keyOptions);
-          if (!mapping) throw Object.assign(new Error('Task receipt is unavailable.'), { code: 'task-receipt-unavailable' });
-          if (mapping.failureReason) throw Object.assign(new Error('The dispatched input failed.'), { code: mapping.failureReason, requestId: mapping.requestId });
-          if (mapping.receipt) {
+          if (!mapping || (binding && (mapping.agentId !== binding.agentId || mapping.requestId !== binding.requestId
+              || (binding.taskId && mapping.taskId !== binding.taskId)))) {
+            throw Object.assign(new Error('Task receipt is unavailable.'), { code: 'task-receipt-unavailable' });
+          }
+          bindings.set(key, mapping);
+          if (unreadableRounds.has(waitRoundKey(mapping.agentId, mapping.taskId))) {
             keySettled.set(key, true);
-            if (!positions[cursorIndex]?.delivered) {
-              const receiptBody = store.storedReportBody(effectiveKeyOwner, key, mapping.receipt.finalSubmissionId, keyOptions);
+            continue;
+          }
+          const storedFailure = storedTaskFailure(mapping, supplement, record);
+          if (storedFailure) {
+            keySettled.set(key, true);
+            if (!positions[cursorIndex]?.terminal && (!currentContract || !record || record.ownerId !== owner.ownerId
+                || record.task?.taskId !== mapping.taskId || ownsFailure(owner, record, mapping.taskId))) {
+              const member = record ?? archivedMember(mapping);
+              events.push({ id: key + ':terminal:failed', taskKey: key, name: mapping.baseline?.failureName ?? member?.name,
+                type: 'failed', ...failureFields(member, storedFailure) });
+            }
+            continue;
+          }
+          if (currentContract && mapping.taskId && record?.task?.taskId === mapping.taskId
+              && !readsMember(owner, record, mapping.taskId)) {
+            const state = terminalRound(record);
+            if (state === 'failed' && ownsFailure(owner, record, mapping.taskId) && !positions[cursorIndex]?.terminal) {
+              events.push({ id: key + ':terminal:failed', taskKey: key, name: record.name, type: state,
+                source: 'task', ...failureFields(record), createdAt: record.task.finishedAt });
+            }
+            keySettled.set(key, Boolean(record.closed || state));
+            continue;
+          }
+          if (mapping.receipt && !(record?.state === 'cleanup_failed' && record.task?.taskId === mapping.taskId)) {
+            keySettled.set(key, true);
+            const member = retainedWaitMember(store, mapping, record);
+            if (!positions[cursorIndex]?.delivered && !(currentContract && archivedPushDuringWait(mapping, startedAt))
+                && readsWaitReceipt(store, owner, mapping, member, canClaim, { allowLegacyOwnerReceipt: Boolean(taskKeys) })) {
+              const { finalSubmissionId: submissionId } = mapping.receipt;
+              const eventId = key + ':delivered:' + submissionId;
+              const receiptBody = store.storedReportBody(effectiveKeyOwner, key, submissionId, keyOptions);
               const receiptMsg = receiptBody && !receiptBody.error ? receiptBody.body : undefined;
-              events.push({ id: key + ':delivered:' + mapping.receipt.finalSubmissionId, taskKey: key, type: 'delivered', final: true, createdAt: mapping.receipt.deliveredAt,
-                submissionId: mapping.receipt.finalSubmissionId,
+              events.push({ id: eventId, taskKey: key, type: 'delivered', final: true, createdAt: mapping.receipt.deliveredAt,
+                submissionId,
                 ...(receiptMsg !== undefined ? { message: compactText(receiptMsg, 4000), ...(receiptMsg.length > 4000 ? { truncated: true } : {}) } : {}),
                 ...(mapping.receipt.release ? { tree: mapping.receipt.release } : {}),
                 body: receiptBody && !receiptBody.error
-                  ? reportBodyReference({ taskKey: key, submissionId: mapping.receipt.finalSubmissionId, body: receiptBody.body })
+                  ? reportBodyReference({ taskKey: key, submissionId, body: receiptBody.body })
                   : undefined });
+              if (!member && owner.callerAgentId) retainedReceipts.push({ eventId, mapping, submissionId });
             }
             continue;
           }
           if (!record) throw Object.assign(new Error('Task receipt is unavailable.'), { code: 'task-receipt-unavailable' });
-          if (!mapping.taskId) { keySettled.set(key, false); items.push({ name: record.name, state: 'queued', task: null }); continue; }
+          if (!mapping.taskId) {
+            keySettled.set(key, false);
+            inFlight.push({ record, queued: true });
+            items.push({ name: record.name, state: 'queued', task: null });
+            continue;
+          }
           const task = record.task?.taskId === mapping.taskId ? record.task : store.historyTask(mapping.agentId, mapping.taskId);
           if (!task) throw Object.assign(new Error('The original task is unavailable.'), { code: 'task-receipt-unavailable' });
           const answer = (task.answers ?? []).find(item => item.answerId === mapping.requestId);
           if (answer?.undelivered) throw Object.assign(new Error('The answer was not delivered.'), { code: answer.undelivered, requestId: mapping.requestId });
           const dispatch = (task.dispatches ?? []).find(item => item.requestId === mapping.requestId);
-          if (dispatch?.state === 'failed' && dispatch.accepted !== true) {
-            throw Object.assign(new Error('The dispatched task failed to send.'), { code: dispatch.failure?.code ?? dispatch.error?.code ?? 'dispatch-failed', requestId: mapping.requestId, detail: dispatch.failure ?? dispatch.error });
-          }
           const taskRecord = task === record.task ? record : { ...record, task, state: task.state, observation: undefined, error: undefined };
           const baseline = mapping.baseline ?? { count: 0, reportCount: 0, nativeCount: 0 };
           const position = positions[cursorIndex] ?? { count: baseline.count ?? 0, reportCount: baseline.reportCount ?? 0, nativeCount: baseline.nativeCount ?? 0 };
@@ -658,25 +1012,37 @@ export function createScopedWait({
             return stored && !stored.error ? stored.body : undefined;
           };
           const latestReport = (task.reports ?? []).filter(report => !report.failure).at(-1);
+          const pullAck = allTaskSubmissions.findLast(row => row.kind === 'report' && row.final)?.delivery?.pullAck
+            ?? task.reports?.findLast(report => report.final && !report.failure)?.delivery?.pullAck;
+          if (pullAck && mapping.ownerId === owner.ownerId
+              && !readsWaitReceipt(store, owner, mapping, record, canClaim, { pullAck })) {
+            keySettled.set(key, true);
+            continue;
+          }
           const expired = store.expiredQuestionIds(taskRecord);
-          items.push(waitItem(withoutExpiredQuestions(taskRecord, expired), key,
-            latestReport?.id ? exactBody(bareReportId(latestReport.id)) : undefined));
-          const pullRound = ownsDelivery(owner, record, mapping.taskId);
-          if (pullRound) rounds.push(mapping);
-          const headlessReady = cliPull
-            ? pullRound && cliHeadlessFinal(record)
-            : unblockedHeadlessFinal(record);
+          const hidden = pushSuppressed || owner.callerAgentId
+            ? hiddenQuestionIds(owner, taskRecord, allTaskSubmissions, pushSuppressed, expired) : expired;
+          items.push(waitItem(withoutHiddenQuestions(taskRecord, hidden), key,
+            latestReport?.id ? exactBody(bareReportId(latestReport.id)) : undefined,
+            { runningChildren: taskRecord === record ? activeChildCount(store, record.agentId) : 0 }));
+          const pullRound = ownsDelivery(owner, record, mapping.taskId, !currentContract);
+          if (pullRound) {
+            rounds.push(mapping);
+            if (!hasInputBoundary(position, baseline)) heldRounds.push(mapping);
+          }
+          const headlessReady = pullRound && cliHeadlessFinal(taskRecord);
           const legacyFinal = legacyAntigravity && pullRound ? allTaskSubmissions.find(row => row.final) : undefined;
           const legacyReadyId = legacyFinal && legacyAntigravityFinalReady(store, record, legacyFinal, allTaskSubmissions)
             ? legacyFinal.id : undefined;
           for (let index = 0; index < submissions.length; index++) {
             const submission = submissions[index];
             if (submission.delivery?.silent) continue;
-            if (submission.kind === 'ask' && expired.has(submissionRef(submission.id))) continue;
-            const bodyText = submission.kind === 'report' ? exactBody(submission.id) : undefined;
-            const message = bodyText ?? submission.message;
+            if (submission.kind === 'ask' && hidden.has(submissionRef(submission.id))) continue;
             const reportForSubmission = (task.reports ?? []).find(report =>
               sameReportId(report.id, submission.id) || report.sharedSubmission === submission.id);
+            if (submission.kind === 'report' && pushSuppressed?.(submission.id, submission.delivery, reportForSubmission?.delivery)) continue;
+            const bodyText = submission.kind === 'report' ? exactBody(submission.id) : undefined;
+            const message = bodyText ?? submission.message;
             const waitingForRelease = submission.final === true
               && !['delivered', 'blocked', 'pull_ready'].includes(submission.delivery?.state)
               && !headlessReady && submission.id !== legacyReadyId
@@ -684,7 +1050,6 @@ export function createScopedWait({
             const eventId = key + ':submission:' + submission.id;
             eventOffsets.set(eventId, (position.count ?? 0) + index + 1);
             const evt = { id: eventId, taskKey: key, name: record.name,
-              ...(record.role ? { role: record.role } : {}),
               type: submission.kind === 'ask' ? 'question' : submission.final ? 'final' : 'report',
               message: compactText(message, 4000),
               ...(typeof message === 'string' && message.length > 4000 ? { truncated: true } : {}),
@@ -708,13 +1073,13 @@ export function createScopedWait({
             && (!report.sharedSubmission));
           for (let index = position.reportCount ?? 0; index < reports.length; index++) {
             const report = reports[index];
+            if (pushSuppressed?.(report.id, undefined, report.delivery)) continue;
             const submissionId = typeof report.id === 'string' ? report.id : undefined;
             const bodyText = submissionId ? exactBody(submissionId) : undefined;
             const message = bodyText ?? report.message;
             const waitingForRelease = report.final === true && !headlessReady && !finalReportReady(report);
             const eventId = key + ':report:' + (report.id ?? index);
             events.push({ id: eventId, taskKey: key, name: record.name,
-              ...(record.role ? { role: record.role } : {}),
               type: report.final ? 'final' : 'report', source: 'task-report',
               message: compactText(message, 4000),
               ...(typeof message === 'string' && message.length > 4000 ? { truncated: true } : {}),
@@ -729,20 +1094,31 @@ export function createScopedWait({
             }
           }
           // Old rosters may have only the last observation; read it without a write.
-          const nativeQuestions = task === record.task ? captureNativeQuestionHistory(taskRecord) : (task.nativeQuestions ?? []);
+          const hideEnded = owner.callerAgentId && failedOrCancelledRound(taskRecord);
+          const nativeQuestions = hideEnded ? []
+            : task === record.task ? captureNativeQuestionHistory(taskRecord) : (task.nativeQuestions ?? []);
           for (let index = position.nativeCount ?? 0; index < nativeQuestions.length; index++) {
             const question = nativeQuestions[index];
-            if (expired.has(question.id)) continue;
+            if (hidden.has(question.id)) continue;
             const eventId = key + ':native:' + question.id;
             eventOffsets.set(eventId, index + 1);
             events.push({ id: eventId, taskKey: key, name: record.name,
-              ...(record.role ? { role: record.role } : {}),
               type: 'question', source: 'native', message: compactText(question.message, 4000), createdAt: question.createdAt });
           }
-          const state = task === record.task ? terminalRound(record) : (['completed', 'failed', 'cancelled'].includes(task?.state) ? task.state : undefined);
-          const heldFailure = extra?.contract === '2.6' && state === 'failed' && task === record.task
-            && hasRunningDescendants(store, record);
-          if (state && !heldFailure && !positions[cursorIndex]?.terminal) events.push({ id: key + ':terminal:' + state, taskKey: key, name: record.name, type: state, source: 'task', ...((task === record.task ? record.error ?? task.cancelError : task.error ?? task.cancelError) ? { reason: task === record.task ? record.error ?? task.cancelError : task.error ?? task.cancelError } : {}), createdAt: task?.finishedAt });
+          const dispatchFailure = dispatch?.state === 'failed' && dispatch.accepted !== true
+            ? dispatch.failure ?? dispatch.error ?? { code: 'dispatch-failed', message: 'The dispatched task failed to start.' } : undefined;
+          const state = terminalRound(taskRecord) ?? (dispatchFailure ? 'failed' : undefined);
+          const hiddenFailure = currentContract && state === 'failed' && task === record.task
+            && record.ownerId === owner.ownerId && !ownsFailure(owner, record, task.taskId);
+          const reason = task.error ?? (task === record.task ? record.error : undefined) ?? task.cancelError;
+          if (state && !hiddenFailure && !positions[cursorIndex]?.terminal) {
+            const id = key + ':terminal:' + state;
+            events.push({ id, taskKey: key, name: record.name, type: state, source: 'task',
+              ...(state === 'failed' ? failureFields(taskRecord, dispatchFailure) : reason ? { reason } : {}), createdAt: task.finishedAt });
+            if (currentContract && task === record.task && terminalRound(record) === 'failed' && ownsFailure(owner, record, task.taskId)) {
+              failures.push({ agentId: record.agentId, taskId: task.taskId, taskKey: key, requestId: mapping.requestId, eventId: id });
+            }
+          }
 
           const hasFinalSubmission = allTaskSubmissions.some(s => s.kind === 'report' && s.final === true
             && (headlessReady || s.id === legacyReadyId || ['delivered', 'blocked', 'pull_ready'].includes(s.delivery?.state)
@@ -750,16 +1126,14 @@ export function createScopedWait({
           const hasFinalTaskReport = reports.some(r => r.final === true && (headlessReady || finalReportReady(r)));
           const withheldFinal = state === 'completed' && !hasFinalSubmission && !hasFinalTaskReport
             && (allTaskSubmissions.some(submission => submission.final) || reports.some(report => report.final));
-          keySettled.set(key, !heldFailure && Boolean(state || hasFinalSubmission || hasFinalTaskReport)
-            && !(allowExtendedTimeout && withheldFinal));
+          const settled = Boolean(state || hasFinalSubmission || hasFinalTaskReport) && !(allowExtendedTimeout && withheldFinal);
+          keySettled.set(key, settled);
+          if (!settled) inFlight.push({ record: taskRecord, current: task === record.task,
+            supplementId: supplement?.requestId ?? (dispatch?.kind === 'supplement' ? dispatch.requestId : undefined) });
         }
-        let candidatePositions = { ...positions };
-        const batch = []; let size = 0;
-        for (const event of events) {
-          const length = JSON.stringify(event).length;
-          if (batch.length && size + length > 20000) break;
+        const advance = (positions, event) => {
           const index = keyIndexes.get(event.taskKey);
-          const position = { ...(candidatePositions[index] ?? initialPositions.get(index) ?? { count: 0, reportCount: 0, nativeCount: 0 }) };
+          const position = { ...(positions[index] ?? initialPositions.get(index) ?? { count: 0, reportCount: 0, nativeCount: 0 }) };
           if (event.advance !== false) {
             if (event.type === 'delivered') position.delivered = true;
             else if (['completed', 'failed', 'cancelled'].includes(event.type)) position.terminal = true;
@@ -767,53 +1141,70 @@ export function createScopedWait({
             else if (event.source === 'task-report') position.reportCount = (position.reportCount ?? 0) + 1;
             else position.count = eventOffsets.get(event.id) ?? position.count + 1;
           }
-          const nextPositions = { ...candidatePositions, [index]: position };
+          return { ...positions, [index]: position };
+        };
+        let candidatePositions = positions;
+        const batch = []; let size = 0;
+        for (const event of events) {
+          const length = JSON.stringify(event).length;
+          if (batch.length && size + length > 20000) break;
+          const nextPositions = advance(candidatePositions, event);
           if (cursor(nextPositions).length > 20000 && batch.length) break;
           if (cursor(nextPositions).length > 20000) throw Object.assign(new Error('Wait cursor exceeds its size limit; select fewer tasks.'), { code: 'wait-cursor-limit' });
           candidatePositions = nextPositions;
           batch.push(event); size += length;
         }
-        const timedOut = Date.now() >= deadline;
-        const hasBarrierBreaker = events.some(e => e.type === 'question' || e.type === 'failed' || e.type === 'cancelled');
+        const waitUntil = useTurnDeadline && inFlight.length ? cliWaitDeadline(inFlight, startedAt, config, store) : deadline;
+        const timedOut = Date.now() >= waitUntil;
         const allTasksSettled = selection.length > 0 && selection.every(k => keySettled.get(k) === true);
-        const barrierSatisfied = barrier === 'all'
-          ? (hasBarrierBreaker || allTasksSettled)
-          : batch.length > 0;
+        const meetsBarrier = (page, breakers = page) => barrier === 'all'
+          ? breakers.some(e => e.type === 'question' || e.type === 'failed' || e.type === 'cancelled') || allTasksSettled
+          : page.some(event => !allowExtendedTimeout || event.advance !== false) || (allowExtendedTimeout && allTasksSettled);
         const answerReady = answerBinding && store.parentAnswers(answerBinding).length > 0;
-        if (barrierSatisfied || timedOut || notListed.size || !selection.length || answerReady) {
-          positions = candidatePositions;
-          const options = answerBinding ? { answerBinding, prepare: () => {} } : undefined;
-          let result;
-          if (batch.length) {
-            const returnedIds = new Set(batch.filter(e => e.advance !== false).map(e => e.id));
-            result = acknowledgeBatch(owner, pullDeliveries.filter(d => returnedIds.has(d.eventId)), batch, pullOwnerId, rounds, options);
-            if (cliPull) {
-              for (const event of batch) {
-                if (event.type === 'final' && returnedIds.has(event.id)) {
-                  positions[keyIndexes.get(event.taskKey)].delivered = true;
-                }
-              }
+        if (meetsBarrier(batch, events) || timedOut || notListed.size || !selection.length || answerReady) {
+          const returnedIds = new Set(batch.filter(e => e.advance !== false).map(e => e.id));
+          const claimedFailures = failures.filter(item => returnedIds.has(item.eventId));
+          const options = { startedAt, managedBinding, canClaim, legacy: !currentContract, pushSuppressed, answerBinding,
+            retainedReceipts: retainedReceipts.filter(item => returnedIds.has(item.eventId)),
+            failures: claimedFailures, ...(answerBinding || claimedFailures.length ? { prepare: () => {} } : {}) };
+          const result = acknowledgeBatch(owner, pullDeliveries.filter(d => returnedIds.has(d.eventId)),
+            batch, pullOwnerId, rounds, options);
+          if (result?.rescan) {
+            for (const mapping of result.unreadableRounds ?? []) {
+              unreadableRounds.add(waitRoundKey(mapping.agentId, mapping.taskId));
             }
-          } else result = acknowledgeBatch(owner, [], batch, pullOwnerId, rounds, options);
+            continue;
+          }
+          const visible = result?.skipped.size ? batch.filter(event => !result.skipped.has(event.id)) : batch;
+          const barrierSatisfied = meetsBarrier(visible, result?.skipped.size ? visible : events);
+          const advanced = visible.some(event => event.advance !== false);
+          positions = candidatePositions;
+          for (const event of visible) {
+            if (event.type === 'final' && returnedIds.has(event.id) && (cliPull || event.delivery === 'delivered')) {
+              positions[keyIndexes.get(event.taskKey)].delivered = true;
+            }
+          }
           const parentAnswers = result?.parentAnswers ?? [];
-          if (answerReady && !parentAnswers.length && !batch.length && !timedOut && selection.length && !notListed.size) continue;
+          if (result?.skipped.size && !barrierSatisfied && !parentAnswers.length && !timedOut && !notListed.size) continue;
+          if (answerReady && !parentAnswers.length && !visible.length && !timedOut && selection.length && !notListed.size) continue;
           return {
             items,
             notListed: [...notListed],
-            events: batch,
+            events: visible,
             ...(answerBinding ? { parentAnswers } : {}),
             nextCursor: cursor(),
-            reason: parentAnswers.length || (batch.length && (barrierSatisfied || barrier === 'any'))
+            reason: parentAnswers.length || (advanced && (barrierSatisfied || barrier === 'any'))
               ? 'event' : notListed.size ? 'not-listed' : timedOut ? 'timeout' : 'empty',
             timedOut: timedOut && !barrierSatisfied && !parentAnswers.length,
           };
         }
         const current = pending;
-        if (Number.isFinite(deadline)) timer = setTimeout(notify, Math.max(0, deadline - Date.now()));
+        holds.set(heldRounds);
+        timer = armDeadline(notify, waitUntil);
         await current;
         clearTimeout(timer); timer = undefined;
       }
-    } finally { clearTimeout(timer); signal?.removeEventListener('abort', notify); unsubscribe(); }
+    } finally { clearTimeout(timer); holds.release(); signal?.removeEventListener('abort', notify); unsubscribe(); }
   }
 
   /** Retrieve one report body by owner, task key and submission identity. */
@@ -823,7 +1214,7 @@ export function createScopedWait({
     if ((!current || submissionId !== undefined) && (typeof submissionId !== 'string' || !submissionId)) {
       throw Object.assign(new Error('A submission ID is required.'), { code: 'invalid-submission-id' });
     }
-    const owner = await queryContext(extra);
+    const owner = waitOwner(await queryContext(extra), extra);
     const defaultReport = current && submissionId === undefined && offset === undefined && limit === undefined;
     let currentMapping, member;
     if (current) {
@@ -870,7 +1261,7 @@ export function createScopedWait({
     if (page.pageCharacters > 0 && isPullOwner(owner) && effectiveOwnerId === owner.ownerId) {
       const mapping = store.resolveTaskKey(effectiveOwnerId, taskKey);
       const record = mapping && !mapping.receipt && store.get(mapping.agentId);
-      if (mapping && ownsDelivery(owner, record, mapping.taskId)) {
+      if (mapping && ownsDelivery(owner, record, mapping.taskId, true)) {
         const id = bareReportId(submissionId);
         const row = store.submissionsInOrder(mapping.agentId, mapping.taskId)
           .find(item => item.id === id && item.kind === 'report' && item.ownerId === effectiveOwnerId);

@@ -203,9 +203,11 @@ async function fixture(t, { name = 'worker', lifetime = 'persistent', parent = '
 
 const applied = value => [value.ok, value.applied, value.worktreeRemoved, value.recordClosed, value.stubSaved];
 
-async function assertAppliedOnce(f, { moves = 1, removals = 1 } = {}) {
+async function assertAppliedOnce(f, { moves = 1, removals = 1, fastForward = false } = {}) {
   const events = await trace(f.directory);
-  assert.equal(liveApply(events, f.repo).length, 1);
+  assert.equal(liveApply(events, f.repo).length, fastForward ? 0 : 1);
+  assert.equal(events.filter(row => row.argv[1] === '-C' && path.resolve(row.argv[2]) === f.repo
+    && row.argv.includes('merge') && row.argv.includes('--ff-only')).length, fastForward ? 1 : 0);
   const moved = worktreeCommands(events, 'move');
   assert.equal(moved.length, moves);
   for (const event of moved) {
@@ -252,7 +254,7 @@ async function w01(t) {
 }
 
 async function w02(t) {
-  await t.test('staged, working and NUL-list files enter the actual index; unrelated staging survives', async t => {
+  await Promise.all([t.test('staged, working and NUL-list files enter the actual index; unrelated staging survives', async t => {
     const f = await fixture(t);
     await put(f.source, f.tracked, 'changed worktree\n');
     const staged = 'packages/Example/staged.txt';
@@ -281,8 +283,8 @@ async function w02(t) {
     assert.equal(await f.index('unrelated.txt'), unchanged);
     assert.equal(await readFile(file(f.repo, 'unrelated.txt'), 'utf8'), 'unrelated working copy\n');
     await assertAppliedOnce(f);
-  });
-  await t.test('committed change and two target mismatches preserve the source before cleanup', async t => {
+  }),
+  t.test('committed change and two target mismatches preserve the source before cleanup', async t => {
     for (const changed of ['working', 'index']) {
       const f = await fixture(t);
       await put(f.source, f.tracked, 'committed change\n');
@@ -291,16 +293,16 @@ async function w02(t) {
       const result = await launch(f, { onPoint: async point => {
         if (point.point !== 'after-apply') return;
         if (changed === 'working') await put(f.repo, f.tracked, 'third-party working edit\n');
-        else await f.g(f.repo, ['reset', 'HEAD', '--', f.tracked]);
+        else await f.g(f.repo, ['reset', 'HEAD^', '--', f.tracked]);
       } });
       assert.deepEqual(applied(result), [false, false, false, false, false], JSON.stringify(result));
       assert.equal(result.error.code, 'worktree-apply-unknown');
       assert.equal(await byPath(f.source, f.tracked), frozen);
       assert.equal(await f.isRegistered(f.source), true);
-      await assertAppliedOnce(f, { moves: 0, removals: 0 });
+      await assertAppliedOnce(f, { moves: 0, removals: 0, fastForward: true });
     }
-  });
-  await t.test('protected paths, local/global ignore and a post-scan injection leave shared objects, target and index untouched', async t => {
+  }),
+  t.test('protected paths, local/global ignore and a post-scan injection leave shared objects, target and index untouched', async t => {
     const cases = [
       ['.eNV.preview', 'untracked'], ['deep/keys/seed', 'untracked'], ['deep/more/id_Ed25519.pub', 'untracked'],
       ['coverage/inner/sample.CrT', 'repo-ignore'], ['private/foo.CER', 'info-exclude'],
@@ -344,11 +346,12 @@ async function w02(t) {
       assert.equal(await f.isRegistered(f.source), true);
       assert.equal(liveApply(await trace(f.directory), f.repo).length, 0);
     }
-  });
+  })]);
 }
 
 async function w03(t) {
-  await t.test('persistent and once with cleanup disabled restore the original monorepo cwd', async t => {
+  // Each group owns its fixtures. Register all four in TAP order for bounded concurrency.
+  const lifecycle = t.test('persistent and once with cleanup disabled restore the original monorepo cwd', async t => {
     for (const mode of ['persistent', 'cleanup-off']) {
       const f = await fixture(t, { lifetime: mode === 'persistent' ? 'persistent' : 'once' });
       await mkdir(file(f.source, 'safe-empty/nested'), { recursive: true });
@@ -360,7 +363,7 @@ async function w03(t) {
       await missing(f.source);
     }
   });
-  await t.test('an open handle prevents reclaim and the same inode remains recoverable', async t => {
+  const openHandle = t.test('an open handle prevents reclaim and the same inode remains recoverable', async t => {
     const f = await fixture(t);
     await put(f.source, f.tracked, 'open handle retained\n');
     let holding;
@@ -381,7 +384,7 @@ async function w03(t) {
     assert.equal((await launch(f)).ok, true);
     await assertAppliedOnce(f);
   });
-  await t.test('hard link, symbolic link, junction, cross-volume junction, and nested repository leave bytes alone', async t => {
+  const unsafeObjects = t.test('hard link, symbolic link, junction, cross-volume junction, and nested repository leave bytes alone', async t => {
     for (const kind of ['hard-link', 'symlink', 'junction', 'cross-volume', 'nested-git', 'gitlink']) {
       const f = await fixture(t);
       const outside = await put(f.directory, 'outside/sentinel', 'external sentinel\n');
@@ -409,7 +412,7 @@ async function w03(t) {
       if (kind !== 'gitlink') assert.ok(await lstat(unsafe));
     }
   });
-  await t.test('changed ignore rule invalidates trusted runtime fingerprint and a missing stub blocks success', async t => {
+  const ownership = t.test('changed ignore rule invalidates trusted runtime fingerprint and a missing stub blocks success', async t => {
     const f = await fixture(t, { lifetime: 'once' });
     const artifact = '.work/scratch.log';
     await put(f.source, artifact, 'claimed explicitly\n');
@@ -427,6 +430,7 @@ async function w03(t) {
     assert.deepEqual(applied(await launch(f)), [true, true, true, true, true]);
     await assertAppliedOnce(f);
   });
+  await Promise.all([lifecycle, openHandle, unsafeObjects, ownership]);
 }
 
 async function w04(t) {
@@ -647,8 +651,8 @@ if (process.argv[2] === 'worker') {
   Object.assign(process.env, isolatedEnv(suiteHome));
   if (windows) {
     test('W01 trusted provenance and once receipt gate', w01);
-    test('W02 live index and object-database boundary', w02);
-    test('W03 lifecycle modes and unsafe object retention', w03);
+    test('W02 live index and object-database boundary', { concurrency: 2 }, w02);
+    test('W03 lifecycle modes and unsafe object retention', { concurrency: 2 }, w03);
     test('W04 real Git move, claim and remove with process gates', w04);
     test('W05 process crash recovery and real SQLite WAL snapshot', w05);
     test('W06 path, Git lock and peer profile fences', w06);

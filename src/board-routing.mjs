@@ -1,3 +1,5 @@
+export const ownerDisplayName = 'owner';
+
 const mentionPattern = /@([\p{L}\p{N}._-]+(?:\/[\p{L}\p{N}._-]+)*)/gu;
 const peerBoardWakeLimit = 3;
 

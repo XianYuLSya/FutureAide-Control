@@ -4,6 +4,8 @@
 // back to it: every read tool with a view accepts detail: true for the full
 // structure, and a creation receipt is readable again through list or inspect.
 
+import { normalizeCodexResumeProviderFailure } from './control-errors.mjs';
+
 const truncate = (value, length) => typeof value === 'string' && value.length > length ? value.slice(0, length) + '…' : value;
 
 // A running subagent is the only state whose activity text says something the state
@@ -23,6 +25,24 @@ const LISTED_FILES = 12;
 
 // dsh is the default everywhere else, so naming it would cost every entry bytes for nothing.
 const targetOfView = value => value && value !== 'dsh' ? { target: value } : {};
+
+const retiredMemberFields = new Set(['role', 'roleTier', 'role_tier', 'readOnlyScout', 'roleCard']);
+
+/** Remove retired member metadata from detailed receipts, preserving conversation messages. */
+export function publicMemberDetail(value) {
+  if (!value || typeof value !== 'object') return value;
+  let projected;
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'messages') continue;
+    const remove = retiredMemberFields.has(key);
+    const next = remove ? undefined : publicMemberDetail(child);
+    if (!remove && next === child) continue;
+    projected ??= Array.isArray(value) ? value.slice() : { ...value };
+    if (remove) delete projected[key];
+    else projected[key] = next;
+  }
+  return projected ?? value;
+}
 
 /**
  * Format compact duration + token bill string (e.g. "18s · 14.2k tok").
@@ -120,10 +140,8 @@ function teamPaths(nodes) {
 const memberRow = (node, path) => {
   const state = node.status ?? node.state;
   const files = Array.isArray(node.changes) ? node.changes.length : (typeof node.files === 'number' ? node.files : 0);
-  const role = typeof node.role === 'string' && node.role.trim() ? node.role.trim() : undefined;
   return {
     path,
-    ...(role ? { role } : {}),
     state,
     ...(state === REPORTED_ACTIVITY_STATE && node.activity ? { activity: truncate(node.activity, ACTIVITY_LIMIT) } : {}),
     ...(files ? { files: files >= LISTED_FILES ? `${LISTED_FILES}+` : files } : {}),
@@ -171,7 +189,7 @@ const teamField = item => {
   if (Array.isArray(item.team) && item.team.length) {
     const rows = item.team.slice(0, TEAM_ROWS).map(entry => (
       entry?.more !== undefined
-        ? entry
+        ? publicMemberDetail(entry)
         : fitMemberRow(memberRow(entry, entry.path ?? entry.name ?? ''))
     ));
     return { team: item.team.length > TEAM_ROWS ? [...rows, { more: item.team.length - TEAM_ROWS }] : rows };
@@ -187,14 +205,13 @@ const supplementField = item => {
 
 const errorFields = value => ({
   ...(value.callbackError ? { callbackError: value.callbackError } : {}),
-  ...(value.error ? { error: value.error } : {}),
+  ...(value.error ? { error: normalizeCodexResumeProviderFailure(value.error) ?? value.error } : {}),
 });
 
 // Default compact views omit the 6 internal effort/lock diagnostic fields
 // (requestedEffort, effortSource, selectedEffort, actualEffortSource,
 // effortAdjustment, modelLocked); pass detail: true when those are needed.
 const actualEffortField = value => (value?.actualEffort === undefined ? {} : { actualEffort: value.actualEffort });
-const roleField = value => (typeof value?.role === 'string' && value.role.trim() ? { role: value.role.trim() } : {});
 const pathField = value => {
   if (typeof value?.path === 'string' && value.path.trim()) return { path: value.path.trim() };
   if (Array.isArray(value?.agentPath) && value.agentPath.length > 1) return { path: value.agentPath.join('/') };
@@ -217,7 +234,6 @@ export function compactAgent(item = {}) {
   return {
     name: item.name,
     ...(item.priority ? { priority: item.priority } : {}),
-    ...roleField(item),
     ...pathField(item),
     ...parentField(item),
     ...(item.actualModel === undefined ? {} : { actualModel: item.actualModel }),
@@ -251,7 +267,6 @@ export function compactCreate(result = {}) {
     ...capacityWatermarks(result),
     name: result.name,
     ...(result.priority ? { priority: result.priority } : {}),
-    ...roleField(result),
     ...(result.actualModel === undefined ? {} : { actualModel: result.actualModel }),
     ...actualEffortField(result),
     ...targetOfView(result.target),
@@ -284,18 +299,20 @@ function capacityWatermarks({ freeMemoryMB, runningCount, maxRunning, queuedCoun
 
 function compactRunOne(item = {}, { omitWakeCmd = false, current = false } = {}) {
   if (!item || typeof item !== 'object') return item;
-  const spec = formatRunSpec(item);
-  return {
-    ...(item.priority ? { priority: item.priority } : {}),
+  const receipt = {
     ...(item.name !== undefined ? { name: item.name } : {}),
-    ...(!current ? roleField(item) : {}),
-    ...(spec ? { spec } : {}),
-    ...(current && item.timeoutMinutes !== undefined ? { timeoutMinutes: item.timeoutMinutes } : {}),
     ...(item.taskKey ? { taskKey: item.taskKey } : {}),
     ...(!omitWakeCmd && item.wakeCmd ? { wakeCmd: item.wakeCmd } : {}),
-    ...(!current && item.worktreePath ? { worktreePath: item.worktreePath } : {}),
-    ...(!current ? usageField(item) : {}),
     ...errorFields(item),
+  };
+  if (current) return receipt;
+  const spec = formatRunSpec(item);
+  return {
+    ...receipt,
+    ...(item.priority ? { priority: item.priority } : {}),
+    ...(spec ? { spec } : {}),
+    ...(item.worktreePath ? { worktreePath: item.worktreePath } : {}),
+    ...usageField(item),
   };
 }
 
@@ -306,28 +323,34 @@ export function compactRun(result = {}, { current = false } = {}) {
       ? result.items
       : (Array.isArray(result.agents) ? result.agents : []);
     const omitWakeCmd = Boolean(result.wakeCmd) && !rawItems.some(item => item?.error);
+    if (current) return {
+      items: rawItems.map(entry => compactRunOne(entry, { omitWakeCmd: Boolean(result.wakeCmd), current })),
+      ...(result.wakeCmd ? { wakeCmd: result.wakeCmd } : {}),
+      ...errorFields(result),
+    };
     return {
       ...capacityWatermarks(result),
       agents: rawItems.map(entry => compactRunOne(entry, { omitWakeCmd, current })),
       ...(result.wakeCmd !== undefined ? { wakeCmd: result.wakeCmd } : {}),
-      ...(Array.isArray(result.errors) && result.errors.length ? { errors: result.errors } : {}),
+      ...(Array.isArray(result.errors) && result.errors.length ? { errors: publicMemberDetail(result.errors) } : {}),
       ...errorFields(result),
     };
   }
-  return { ...compactRunOne(result, { current }), ...capacityWatermarks(result) };
+  const receipt = compactRunOne(result, { current });
+  return current ? receipt : { ...receipt, ...capacityWatermarks(result) };
 }
 
 /** Retain durable keys even when detailed diagnostics exceed the transport budget. */
 export function compactBatchReceipts({ items, wakeCmd, ...result } = {}, { current = false } = {}) {
-  return {
-    ...capacityWatermarks(result),
-    agents: items.map(({ name, taskKey, error, timeoutMinutes }) => ({
+  const receipts = items.map(({ name, taskKey, error }) => ({
       name,
       ...(taskKey ? { taskKey } : {}),
-      ...(current && timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
       ...(error ? { error: { code: String(error.code ?? 'operation-failed').slice(0, 80),
-        message: String(error.message ?? error).slice(0, 120) } } : {}),
-    })),
+        message: String(error.message ?? error).slice(0, 120),
+        ...(error.action ? { action: String(error.action).slice(0, 240) } : {}) } } : {}),
+    }));
+  return {
+    ...(current ? { items: receipts } : { ...capacityWatermarks(result), agents: receipts }),
     ...(wakeCmd ? { wakeCmd } : {}),
   };
 }
@@ -337,7 +360,6 @@ export function compactSend(result = {}) {
   const spec = formatRunSpec(result);
   return {
     ...(result.name !== undefined ? { name: result.name } : {}),
-    ...roleField(result),
     ...(spec ? { spec } : {}),
     ...(result.state ? { state: result.state } : {}),
     ...(result.delivery && result.delivery !== 'local-pending' ? { delivery: result.delivery } : {}),
@@ -362,7 +384,6 @@ export function compactAnswer(result = {}, { current = false } = {}) {
   };
   return {
     ...(result.name !== undefined ? { name: result.name } : {}),
-    ...roleField(result),
     answered: result.answered === true,
     ...(typeof result.delivered === 'boolean' ? { delivered: result.delivered } : {}),
     ...(result.state ? { state: result.state } : {}),
@@ -406,9 +427,23 @@ export function compactBoardPost(result = {}) {
   };
 }
 
+export function compactBoardRead(result = {}) {
+  return {
+    messages: (result.messages ?? []).map(({ seq, author, text, createdAt, urgent, routed }) => ({
+      seq, author, text, createdAt,
+      ...(urgent ? { urgent: true } : {}),
+      ...(routed?.length ? { routed: routed.map(({ action, agentPath, name, mention }) => ({
+        action, name: agentPath ?? name ?? mention,
+      })) } : {}),
+    })),
+    latestSeq: result.latestSeq ?? 0,
+    ...errorFields(result),
+  };
+}
+
 const slimAffectedEntry = entry => {
   if (!entry || typeof entry !== 'object') return entry;
-  return entry.agentPath ?? entry.path ?? entry.name ?? entry;
+  return entry.agentPath ?? entry.path ?? entry.name ?? publicMemberDetail(entry);
 };
 
 const slimStrayEntry = entry => {
@@ -419,7 +454,6 @@ const slimStrayEntry = entry => {
   const reason = entry.reason ?? entry.strayReason;
   return {
     ...(entry.name !== undefined ? { name: entry.name } : {}),
-    ...roleField(entry),
     ...pathField(entry),
     ...(entry.state ? { state: entry.state } : {}),
     ...(reason ? { reason } : {}),
@@ -440,7 +474,7 @@ export function compactTeamManage(result = {}) {
   if (Array.isArray(result.affected)) {
     affected = result.affected.map(slimAffectedEntry);
   } else if (result.affected !== undefined) {
-    affected = result.affected;
+    affected = publicMemberDetail(result.affected);
   } else if (Array.isArray(result.adopted)) {
     affected = result.adopted.map(slimAffectedEntry);
   } else if (Array.isArray(result.swept)) {
@@ -520,15 +554,15 @@ function inspectNote(coverage, files = [], count = 0, unconfirmed) {
 }
 
 /** A changes answer keeps one line per path; only coverage and the tree are reduced. */
-export function compactChanges(result = {}) {
+export function compactChanges(result = {}, { current = false } = {}) {
   const changes = Array.isArray(result.changes) ? result.changes : [];
   return {
     name: result.name,
     ...(result.message ? { message: truncate(result.message, 240) } : {}),
-    task: result.task,
+    task: publicMemberDetail(result.task),
     changes: changes.map(compactChange),
     stale: result.stale === true,
-    note: changesNote(result.coverage, changes),
+    ...(!current ? { note: changesNote(result.coverage, changes) } : {}),
     ...errorFields(result),
   };
 }
@@ -545,7 +579,8 @@ const compactTask = task => task ? { text: truncate(task.text, TASK_LIMIT), stat
 // Per-node changes repeat the top-level file list, so a node keeps only its own
 // conversation.
 const compactNode = node => {
-  const { coverage, changes, ...rest } = node ?? {};
+  const { coverage, changes, ...fields } = node ?? {};
+  const rest = publicMemberDetail(fields);
   return { ...rest, ...(Array.isArray(rest.messages) ? { messages: rest.messages.map(compactMessage) } : {}) };
 };
 
@@ -630,7 +665,6 @@ export function compactInspect(result = {}, { node } = {}) {
   const files = changes.files ?? [];
   return {
     name: result.name,
-    ...roleField(result),
     ...targetOfView(result.target),
     ...actualEffortField(result),
     ...(result.inputDelivery ? { inputDelivery: result.inputDelivery } : {}),
@@ -646,7 +680,7 @@ export function compactInspect(result = {}, { node } = {}) {
     tree: { settled: tree.settled === true, running: tree.running === true,
       ...(tree.observationError ? { observationError: tree.observationError } : {}), nodes: nodes.map(compactNode) },
     // latest.summary would repeat the item body that reports.items already carries.
-    reports: { total: reports.total ?? 0, pending: reports.pending ?? 0, items: reports.items ?? [] },
+    reports: { total: reports.total ?? 0, pending: reports.pending ?? 0, items: publicMemberDetail(reports.items ?? []) },
     // Every input of this task, including accepted ones: a request id is only
     // useful if the row that owns it can still be found after the turn moved on.
     ...(Array.isArray(result.inputs) && result.inputs.length ? { inputs: result.inputs.map(compactInput) } : {}),
@@ -654,18 +688,19 @@ export function compactInspect(result = {}, { node } = {}) {
     ...(noteOwner?.note ? { note: noteOwner.note } : {}),
     ...(result.inspectionIncomplete === true ? { inspectionIncomplete: true } : {}),
     ...(result.historyCount === undefined ? {} : { historyCount: result.historyCount }),
-    history: result.history ?? [],
+    history: publicMemberDetail(result.history ?? []),
     ...errorFields(result),
   };
 }
 
 /**
- * The detail path of inspect: the service structure unchanged, but a requested node
- * still decides whose conversation — and whose pagination and note — is returned.
+ * Preserve detailed inspect evidence. A requested node selects its conversation,
+ * pagination and note.
  * @param {object} result The service's inspect result.
  * @param {{node?: string}} [options] One node to read; the rest stay as names.
  */
 export function inspectDetail(result = {}, { node } = {}) {
+  result = publicMemberDetail(result);
   if (node === undefined) return result;
   const tree = result.tree ?? {};
   const allNodes = Array.isArray(tree.nodes) ? tree.nodes : [];
@@ -683,15 +718,27 @@ export function inspectDetail(result = {}, { node } = {}) {
 // The registrar's detail path still has to honour the node filter this view owns.
 compactInspect.detail = inspectDetail;
 
-const withoutMethods = entry => entry && typeof entry === 'object' && !Array.isArray(entry)
-  ? Object.fromEntries(Object.entries(entry).filter(([field]) => field !== 'methods')) : entry;
-
-/** Status keeps every readiness field; the advertised method lists are internal detail. */
 export function compactStatus(result = {}) {
-  const backends = result.backends;
-  if (!backends || typeof backends !== 'object') return result;
-  return { ...result, backends: Object.fromEntries(Object.entries(backends).map(([key, entry]) => [key, withoutMethods(entry)])) };
+  const backends = Object.entries(result.backends ?? {}).filter(([name]) => name !== 'dsh');
+  const modelCatalog = Object.fromEntries(backends.flatMap(([name, backend]) => {
+    const models = backend?.configuredModels;
+    if (!Array.isArray(models)) return [];
+    const defaultModel = models.includes(backend.defaultModel) ? backend.defaultModel : null;
+    return [[name, { models, defaultModel }]];
+  }));
+  return {
+    ready: result.ready === true,
+    backends: backends.filter(([, backend]) => backend?.ready === true).map(([name]) => name),
+    capacity: capacityWatermarks(result),
+    ...(Object.keys(modelCatalog).length ? { modelCatalog } : {}),
+    ...errorFields(result),
+  };
 }
+
+compactStatus.detail = result => {
+  const view = compactStatus(result);
+  return view.modelCatalog ? view : result;
+};
 
 const teamSize = team => team.reduce((total, row) => total + (row.more ?? 1), 0);
 
@@ -711,25 +758,6 @@ const hasAgentHierarchy = item => Boolean(
   || (Array.isArray(item?.team) && item.team.length > 0)
   || (item?.tree?.nodes ?? []).some(node => (node.depth ?? 0) > 0),
 );
-
-function matchesRoleFilter(item, wantedRole) {
-  if (!wantedRole) return true;
-  const target = wantedRole.trim().toLowerCase();
-  if (!target) return true;
-  const checkOne = entry => {
-    const entryRole = typeof entry?.role === 'string' ? entry.role.trim().toLowerCase() : '';
-    const entryName = typeof entry?.name === 'string' ? entry.name.trim().toLowerCase() : '';
-    const entryPath = typeof entry?.path === 'string' ? entry.path.trim().toLowerCase() : '';
-    return (entryRole && (entryRole === target || entryRole.includes(target)))
-      || (entryName && entryName.startsWith(target))
-      || (entryPath && entryPath.split('/').some(seg => seg.startsWith(target)));
-  };
-  if (checkOne(item)) return true;
-  if ((item?.tree?.nodes ?? []).some(node => (node.depth ?? 0) > 0 && checkOne(node))) return true;
-  if ((item?.team ?? []).some(checkOne)) return true;
-  if ((item?.children ?? []).some(checkOne)) return true;
-  return false;
-}
 
 const MEANINGLESS_ACTIVITIES = new Set([
   'running',
@@ -831,7 +859,6 @@ function compactConcreteAgent(item = {}) {
   const children = Array.isArray(item.children)
     ? item.children.map(child => ({
       name: child.name,
-      ...roleField(child),
       state: child.state ?? child.status,
       ...(child.path ? { path: child.path } : {}),
       ...(child.stalled === true ? { stalled: true } : {}),
@@ -855,10 +882,9 @@ function compactConcreteAgent(item = {}) {
   };
 }
 
-function compactTeamGroup(group = {}, roleFilter) {
+function compactTeamGroup(group = {}) {
   const rawItems = group.items ?? group.agents ?? group.members ?? [];
-  const filteredRaw = roleFilter ? rawItems.filter(entry => matchesRoleFilter(entry, roleFilter)) : rawItems;
-  const items = filteredRaw.map(slimListAgent);
+  const items = rawItems.map(slimListAgent);
   const hasHierarchy = typeof group.hasHierarchy === 'boolean'
     ? group.hasHierarchy
     : rawItems.some(hasAgentHierarchy);
@@ -872,7 +898,7 @@ function compactTeamGroup(group = {}, roleFilter) {
     workspace,
     ...(conversationId ? { conversationId } : {}),
     hasHierarchy,
-    total: roleFilter ? items.length : (group.total ?? items.length),
+    total: group.total ?? items.length,
     items,
   };
 }
@@ -900,7 +926,6 @@ function groupFlatItemsByCaller(items = []) {
 
 export function compactList(result = {}, args = {}) {
   const scope = result.scope ?? args?.scope;
-  const roleFilter = args?.role ?? result.role;
 
   if (scope === 'all' || Array.isArray(result.teams) || Array.isArray(result.groups)) {
     const rawGroups = Array.isArray(result.teams)
@@ -908,15 +933,12 @@ export function compactList(result = {}, args = {}) {
       : Array.isArray(result.groups)
         ? result.groups
         : groupFlatItemsByCaller(result.items ?? []);
-    const teams = rawGroups
-      .map(group => compactTeamGroup(group, roleFilter))
-      .filter(group => !roleFilter || group.items.length > 0);
+    const teams = rawGroups.map(compactTeamGroup);
     return {
       scope: 'all',
-      ...(roleFilter ? { role: roleFilter } : {}),
       teams,
       totalTeams: teams.length,
-      total: roleFilter ? teams.reduce((sum, team) => sum + team.total, 0) : (result.total ?? teams.reduce((sum, team) => sum + team.total, 0)),
+      total: result.total ?? teams.reduce((sum, team) => sum + team.total, 0),
       ...errorFields(result),
     };
   }
@@ -926,7 +948,6 @@ export function compactList(result = {}, args = {}) {
     if (!rawTarget) {
       return {
         scope: 'agent',
-        ...(roleFilter ? { role: roleFilter } : {}),
         agent: null,
         items: [],
         total: 0,
@@ -936,7 +957,6 @@ export function compactList(result = {}, args = {}) {
     const agent = compactConcreteAgent(rawTarget);
     return {
       scope: 'agent',
-      ...(roleFilter ? { role: roleFilter } : {}),
       agent,
       items: [agent],
       total: 1,
@@ -945,25 +965,22 @@ export function compactList(result = {}, args = {}) {
   }
 
   const rawItems = result.items ?? [];
-  const filtered = roleFilter ? rawItems.filter(entry => matchesRoleFilter(entry, roleFilter)) : rawItems;
-  const items = filtered.map(slimListAgent);
+  const items = rawItems.map(slimListAgent);
   if (scope === 'team') {
     return {
       scope: 'team',
-      ...(roleFilter ? { role: roleFilter } : {}),
       hasHierarchy: typeof result.hasHierarchy === 'boolean'
         ? result.hasHierarchy
         : rawItems.some(hasAgentHierarchy),
       items,
-      total: roleFilter && filtered.length !== rawItems.length ? items.length : (result.total ?? items.length),
+      total: result.total ?? items.length,
       ...errorFields(result),
     };
   }
 
   return {
-    ...(roleFilter ? { role: roleFilter } : {}),
     items,
-    total: roleFilter && filtered.length !== rawItems.length ? items.length : (result.total ?? items.length),
+    total: result.total ?? items.length,
   };
 }
 
@@ -1011,30 +1028,33 @@ function currentListItem(item, raw) {
   };
 }
 
-function currentGroup(view, raw, roleFilter) {
+function currentGroup(view, raw) {
   const members = raw?.items ?? raw?.agents ?? raw?.members ?? [];
-  const matching = roleFilter ? members.filter(member => matchesRoleFilter(member, roleFilter)) : members;
-  return { ...view, items: (view.items ?? []).map((item, index) => currentListItem(item, matching[index])) };
+  const { ownerId, conversationId, ...group } = view;
+  return { ...group, items: (view.items ?? []).map((item, index) => currentListItem(item, members[index])) };
 }
 
 export function compactCurrentList(result = {}, args = {}) {
   const legacy = compactList(result, args);
-  const roleFilter = args.role ?? result.role;
   if (legacy.scope === 'agent') {
     return { agent: currentListItem(legacy.agent, result.agent ?? result.item ?? result.items?.[0]), total: legacy.total, ...errorFields(legacy) };
   }
   if (legacy.scope === 'all') {
     const groups = result.teams ?? result.groups ?? groupFlatItemsByCaller(result.items);
-    return { ...legacy, teams: legacy.teams.map(team => currentGroup(team, groups.find(group => group.ownerId === team.ownerId), roleFilter)) };
+    return { ...legacy, teams: legacy.teams.map(team => currentGroup(team, groups.find(group => group.ownerId === team.ownerId))) };
   }
-  return currentGroup(legacy, result, roleFilter);
+  return currentGroup(legacy, result);
 }
 
-compactCurrentList.detail = (result, args) => (result.scope ?? args.scope) === 'agent'
+compactCurrentList.detail = (result, args = {}) => publicMemberDetail((result.scope ?? args.scope) === 'agent'
   ? { agent: result.agent ?? result.item ?? result.items?.[0] ?? null, total: result.total ?? Number(Boolean(result.agent)), ...errorFields(result) }
-  : result;
+  : result);
 
-export function compactCurrentTeam(result) {
+export function compactCurrentTeam(result, args = {}) {
+  const action = result.action ?? args.action;
+  if (action === 'stop') return { action, name: result.name, state: result.state, accepted: result.accepted,
+    ...(result.queued ? { queued: true } : {}), ...errorFields(result) };
+  if (action === 'priority') return { action, name: result.name, priority: result.priority, updated: result.updated, ...errorFields(result) };
   const view = compactTeamManage(result);
   if (result.action !== 'merge') return view;
   return {
@@ -1049,16 +1069,16 @@ export function compactInspectSummary(result = {}, args = {}) {
   const view = compactInspect(result, args);
   const shape = ({ messages, message, text, prompt, summary, content, ...rest }) => rest;
   return {
-    name: view.name, role: view.role, target: view.target, lifetime: view.lifetime, state: view.state,
+    name: view.name, target: view.target, lifetime: view.lifetime, state: view.state,
     ...(view.node ? { node: view.node } : {}),
     ...(view.activity ? { activity: view.activity } : {}),
     ...(view.task && typeof view.task === 'object' ? { task: shape(view.task) } : {}),
-    ...(view.changes ? { changes: view.changes } : {}),
+    ...(view.changes ? { changes: args.current ? { count: view.changes.count, files: view.changes.files } : view.changes } : {}),
     ...(view.tree ? { tree: { ...view.tree, nodes: view.tree.nodes.map(node => ({
-      name: node.name, path: node.path, depth: node.depth, role: node.role, target: node.target, state: node.state,
+      name: node.name, path: node.path, depth: node.depth, target: node.target, state: node.state,
     })) } } : {}),
     ...(view.reports ? { reports: { total: view.reports.total, pending: view.reports.pending,
-      ...(args.current && Array.isArray(result.reports?.items) ? { items: result.reports.items } : {}),
+      ...(args.current && Array.isArray(result.reports?.items) ? { items: view.reports.items } : {}),
     } } : {}),
     ...(view.questions?.length ? { questionCount: view.questions.length } : {}),
     ...(view.inputs?.length ? { inputCount: view.inputs.length } : {}),
@@ -1067,7 +1087,36 @@ export function compactInspectSummary(result = {}, args = {}) {
   };
 }
 
-const TERMINAL_WAIT_STATES = new Set(['completed', 'idle', 'failed', 'cancelled', 'cleanup_failed']);
+export function compactCurrentInspectMessages(result, args) {
+  const view = compactInspect(result, args);
+  delete view.note;
+  delete view.changes.note;
+  for (const input of view.inputs ?? []) {
+    delete input.requestId;
+    delete input.turnId;
+    delete input.afterTurnId;
+  }
+  view.tree.nodes = view.tree.nodes.map(({ agentId, sessionId, parentSessionId, nativeSessionId, note, ...node }) => node);
+  return view;
+}
+
+export function compactInspectReport(result = {}) {
+  if (result.text === undefined && !result.body && result.submissionId === undefined) {
+    return compactInspectSummary(result, { current: true });
+  }
+  const { name, state, taskKey, final, text, offset, nextOffset, characters, body } = result;
+  const reference = result.submission_ref ?? result.submissionRef
+    ?? (result.submissionId ? `submission:${result.submissionId}` : undefined);
+  return {
+    name, state, taskKey, final, text, offset, nextOffset, characters,
+    ...(reference ? { submission_ref: reference } : {}),
+    ...(body?.pages ? { pages: body.pages } : {}),
+    ...errorFields(result),
+  };
+}
+
+const FAILED_WAIT_STATES = new Set(['failed', 'cleanup_failed']);
+const TERMINAL_WAIT_STATES = new Set(['completed', 'idle', 'cancelled', ...FAILED_WAIT_STATES]);
 
 const isSettledWaitItem = item => Boolean(
   TERMINAL_WAIT_STATES.has(item?.state)
@@ -1075,14 +1124,29 @@ const isSettledWaitItem = item => Boolean(
   || item?.reports?.latest?.final === true,
 );
 
-const compactWaitEvent = event => {
+function failureEvent(event, item) {
+  const fields = reason => typeof reason === 'string' ? { message: reason } : reason;
+  const raw = { ...fields(item?.task?.failure), ...fields(item?.error), ...fields(event.reason), ...fields(event.error) };
+  const error = normalizeCodexResumeProviderFailure(raw) ?? raw;
+  const cleanup = event.type === 'cleanup_failed' || item?.state === 'cleanup_failed';
+  const action = cleanup ? 'Check the remaining processes and retry cleanup.'
+    : item?.lifetime === 'persistent' ? 'Resume the member to retry.' : 'Run the task again.';
+  return { name: event.name ?? item?.name, type: 'failed', taskKey: event.taskKey ?? item?.taskKey ?? null,
+    error: { code: cleanup ? 'cleanup-failed' : 'task-failed', message: cleanup ? 'Subagent cleanup failed.' : 'The subagent task failed.',
+      ...error, ...(error.action || error.repair ? {} : { action }) } };
+}
+
+const compactWaitEvent = (event, items) => {
   if (!event || typeof event !== 'object') return event;
+  if (FAILED_WAIT_STATES.has(event.type)) {
+    return failureEvent(event, items.find(item => event.taskKey && item.taskKey === event.taskKey)
+      ?? items.find(item => item.name === event.name));
+  }
   const inlineMessage = event.message
     ?? (typeof event.body?.message === 'string' ? event.body.message : undefined)
     ?? (typeof event.body?.text === 'string' ? event.body.text : undefined);
   return {
     ...(event.name !== undefined ? { name: event.name } : {}),
-    ...roleField(event),
     type: event.type,
     ...(inlineMessage !== undefined ? { message: inlineMessage } : {}),
     ...usageField(event),
@@ -1096,20 +1160,27 @@ const compactWaitEvent = event => {
  * backward compatibility; event-driven wait strips internal event IDs, body pointers,
  * empty notListed, and redundant settled items.
  */
-export function compactWait(result = {}) {
+export function compactWait(result = {}, args = {}) {
+  const rawItems = Array.isArray(result.items) ? result.items : [];
+  const rawEvents = Array.isArray(result.events) ? result.events : [];
+  // A cursor resumes an event stream whose earlier terminal events were already delivered.
+  const snapshotFailures = (args.after && Array.isArray(result.events) ? [] : rawItems).filter(item => FAILED_WAIT_STATES.has(item.state)
+    && !rawEvents.some(event => FAILED_WAIT_STATES.has(event?.type)
+      && (event.taskKey && item.taskKey ? event.taskKey === item.taskKey : event.name === item.name)))
+    .map(item => failureEvent({}, item));
   if (!Array.isArray(result.events)) {
     return {
-      items: (result.items ?? []).map(compactAgent),
+      items: rawItems.map(compactAgent),
+      ...(snapshotFailures.length ? { events: snapshotFailures } : {}),
       notListed: result.notListed ?? [],
       ...(result.reason ? { reason: result.reason } : {}),
       ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
-      ...(result.error ? { error: result.error } : {}),
+      ...(result.error ? { error: normalizeCodexResumeProviderFailure(result.error) ?? result.error } : {}),
       ...(result.note ? { note: result.note } : {}),
       timedOut: result.timedOut === true,
     };
   }
-  const events = result.events.map(compactWaitEvent);
-  const rawItems = Array.isArray(result.items) ? result.items : [];
+  const events = [...rawEvents.map(event => compactWaitEvent(event, rawItems)), ...snapshotFailures];
   const notListed = Array.isArray(result.notListed) ? result.notListed : [];
   const allSettled = rawItems.length === 0 || rawItems.every(isSettledWaitItem);
   const hasActionableEvent = events.some(ev => ev && ['final', 'question', 'delivered', 'failed', 'cancelled', 'completed'].includes(ev.type));
@@ -1121,13 +1192,13 @@ export function compactWait(result = {}) {
     events,
     timedOut: result.timedOut === true,
     ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
-    ...(result.error ? { error: result.error } : {}),
+    ...(result.error ? { error: normalizeCodexResumeProviderFailure(result.error) ?? result.error } : {}),
     ...(result.note ? { note: result.note } : {}),
   };
 }
 
-compactWait.reduced = (result = {}) => {
-  const waited = compactWait(result);
+compactWait.reduced = (result = {}, args = {}) => {
+  const waited = compactWait(result, args);
   const note = [waited.note, REDUCED_NOTE].filter(Boolean).join(' ');
   return {
     ...waited,
@@ -1136,23 +1207,24 @@ compactWait.reduced = (result = {}) => {
   };
 };
 
-export function compactCurrentWait(result = {}) {
-  const view = compactWait(result);
-  if (Array.isArray(result.parentAnswers)) view.parentAnswers = result.parentAnswers;
+export function compactCurrentWait(result = {}, args = {}) {
+  const view = compactWait(result, args);
+  if (result.parentAnswers?.length) view.parentAnswers = result.parentAnswers.map(({ questionIds, message }) => ({ questionIds, message }));
+  delete view.note;
   if (!Array.isArray(result.events)) return view;
   return {
     ...view,
-    ...(result.reason ? { reason: result.reason } : {}),
+    ...(result.reason && !['event', 'timeout', 'empty'].includes(result.reason) ? { reason: result.reason } : {}),
     events: view.events.map((event, index) => {
       const original = result.events[index];
-      if (!original || typeof original !== 'object') return event;
+      if (!original || typeof original !== 'object' || FAILED_WAIT_STATES.has(original.type)) return event;
       const questionId = original.question_id ?? original.questionId;
-      const submissionRef = original.submissionRef ?? original.body?.submissionId;
+      const id = original.submissionId ?? original.body?.submissionId;
+      const submissionRef = original.submission_ref ?? original.submissionRef ?? (id ? `submission:${id}` : undefined);
       return {
         ...event,
         ...(questionId ? { question_id: questionId } : {}),
         ...(original.taskKey ? { taskKey: original.taskKey } : {}),
-        ...(original.submissionRef ? { submissionRef: original.submissionRef } : {}),
         ...(submissionRef ? { submission_ref: submissionRef } : {}),
         ...(original.reportFile ? { reportFile: original.reportFile } : {}),
       };

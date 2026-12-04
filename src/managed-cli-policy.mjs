@@ -1,15 +1,15 @@
 import path from 'node:path';
 import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
-import { managedRoleTier, MANAGED_ROLE_TIERS, resolveRoleDefaults } from './team-config-defaults.mjs';
-import { extractBoardMentions } from './board-routing.mjs';
+import { extractBoardMentions, isDescendant } from './board-routing.mjs';
+import { UPWARD_BOARD_MENTION_ACTION } from './control-errors.mjs';
 import { realpathSync, statSync } from 'node:fs';
-import { CURRENT_SURFACE, LEGACY_SURFACE, LEGACY_MANAGED_BASE, managedCallable, managedDiscovery,
-  isBoardPost, isBoardRead } from './tool-contract.mjs';
+import { CLI_TARGETS, LEGACY_TOOLS, MANAGED_TOOLS, PARENT_TOOLS, isBoardPost, isBoardRead,
+  isWaitTool, waitNames } from './tool-contract.mjs';
 
-export const MANAGED_CLI_TARGETS = ['codex-cli', 'claude-cli', 'agy-cli'];
+export const MANAGED_CLI_TARGETS = CLI_TARGETS;
 export const MANAGED_TOKEN_FILENAME = 'managed-cli-caller.json';
 export const DESKTOP_CALLER_TOKEN_ENV = 'FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE';
-export const MANAGED_BASE_TOOLS = LEGACY_MANAGED_BASE;
+export const MEMBER_NAME_IN_USE_MESSAGE = 'This member name is already in use. Choose a new name.';
 
 export function managedTokenFile(desktopFile) {
   return desktopFile ? path.join(path.dirname(path.resolve(desktopFile)), MANAGED_TOKEN_FILENAME) : undefined;
@@ -30,6 +30,7 @@ const within = (root, candidate) => {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 };
 const workspaceError = (code, message) => Object.assign(new Error(message), { code });
+const workdirRepair = 'Use a directory inside that workspace or ask the parent to dispatch from an authorized checkout.';
 
 export function resolveRunDirectory(authority, workdir) {
   if (typeof workdir !== 'string' || !workdir.trim() || workdir.includes('\0') || !path.isAbsolute(authority ?? '')
@@ -43,7 +44,7 @@ export function resolveRunDirectory(authority, workdir) {
     const rootStat = statSync(root, { bigint: true });
     if (!rootStat.isDirectory()) throw new Error();
     if (!within(authority, requested) && !within(root, requested)) {
-      throw workspaceError('permission-denied', 'workdir is outside the direct caller workspace.');
+      throw workspaceError('permission-denied', `workdir is outside the direct caller workspace. ${workdirRepair}`);
     }
     source = realpathSync(requested);
     const sourceStat = statSync(source, { bigint: true });
@@ -54,7 +55,9 @@ export function resolveRunDirectory(authority, workdir) {
     if (error?.code === 'permission-denied') throw error;
     throw workspaceError('invalid-workspace', 'The requested workdir is not an available directory.');
   }
-  if (!within(root, source)) throw workspaceError('permission-denied', 'workdir resolves outside the direct caller workspace.');
+  if (!within(root, source)) {
+    throw workspaceError('permission-denied', `workdir resolves outside the direct caller workspace. ${workdirRepair}`);
+  }
   return { authority, requested, root, source, rootId, sourceId };
 }
 
@@ -66,24 +69,12 @@ export function managedBindingFromEnv(env = process.env, target) {
     target: target ?? env.FUTUREAIDE_MANAGED_TARGET,
     ownerId: env.FUTUREAIDE_CALLER_OWNER_ID,
     workspace: env.FUTUREAIDE_CALLER_WORKSPACE,
-    role: env.FUTUREAIDE_CALLER_ROLE,
   };
 }
 
-function privileges(caller, roleOptions) {
-  const tier = managedRoleTier(typeof caller === 'object' && caller !== null
-    ? { role: caller.callerRole, roleTier: caller.callerRoleTier } : { role: caller }, roleOptions);
-  if (tier === 'lead') return 'lead';
-  if (tier === 'review') return 'review';
-  return 'base';
-}
-
-export function managedToolNames(role, roleOptions) {
-  return managedDiscovery(privileges(role, roleOptions), LEGACY_SURFACE);
-}
-
-export const discoverable = (role, roleOptions, surface = CURRENT_SURFACE) => managedDiscovery(privileges(role, roleOptions), surface);
-export const callableNames = (role, roleOptions) => managedCallable(privileges(role, roleOptions));
+export const discoverable = () => MANAGED_TOOLS;
+const callable = Object.freeze([...new Set([...MANAGED_TOOLS, ...LEGACY_TOOLS])]);
+export const callableNames = () => callable;
 
 export function memberAncestry(store, record, archived = false) {
   const records = [record];
@@ -109,19 +100,18 @@ export function verifyManagedCaller(store, binding = {}, { allowFinal = false } 
       || isCancelledRound(record)
       || (binding.ownerId && binding.ownerId !== record.ownerId)
       || (binding.workspace && !samePath(binding.workspace, workspace))
-      || (binding.role && binding.role !== record.role)
       || (!allowFinal && (task.reports?.some(report => report.final)
         || store.submissions(agentId, taskId).some(report => report.kind === 'report' && report.final)))) {
     throw denied('This caller has no active managed dispatch.');
   }
-  const root = memberAncestry(store, record).at(-1);
+  const ancestry = memberAncestry(store, record);
+  const root = ancestry.at(-1);
   if (!root) throw denied('The caller team could not be verified.');
-  const roleTier = record.readOnlyScout === true ? 'scout' : record.roleTier;
   return {
     source: 'managed-cli', nativeSessionId: agentId, callerAgentId: agentId, parentAgentId: agentId,
-    callerTaskId: taskId, callerRequestId: requestId, callerRole: record.role,
-    ...(roleTier === undefined ? {} : { callerRoleTier: roleTier }), target,
+    callerTaskId: taskId, callerRequestId: requestId, target,
     ownerId: record.ownerId, workspace, rootOwnerId: root.ownerId, callerName: record.name,
+    callerPath: ancestry.map(member => member.name).reverse().join('/'),
   };
 }
 
@@ -150,13 +140,14 @@ export function resolveMemberSelector(store, args, {
   members, pathFor = record => memberPath(store, record), lookupArchives = () => [],
   access = () => true, write = false, collectLive = false,
 } = {}) {
-  const selectors = [...new Set([args.name, args.target, args.task_key, args.taskKey].filter(value => value !== undefined))];
+  const effectiveName = args.name ?? args.agent;
+  const selectors = [...new Set([effectiveName, args.target, args.task_key, args.taskKey].filter(value => value !== undefined))];
   const keys = new Map();
   const addresses = [];
   for (const value of selectors) {
     if (typeof value !== 'string' || !value.trim() || value !== value.trim()
         || value.length > 160 || /[\x00-\x1f\x7f]/.test(value)) {
-      throw selectorError('invalid-name', 'Use a member name, full team path, agent ID, or task key.');
+      throw selectorError('invalid-name', 'Use a member name or full team path.');
     }
     const mapping = store.resolveTaskKeyAnyOwner(value, { readOnly: true });
     if (mapping || taskKeyPattern.test(value)) keys.set(value, mapping);
@@ -165,7 +156,7 @@ export function resolveMemberSelector(store, args, {
   const conflict = () => selectorError('member-selector-conflict', 'The selectors must identify the same member and round.');
   if (keys.size > 1) throw conflict();
   if (!selectors.length) {
-    throw selectorError('invalid-arguments', 'Select a member by name or task key.');
+    throw selectorError('invalid-arguments', 'Provide the member name or full team path.');
   }
   const matches = (record, address) => record.agentId === address
     || (address.includes('/') ? pathFor(record) === address : record.name === address);
@@ -195,7 +186,7 @@ export function resolveMemberSelector(store, args, {
     const live = candidates.filter(item => members.some(member => member.agentId === item.agentId));
     if (collectLive) return { candidates: live };
     if (live.length > 1) {
-      throw selectorError('node-ambiguous', 'Use a full team path or agent ID to identify the member.',
+      throw selectorError('node-ambiguous', 'Use a full team path to identify the member.',
         { paths: [...new Set(live.map(pathFor))] });
     }
     if (write && !live.length) {
@@ -219,57 +210,55 @@ export function archivedMemberCandidates(store, rootOwnerId, mapping) {
     ? [{ ...record, closedAt: record.closedAt ?? mapping.receipt?.deliveredAt ?? '' }] : [];
 }
 
-function canManage(store, caller, record, level, roleOptions) {
-  if (!record || record.agentId === caller.callerAgentId) return false;
+export function canManageMember(store, caller, record) {
+  if (!caller?.callerAgentId || !record || record.agentId === caller.callerAgentId) return false;
   const archived = typeof record.closedAt === 'string';
   const chain = memberAncestry(store, record, archived);
   if (chain.at(-1)?.ownerId !== caller.rootOwnerId || (archived
       && chain.map(member => member.name).reverse().join('/') !== record.agentPath)) return false;
   const index = chain.findIndex(member => member.agentId === caller.callerAgentId);
-  return index > 0 && (level === 'lead' || (level === 'review' && isReadOnlyScout(chain[index - 1], roleOptions)));
+  return index > 0;
 }
 
-export function canManageMember(store, caller, record, roleOptions) {
-  return canManage(store, caller, record, privileges(caller, roleOptions), roleOptions);
-}
-
-function isReadOnlyScout(record, roleOptions) {
-  return record.readOnlyScout === true && managedRoleTier(record, roleOptions) === 'scout' && record.target === 'codex-cli';
-}
-
-export function canUrgentlyRouteManagedBoard(store, caller, record, roleOptions) {
-  const level = privileges(caller, roleOptions);
-  if (level === 'review') {
-    return record?.parentAgentId === caller.callerAgentId && record.lifetime === 'once'
-      && isReadOnlyScout(record, roleOptions);
-  }
-  return level === 'lead' && canManage(store, caller, record, level, roleOptions);
+export function isActiveSameParentSibling(store, caller, record) {
+  if (!caller?.callerAgentId || !record || record.closed || typeof record.closedAt === 'string'
+      || record.agentId === caller.callerAgentId) return false;
+  const callerRecord = store.get(caller.callerAgentId);
+  if (!callerRecord || callerRecord.closed) return false;
+  if ((record.parentAgentId ?? null) !== (callerRecord.parentAgentId ?? null)) return false;
+  return memberAncestry(store, record).at(-1)?.ownerId === caller.rootOwnerId;
 }
 
 export const parseManagedBoardMentions = extractBoardMentions;
 
-export function managedBoardRoutes(store, caller, args, roleOptions) {
+export function upwardBoardError(store, actor, member) {
+  if (!actor || !member || !isDescendant(store, actor, member.agentId)) return undefined;
+  return denied('The mention targets an ancestor. ' + UPWARD_BOARD_MENTION_ACTION);
+}
+
+export function managedBoardRoutes(store, caller, args) {
   const mentions = parseManagedBoardMentions(args.message, args.mentions);
-  const level = privileges(caller, roleOptions);
   const active = store.list().filter(record => !record.closed);
   const members = active.filter(record => memberAncestry(store, record).at(-1)?.ownerId === caller.rootOwnerId);
   const stubs = (store.listAgentStubs?.(caller.rootOwnerId, { readOnly: true }) ?? [])
     .filter(stub => !members.some(member => member.agentId === stub.agentId));
   const outside = active.filter(record => !members.includes(record));
   const explicit = new Set(extractBoardMentions(undefined, args.mentions));
-  if (args.urgent === true && level === 'base') throw denied('Only the caller’s team leadership can post urgent messages.');
   const seen = new Set();
+  const canRoute = record => args.urgent === true
+    ? canManageMember(store, caller, record)
+    : (canManageMember(store, caller, record) || isActiveSameParentSibling(store, caller, record));
   const routed = mentions.flatMap(mention => {
-    if (args.urgent !== true && [caller.callerName, 'Boss', 'all'].includes(mention)) return [];
+    if (args.urgent !== true && mention === caller.callerName) return [];
     const record = findMember(store, [...members, ...stubs], mention);
-    // Urgent posts must preflight every mention before the post or any wake.
-    if (args.urgent === true && !canUrgentlyRouteManagedBoard(store, caller, record, roleOptions)) {
-      throw denied('An urgent mention is outside the caller’s managed authority.');
+    if ((record || args.urgent === true) && !canRoute(record)) {
+      throw upwardBoardError(store, store.get(caller.callerAgentId), record)
+        ?? denied('The mention is outside your subtree or active sibling group.');
     }
     if (!record && (explicit.has(mention)
         || outside.some(member => member.agentId === mention || member.name === mention
           || (mention.includes('/') && memberPath(store, member) === mention)))) {
-      throw denied('A mention is outside the caller’s team.');
+      throw denied('The mention is outside your subtree. Use a descendant name or path.');
     }
     if (!record) return { mention, action: 'not-found' };
     if (seen.has(record.agentId)) return [];
@@ -285,168 +274,143 @@ export function managedBoardRoutes(store, caller, args, roleOptions) {
 }
 
 export function mergeRunTaskDefaults(defaults, item) {
-  const { tasks, name, message, worktree, workspaceMode, workspace_mode, timeout_minutes, ...shared } = defaults;
+  const { tasks, name, message, worktree, workspaceMode, workspace_mode, timeout, timeout_minutes, timeoutMinutes, ...shared } = defaults;
   const merged = { ...shared, ...Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined)) };
   const workspaceFor = spec => spec.workspaceMode ?? spec.workspace_mode
     ?? (spec.worktree === true ? 'worktree' : spec.worktree === false ? 'inherit' : undefined);
   const selectedWorkspace = workspaceFor(item) ?? workspaceFor(defaults);
-  const selectedTimeout = item.timeoutMinutes ?? item.timeout_minutes ?? defaults.timeoutMinutes ?? timeout_minutes;
+  const itemMinutes = item.timeoutMinutes ?? item.timeout_minutes;
+  const selectedTimeout = item.timeout ?? (itemMinutes === undefined ? timeout : undefined);
+  const selectedMinutes = selectedTimeout === undefined ? itemMinutes ?? timeoutMinutes ?? timeout_minutes : undefined;
   delete merged.worktree;
   delete merged.workspace_mode;
   delete merged.timeout_minutes;
+  delete merged.timeoutMinutes;
   if (selectedWorkspace !== undefined) merged.workspaceMode = selectedWorkspace;
-  if (selectedTimeout !== undefined) merged.timeoutMinutes = selectedTimeout;
+  if (selectedTimeout !== undefined) merged.timeout = selectedTimeout;
+  if (selectedMinutes !== undefined) merged.timeoutMinutes = selectedMinutes;
   return merged;
 }
 
-export function assertRunRoleTier(tier, caller, roleOptions) {
-  if (tier === undefined) return;
-  if (!MANAGED_ROLE_TIERS.includes(tier)) {
-    throw Object.assign(new Error('role_tier must be lead, review, scout, or base.'), { code: 'invalid-arguments' });
+export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
+  if (!caller?.callerAgentId || (extra?.contract && (!caller.ownerId || !caller.workspace))) {
+    throw denied('The managed caller binding is incomplete. Reopen the active dispatch.');
   }
-  if (caller) {
-    const level = privileges(caller, roleOptions);
-    if (level !== 'lead' && (level !== 'review' || tier !== 'scout')) {
-      throw denied('This caller cannot assign that role tier.');
-    }
-  }
-}
-
-export function authorizeManagedTool(store, caller, tool, args = {}, roleOptions, extra) {
-  const current = extra?.contract === '2.6';
-  if (current && (!caller?.ownerId || !caller.workspace)) throw denied('The managed caller binding is incomplete.');
   const verified = verifyManagedCaller(store, {
     agentId: caller.callerAgentId, taskId: caller.callerTaskId, requestId: caller.callerRequestId,
-    target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace, role: caller.callerRole,
+    target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace,
   }, { allowFinal: tool === 'report_parent' && args.final === true });
-  if (caller.rootOwnerId && caller.rootOwnerId !== verified.rootOwnerId) throw denied('The caller’s team binding changed.');
-  const level = privileges(verified, roleOptions);
-  if (!callableNames(verified, roleOptions).includes(tool)) throw denied('This tool is outside the caller’s managed role.');
+  if (caller.rootOwnerId && caller.rootOwnerId !== verified.rootOwnerId) {
+    throw denied('The caller’s team binding changed. Reopen the active dispatch.');
+  }
+  if (!callable.includes(tool)) throw denied('This tool is unavailable to managed callers. List the available tools.');
   if (isBoardPost(tool, args)) {
     store.assertIntakeOpen?.();
-    managedBoardRoutes(store, verified, args, roleOptions);
+    managedBoardRoutes(store, verified, args);
     return verified;
   }
-  if (isBoardRead(tool, args)) return verified;
-  if (MANAGED_BASE_TOOLS.includes(tool)) return verified;
+  if (isBoardRead(tool, args) || PARENT_TOOLS.includes(tool) || tool === 'futureaide_status') return verified;
+  if (args.scope === 'all' || ['futureaide_cli_proxy', 'futureaide_feedback'].includes(tool)
+      || (tool === 'futureaide_team' && ['strays', 'sweep', 'adopt', 'proxy', 'feedback'].includes(args.action))) {
+    throw denied('This operation requires the team owner. Ask your parent.');
+  }
 
-  if (args.scope === 'all' || ['strays', 'sweep', 'adopt', 'proxy', 'feedback'].includes(args.action)
-      || (tool === 'futureaide_team' && level === 'review' && args.action !== 'stop')
-      || (level === 'review' && tool === 'futureaide_inspect' && args.view !== 'report')) {
-    throw denied('Global team operations require the owner.');
-  }
-  if (['futureaide_wait', 'futureaide_wait_agents'].includes(tool) && !args.names?.length && !args.taskKeys?.length
-      && !(current && tool === 'futureaide_wait')) {
-    throw denied('Select a descendant by name or task key.');
-  }
   const members = teamMembers(store, verified);
-  const requireMember = name => {
-    if (!canManage(store, verified, findMember(store, members, name), level, roleOptions)) {
-      throw denied('The target is outside the caller’s managed team.');
+  const access = record => canManageMember(store, verified, record);
+  const outside = () => denied('The member is outside your subtree. Use a descendant name or path.');
+  const archive = (_address, mapping) => archivedMemberCandidates(store, verified.rootOwnerId, mapping);
+  const select = (selectors, options = {}) => {
+    try { return resolveMemberSelector(store, selectors, { members, access, ...options }); }
+    catch (error) {
+      if (['agent-not-found', 'invalid-task-key'].includes(error.code)) throw outside();
+      throw error;
     }
   };
   if (['futureaide_run', 'futureaide_run_agent', 'futureaide_create_agent'].includes(tool)) {
     const batch = Array.isArray(args.tasks) ? args.tasks.map(item => mergeRunTaskDefaults(args, item)) : [args];
-    assertRunRoleTier(args.role_tier, verified, roleOptions);
+    const callerRecord = store.get(verified.callerAgentId);
+    const isCallerLead = callerRecord?.role === 'lead' || callerRecord?.role === '团队长' || callerRecord?.roleTier === 'lead';
     for (const item of batch) {
-      assertRunRoleTier(item.role_tier, verified, roleOptions);
-      const existing = item.name && members.some(member => member.name === item.name || member.agentId === item.name
-        || memberPath(store, member) === item.name);
-      if (level === 'review') {
-        const defaults = resolveRoleDefaults(item.role, roleOptions);
-        const target = item.target ?? defaults.target;
-        const lifetime = item.lifetime ?? defaults.lifetime;
-        if (typeof item.message !== 'string' || !item.message.trim()
-            || managedRoleTier({ role: item.role, roleTier: item.role_tier }, roleOptions) !== 'scout'
-            || target !== 'codex-cli' || lifetime !== 'once'
-            || item.worktree === true || (item.workspaceMode ?? item.workspace_mode) === 'worktree'
-            || item.baseSha !== undefined || item.proxy !== undefined || existing
-            || (item.name && (item.name.includes('/') || (store.listAgentStubs?.(verified.rootOwnerId, { readOnly: true }) ?? []).some(stub => stub.name === item.name)))) {
-          throw denied('Reviewers can only start new, read-only, once Codex CLI scouts.');
-        }
-      } else if (existing || item.name?.includes('/')) {
-        requireMember(item.name);
+      if (!isCallerLead && typeof item.role_tier === 'string' && item.role_tier.trim().toLowerCase() === 'lead') {
+        throw denied('Only a lead member may request role_tier "lead".');
+      }
+      const itemName = item.name?.trim() ? item.name : item.role?.trim();
+      if (!itemName) continue;
+      const explicit = itemName.includes('/') || (itemName.startsWith('agent-')
+        && (members.some(member => member.agentId === itemName)
+          || store.agentStub?.(itemName)?.rootOwnerId === verified.rootOwnerId));
+      const existing = members.some(member => member.name === itemName && access(member));
+      const member = explicit || existing ? select({ name: itemName }).record : undefined;
+      if (!member) {
+        const occupied = store.named(verified.ownerId, itemName);
+        if (occupied && !access(occupied)) throw denied(MEMBER_NAME_IN_USE_MESSAGE);
       }
       if (item.workdir !== undefined) {
-        const chosen = resolveRunDirectory(store.get(verified.callerAgentId)?.workspace, item.workdir);
-        const member = existing && findMember(store, members, item.name);
-        if (member && !samePath(chosen.source, resolveRunDirectory(
-          member.callerWorkspace ?? member.workspace, '.').source)) {
-          throw Object.assign(new Error('An existing name cannot change its workdir.'), { code: 'worktree-binding-changed' });
+        const chosen = resolveRunDirectory(callerRecord?.workspace, item.workdir);
+        if (member && !samePath(chosen.source, resolveRunDirectory(member.callerWorkspace ?? member.workspace, '.').source)) {
+          throw Object.assign(new Error('The member has a different workdir. Use its existing directory or choose a new name.'),
+            { code: 'worktree-binding-changed' });
         }
       }
-    }
-    return level === 'review' ? { ...verified, readOnlyScout: true } : verified;
-  }
-  if (current && ['futureaide_answer', 'futureaide_inspect', 'futureaide_team'].includes(tool)) {
-    const read = tool === 'futureaide_inspect';
-    const merge = tool === 'futureaide_team' && args.action === 'merge';
-    const hasSelector = args.name !== undefined || args.target !== undefined || args.task_key !== undefined || args.taskKey !== undefined;
-    const access = record => canManage(store, verified, record, level, roleOptions);
-    const archive = merge && [args.taskKey, args.task_key, args.target, args.name]
-      .map(value => store.mergeReceipt?.(value)).find(Boolean);
-    if (!read || hasSelector) {
-      try {
-        resolveMemberSelector(store, args, {
-          members, collectLive: merge,
-          access,
-          lookupArchives: (address, mapping) => read ? archivedMemberCandidates(store, verified.rootOwnerId, mapping)
-            : mapping?.baseline?.mergedOnce?.stub ? archivedMemberCandidates(store, verified.rootOwnerId, mapping) : [],
-          write: !read && !(merge && archive),
-        });
-      } catch (error) {
-        if (merge && error.code === 'agent-not-found') {
-          throw selectorError('worktree-not-found', 'No pending worktree matches this member.');
-        }
-        if (['agent-not-found', 'invalid-task-key'].includes(error.code)) throw denied('The target is outside the caller’s managed team.');
-        throw error;
-      }
-    }
-    if (tool === 'futureaide_team') {
-      if (args.action === 'reparent' && (args.parent == null || ['root', 'Boss', ''].includes(args.parent))) {
-        throw denied('Reparenting to the team root requires the owner.');
-      }
-      if (args.parent) requireMember(args.parent);
     }
     return verified;
   }
-  if (args.name) requireMember(args.name);
-  if (args.node) requireMember(args.node);
-  for (const name of args.names ?? []) requireMember(name);
-  const mergeKey = tool === 'futureaide_team' && args.action === 'merge' ? args.taskKey : undefined;
-  if (mergeKey) {
-    const archived = store.mergeReceipt?.(mergeKey);
-    if (archived) {
-      const { stub, mapping } = archived;
-      if (stub?.rootOwnerId !== verified.rootOwnerId || mapping.agentId !== stub.agentId || mapping.ownerId !== stub.ownerId
-          || ![stub.name, stub.agentPath, stub.agentId].includes(args.target)
-          || !canManage(store, verified, stub, level, roleOptions)) {
-        throw denied('The merge receipt is outside the caller’s managed team.');
-      }
-      return verified;
+  if (isWaitTool(tool)) {
+    for (const name of waitNames(args) ?? []) select({ name }, { lookupArchives: archive });
+    for (const taskKey of args.taskKeys ?? []) {
+      const mapping = store.resolveTaskKey(verified.ownerId, taskKey, { readOnly: true });
+      if (mapping && store.readsManagedWaitReceipt(mapping, verified)) continue;
+      select({ taskKey }, { lookupArchives: archive });
     }
+    return verified;
   }
   if (tool === 'futureaide_team') {
-    requireMember(args.target);
-    if (args.action === 'reparent' && args.parent == null) throw denied('Reparenting to the team root requires the owner.');
-    if (args.parent) requireMember(args.parent);
-  }
-  for (const key of args.taskKeys ?? (args.task_key ? [args.task_key] : mergeKey ? [mergeKey] : [])) {
-    const mapping = store.resolveTaskKeyAnyOwner(key, { readOnly: true });
-    const member = mapping && (store.get(mapping.agentId) ?? store.agentStub?.(mapping.agentId));
-    if (!mapping || !canManage(store, verified, member, level, roleOptions)
-        || (mergeKey && findMember(store, members, args.target)?.agentId !== mapping.agentId)) {
-      throw denied('The task receipt is outside the caller’s managed team.');
+    const merge = args.action === 'merge';
+    const receipt = merge && [args.taskKey, args.task_key, args.target, args.name]
+      .filter(Boolean).some(value => store.mergeReceipt?.(value));
+    select(args, { collectLive: merge, write: !receipt,
+      lookupArchives: (_address, mapping) => mapping?.baseline?.mergedOnce?.stub ? archive(undefined, mapping) : [] });
+    if (args.action === 'reparent' && args.parent == null) {
+      throw denied('Only the team owner can move a member to the root. Choose a descendant as parent.');
     }
+    if (args.parent !== undefined) select({ name: args.parent }, { write: true });
+    return verified;
+  }
+  if (['futureaide_answer', 'futureaide_answer_agent', 'futureaide_send_agent',
+    'futureaide_cancel_agent', 'futureaide_delete_agent'].includes(tool)) {
+    select(args, { write: true });
+    return verified;
+  }
+  if (args.name !== undefined || args.agent !== undefined || args.target !== undefined || args.task_key !== undefined || args.taskKey !== undefined) {
+    select(args, { lookupArchives: archive });
   }
   return verified;
 }
 
-export function restrictManagedRoster(store, caller, result, roleOptions) {
+export function restrictManagedRoster(store, caller, result) {
   if (!Array.isArray(result?.items) || result.scope !== 'team') return result;
-  const level = privileges(caller, roleOptions);
-  const allowed = new Set(teamMembers(store, caller).filter(record => canManage(store, caller, record, level, roleOptions))
-    .map(record => memberAncestry(store, record).map(member => member.name).reverse().join('/')));
+  const allowed = new Set(teamMembers(store, caller).filter(record => canManageMember(store, caller, record))
+    .map(record => memberPath(store, record)));
   const items = result.items.filter(item => allowed.has(item.agentPath ?? item.name));
   return { ...result, hasHierarchy: items.some(item => item.depth > 0), items, total: items.length };
+}
+
+export function restrictManagedBoard(store, caller, result) {
+  if (!Array.isArray(result?.messages)) return result;
+  const callerRecord = caller?.callerAgentId && store.get(caller.callerAgentId);
+  const visible = id => {
+    if (!caller?.callerAgentId || !id) return false;
+    if (id === caller.callerAgentId) return true;
+    const target = store.get(id) ?? store.agentStub?.(id);
+    return canManageMember(store, caller, target) || isActiveSameParentSibling(store, caller, target);
+  };
+  const messages = result.messages.flatMap(message => {
+    if (visible(message.authorAgentId)) return [message];
+    const fromDirectParent = message.authorAgentId === (callerRecord?.parentAgentId ?? null);
+    if (callerRecord && message.rootOwnerId === caller.rootOwnerId && fromDirectParent
+        && !message.mentions?.length && !message.routed?.length) return [message];
+    const routed = (message.routed ?? []).filter(route => visible(route.targetAgentId));
+    return routed.length ? [{ ...message, routed, mentions: routed.map(route => route.mention).filter(Boolean) }] : [];
+  });
+  return { ...result, messages };
 }

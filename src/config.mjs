@@ -6,6 +6,8 @@ import { claudeCallbackReminderMs } from './claude-report-reminder.mjs';
 import { normalizeProxySpec } from './cli-proxy.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { randomBytes } from 'node:crypto';
+import { DEFAULT_TIMEOUT_TIERS, normalizeTimeoutTiers } from './turn-timeout.mjs';
+import { loadModelSettings } from './visible-models.mjs';
 
 export async function maintenanceConfigPath(explicit, sourceRoot) {
   if (explicit) return explicit;
@@ -19,7 +21,8 @@ export async function maintenanceConfigPath(explicit, sourceRoot) {
 
 export const defaultConfigPath = () => path.join(process.env.CODEX_HOME || path.join(homedir(), '.codex'), 'futureaide-control', 'config.json');
 
-export const ACTIVE_TARGETS = Object.freeze(['codex-desktop', 'codex-cli', 'claude-cli', 'agy-cli']);
+const cliTargets = ['codex-cli', 'claude-cli', 'agy-cli'];
+export const ACTIVE_TARGETS = Object.freeze(['codex-desktop', ...cliTargets]);
 const configPath = filename => path.resolve(filename || process.env.FUTUREAIDE_CONFIG || defaultConfigPath());
 const transportFields = ['reportPort'];
 // Behaviour switches a named profile may set for itself. They are deliberately not
@@ -49,8 +52,12 @@ const resourceLimits = {
 const resourceFields = Object.keys(resourceLimits);
 const resourceDefaults = Object.fromEntries(Object.entries(resourceLimits)
   .map(([field, { defaultValue }]) => [field, defaultValue]));
-const cliRouteFields = ['faswitchHome', 'cliRoutes', 'codexCliPath', 'agyCliPath', 'codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort', 'requireProxy', 'autoWakeFaswitch'];
-const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', 'turnTimeoutMinutes', 'turnTimeoutMs', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, 'defaultEffort', 'modelDefaultEfforts'];
+const cliRouteFields = ['faswitchHome', 'cliRoutes', 'codexCliPath', 'claudeCliPath', 'agyCliPath', 'codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort', 'requireProxy', 'autoWakeFaswitch'];
+const codexServiceTierFields = ['codexServiceTier', 'codexCliServiceTier', 'serviceTier'];
+const codexHomeFields = ['codexFallbackHomes', 'codexHomes', 'codexHomeCooldownMs'];
+// Preserve which field supplied the normalized list through profile inheritance.
+const EXPLICIT_CODEX_HOMES = Symbol('explicitCodexHomes');
+const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', 'turnTimeoutMinutes', 'turnTimeoutMs', 'timeoutTiers', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
 
 export function normalizeDisabledTargets(value) {
   if (!Array.isArray(value)) return [];
@@ -65,6 +72,62 @@ function validateOptionalPath(value, field) {
     throw new Error(`${field} must be a non-empty string path.`);
   }
   return value.trim();
+}
+
+export const DEFAULT_CODEX_HOME_COOLDOWN_MS = 1800000;
+
+export function resolveCodexFallbackHomes(config = {}, env = process.env, directory = process.cwd()) {
+  const fromEnv = env.FUTUREAIDE_CODEX_FALLBACK_HOMES?.trim();
+  let entries = config.codexFallbackHomes ?? config.codexHomes;
+  if (fromEnv?.startsWith('[')) {
+    try { entries = JSON.parse(fromEnv); }
+    catch { throw new Error('FUTUREAIDE_CODEX_FALLBACK_HOMES must contain a valid JSON array or semicolon-separated paths.'); }
+  } else if (fromEnv) {
+    entries = fromEnv.split(';').map(value => value.trim()).filter(Boolean);
+  }
+  if (entries === undefined) return undefined;
+  if (!Array.isArray(entries)) throw new Error('codexFallbackHomes must be an array.');
+  return entries.map((value, index) => {
+    const field = `codexFallbackHomes[${index}]`;
+    const entry = typeof value === 'string' ? { codexHome: value } : value;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`${field} must be a path or object.`);
+    const home = validateOptionalPath(entry.codexHome ?? entry.home ?? entry.path ?? null, `${field}.codexHome`);
+    const { label, proxy, proxyPort, enabled } = entry;
+    if (label !== undefined && typeof label !== 'string') throw new Error(`${field}.label must be a string.`);
+    if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error(`${field}.enabled must be true or false.`);
+    if (proxyPort !== undefined && (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535)) {
+      throw new Error(`${field}.proxyPort must be an integer between 1 and 65535.`);
+    }
+    if (proxy !== undefined && (typeof proxy !== 'string' || !/^[a-z][a-z\d+.-]*:\/\//i.test(proxy.trim())
+      || normalizeProxySpec(proxy)?.mode !== 'proxy')) {
+      throw new Error(`${field}.proxy must be a proxy URL.`);
+    }
+    const codexHome = /^~[\\/]/.test(home) ? path.resolve(homedir(), home.slice(2)) : path.resolve(directory, home);
+    return { codexHome, ...pick({ label, proxy: proxy?.trim(), proxyPort, enabled }, ['label', 'proxy', 'proxyPort', 'enabled']) };
+  });
+}
+
+export function usesExplicitCodexHomes(config = {}, env = process.env) {
+  return !env.FUTUREAIDE_CODEX_FALLBACK_HOMES?.trim()
+    && (config[EXPLICIT_CODEX_HOMES] ?? (config.codexFallbackHomes == null && config.codexHomes != null));
+}
+
+function codexHomeSettings(envHomes, ...configs) {
+  const source = configs.find(config => config.codexFallbackHomes !== undefined);
+  const homes = envHomes ?? source?.codexFallbackHomes;
+  return homes === undefined ? {} : {
+    codexFallbackHomes: homes,
+    [EXPLICIT_CODEX_HOMES]: envHomes === undefined && source[EXPLICIT_CODEX_HOMES],
+  };
+}
+
+export function resolveCodexHomeCooldownMs(config = {}) {
+  const value = config.codexHomeCooldownMs;
+  if (value === undefined) return DEFAULT_CODEX_HOME_COOLDOWN_MS;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error('codexHomeCooldownMs must be a non-negative safe integer.');
+  }
+  return value;
 }
 
 function validateCliRoutes(value) {
@@ -92,7 +155,50 @@ const targetFields = ['futureaideSessionId', 'codexThreadId'];
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 export const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-function cliConfig(value, filename) {
+const presetFields = ['target', 'model', 'effort', 'lifetime', 'worktree', 'timeout'];
+const presetTimeoutTiers = Object.keys(DEFAULT_TIMEOUT_TIERS);
+
+function validatePresets(value = {}, profile) {
+  const field = profile === undefined ? 'presets' : `profiles.${profile}.presets`;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${field} must be an object mapping name prefixes to presets.`);
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (!key || /[/\p{Cc}]/u.test(key)) {
+      throw new Error(`${field} key ${JSON.stringify(key)} must be non-empty and contain no slash or control characters.`);
+    }
+    if (entry === null && profile !== undefined) continue;
+    const prefix = `${field}.${key}`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.keys(entry).length) {
+      throw new Error(`${prefix} must be a non-empty object.`);
+    }
+    for (const name of Object.keys(entry)) {
+      if (!presetFields.includes(name)) throw new Error(`${prefix}.${name} is not a supported preset field.`);
+    }
+    const { target, model, effort, lifetime, worktree, timeout } = entry;
+    if (target !== undefined && !cliTargets.includes(target)) {
+      throw new Error(`${prefix}.target must be codex-cli, claude-cli, or agy-cli.`);
+    }
+    if (model !== undefined && (typeof model !== 'string' || !model.trim())) {
+      throw new Error(`${prefix}.model must be a non-empty string.`);
+    }
+    if (effort !== undefined && (typeof effort !== 'string' || !effort.trim())) {
+      throw new Error(`${prefix}.effort must be a non-empty string.`);
+    }
+    if (lifetime !== undefined && !['once', 'persistent'].includes(lifetime)) {
+      throw new Error(`${prefix}.lifetime must be once or persistent.`);
+    }
+    if (worktree !== undefined && typeof worktree !== 'boolean') {
+      throw new Error(`${prefix}.worktree must be true or false.`);
+    }
+    if (timeout !== undefined && !presetTimeoutTiers.includes(timeout) && !(Number.isSafeInteger(timeout) && timeout > 0)) {
+      throw new Error(`${prefix}.timeout must be low, medium, max, or a positive integer in minutes.`);
+    }
+  }
+  return value;
+}
+
+function cliConfig(value, filename, profile) {
   for (const [field, { min, max }] of Object.entries(resourceLimits)) {
     const limit = value[field];
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < min || limit > max)) {
@@ -111,15 +217,18 @@ function cliConfig(value, filename) {
   if (value.idleSessionCleanup !== undefined && typeof value.idleSessionCleanup !== 'boolean') throw new Error('idleSessionCleanup must be true or false.');
   if (value.teamBoard !== undefined && typeof value.teamBoard !== 'boolean') throw new Error('teamBoard must be true or false.');
   if (value.antigravityColdStartMonitor !== undefined && typeof value.antigravityColdStartMonitor !== 'boolean') throw new Error('antigravityColdStartMonitor must be true or false.');
+  const compactSwitchMcpEntry = validateOptionalPath(value.compactSwitchMcpEntry, 'compactSwitchMcpEntry');
   if (value.antigravityCallerTokenFile !== undefined) validateOptionalPath(value.antigravityCallerTokenFile, 'antigravityCallerTokenFile');
   if (value.faswitchHome !== undefined) validateOptionalPath(value.faswitchHome, 'faswitchHome');
   if (value.codexCliPath !== undefined) validateOptionalPath(value.codexCliPath, 'codexCliPath');
+  if (value.claudeCliPath !== undefined) validateOptionalPath(value.claudeCliPath, 'claudeCliPath');
   if (value.agyCliPath !== undefined) validateOptionalPath(value.agyCliPath, 'agyCliPath');
-  if (value.turnTimeoutMinutes !== undefined && (typeof value.turnTimeoutMinutes !== 'number' || !Number.isFinite(value.turnTimeoutMinutes) || value.turnTimeoutMinutes <= 0)) {
-    throw new Error('turnTimeoutMinutes must be a positive finite number.');
+  const timeoutTiers = normalizeTimeoutTiers(value.timeoutTiers);
+  if (value.turnTimeoutMinutes !== undefined && (typeof value.turnTimeoutMinutes !== 'number' || !Number.isFinite(value.turnTimeoutMinutes) || value.turnTimeoutMinutes < 0)) {
+    throw new Error('turnTimeoutMinutes must be a non-negative finite number.');
   }
-  if (value.turnTimeoutMs !== undefined && (typeof value.turnTimeoutMs !== 'number' || !Number.isFinite(value.turnTimeoutMs) || value.turnTimeoutMs <= 0)) {
-    throw new Error('turnTimeoutMs must be a positive finite number.');
+  if (value.turnTimeoutMs !== undefined && (typeof value.turnTimeoutMs !== 'number' || !Number.isFinite(value.turnTimeoutMs) || value.turnTimeoutMs < 0)) {
+    throw new Error('turnTimeoutMs must be a non-negative finite number.');
   }
   if (value.cliRoutes !== undefined) validateCliRoutes(value.cliRoutes);
   if (value.requireProxy !== undefined && typeof value.requireProxy !== 'boolean') throw new Error('requireProxy must be true or false.');
@@ -131,8 +240,14 @@ function cliConfig(value, filename) {
   // and means the first definite absence is enough.
   if (value.claudeCallbackReminderMs !== undefined) claudeCallbackReminderMs(value.claudeCallbackReminderMs);
   const { target, dataRoot, dshDataRoot, baseUrl, launchUrl, instanceFile, preferredInstanceFile,
-    hostBridgeFile, managedStateDirectory, dshDefaultModelOnly, teamConfigPath: _ignoredTeamConfigPath, ...active } = value;
-  return { ...active };
+    hostBridgeFile, managedStateDirectory, dshDefaultModelOnly, teamConfigPath, codexHomes, ...active } = value;
+  const codexFallbackHomes = resolveCodexFallbackHomes(value, {}, path.dirname(filename));
+  if (value.codexHomeCooldownMs !== undefined) resolveCodexHomeCooldownMs(value);
+  return { ...active, presets: validatePresets(value.presets, profile),
+    ...(codexFallbackHomes !== undefined ? { codexFallbackHomes, [EXPLICIT_CODEX_HOMES]: usesExplicitCodexHomes(value, {}) } : {}),
+    ...(compactSwitchMcpEntry !== undefined
+      ? { compactSwitchMcpEntry: path.resolve(path.dirname(filename), compactSwitchMcpEntry) } : {}),
+    ...(timeoutTiers !== undefined ? { timeoutTiers } : {}) };
 }
 
 /** Defaults on for unsubscribe, EOF shutdown, cold reads and monitor recovery.
@@ -219,9 +334,11 @@ async function profileDirectory(filename, { create = false } = {}) {
  * @returns {Promise<object>} Connection settings with an isolated receipt directory.
  */
 export async function loadConfig(filename, profile) {
+  const useDefaultModels = !filename && !process.env.FUTUREAIDE_CONFIG;
   filename = configPath(filename);
   if (profile !== undefined) validateProfileName(profile);
   const supplied = cliConfig(await readConfiguration(filename, { optional: true }), filename);
+  const envCodexHomes = resolveCodexFallbackHomes({}, process.env, path.dirname(filename));
   const envCallerTokenFile = typeof process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE === 'string' && process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE.trim()
     ? process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE.trim() : undefined;
   if (profile !== undefined) {
@@ -232,21 +349,28 @@ export async function loadConfig(filename, profile) {
       if (error.code !== 'ENOENT') throw error;
     }
     const selectedValue = validateProfile(await readConfiguration(profileFile));
-    const selected = cliConfig(selectedValue, profileFile);
+    const selected = cliConfig(selectedValue, profileFile, profile);
     const selectedDisabled = normalizeDisabledTargets(selected.disabledTargets);
     const overridesDisabled = selectedDisabled.length > 0
       || (Array.isArray(selected.disabledTargets) && selected.disabledTargets.length === 0);
     const disabledTargets = overridesDisabled
       ? selectedDisabled : normalizeDisabledTargets(supplied.disabledTargets);
-    const antigravityCallerTokenFile = envCallerTokenFile
-      ?? validateOptionalPath(selected.antigravityCallerTokenFile ?? supplied.antigravityCallerTokenFile, 'antigravityCallerTokenFile');
+    const antigravityCallerTokenFile = validateOptionalPath(
+      selected.antigravityCallerTokenFile ?? supplied.antigravityCallerTokenFile, 'antigravityCallerTokenFile')
+      ?? envCallerTokenFile;
     const mergedCliRoutes = (supplied.cliRoutes || selected.cliRoutes)
       ? { ...(supplied.cliRoutes ?? {}), ...(selected.cliRoutes ?? {}) } : undefined;
+    const inheritedServiceTiers = codexServiceTierFields.some(field => Object.hasOwn(selectedValue, field))
+      ? {} : pick(supplied, codexServiceTierFields);
     return {
       hostBridgeFile: path.join(path.dirname(filename), 'state', 'futureaide-local.json'),
       ...resourceDefaults,
-      ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields]),
+      ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields, 'compactSwitchMcpEntry', 'turnTimeoutMinutes', 'turnTimeoutMs']),
+      ...inheritedServiceTiers,
       ...selected,
+      ...codexHomeSettings(envCodexHomes, selected, supplied),
+      codexHomeCooldownMs: resolveCodexHomeCooldownMs({ ...supplied, ...selected }),
+      ...await loadModelSettings({ filename, profileFile, useDefault: useDefaultModels }),
       ...(mergedCliRoutes ? { cliRoutes: mergedCliRoutes } : {}),
       ...cleanupSettings(supplied, selectedValue), profile,
       // A selected profile overrides the base value it inherits; the switch is on by
@@ -259,6 +383,9 @@ export async function loadConfig(filename, profile) {
       antigravityColdStartMonitor: antigravityColdStartMonitor(selected.antigravityColdStartMonitor,
         antigravityColdStartMonitor(supplied.antigravityColdStartMonitor)),
       ...(antigravityCallerTokenFile !== undefined ? { antigravityCallerTokenFile } : {}),
+      timeoutTiers: { ...DEFAULT_TIMEOUT_TIERS, ...supplied.timeoutTiers, ...selected.timeoutTiers },
+      presets: Object.fromEntries(Object.entries({ ...supplied.presets, ...selected.presets })
+        .filter(([, entry]) => entry !== null)),
       defaultEffort: selected.defaultEffort ?? supplied.defaultEffort ?? 'max',
       modelDefaultEfforts: mergeEfforts(FACTORY_MODEL_DEFAULT_EFFORTS, supplied.modelDefaultEfforts, selected.modelDefaultEfforts),
       stateDirectory: path.join(path.dirname(filename), 'state', 'profiles', profile),
@@ -266,13 +393,16 @@ export async function loadConfig(filename, profile) {
       configFile: filename,
     };
   }
-  const antigravityCallerTokenFile = envCallerTokenFile
-    ?? validateOptionalPath(supplied.antigravityCallerTokenFile, 'antigravityCallerTokenFile');
+  const antigravityCallerTokenFile = validateOptionalPath(supplied.antigravityCallerTokenFile, 'antigravityCallerTokenFile')
+    ?? envCallerTokenFile;
   return {
     hostBridgeFile: path.join(path.dirname(filename), 'state', 'futureaide-local.json'),
     workspace: process.cwd(),
     ...resourceDefaults,
     ...supplied,
+    ...codexHomeSettings(envCodexHomes, supplied),
+    codexHomeCooldownMs: resolveCodexHomeCooldownMs(supplied),
+    ...await loadModelSettings({ filename, useDefault: useDefaultModels }),
     ...cleanupSettings(supplied), profile: null,
     idleSessionCleanup: idleSessionCleanup(supplied.idleSessionCleanup),
     teamBoard: teamBoard(supplied.teamBoard),
@@ -280,6 +410,7 @@ export async function loadConfig(filename, profile) {
     disabledTargets: normalizeDisabledTargets(supplied.disabledTargets),
     antigravityColdStartMonitor: antigravityColdStartMonitor(supplied.antigravityColdStartMonitor),
     ...(antigravityCallerTokenFile !== undefined ? { antigravityCallerTokenFile } : {}),
+    timeoutTiers: { ...DEFAULT_TIMEOUT_TIERS, ...supplied.timeoutTiers },
     defaultEffort: supplied.defaultEffort ?? 'max',
     modelDefaultEfforts: mergeEfforts(FACTORY_MODEL_DEFAULT_EFFORTS, supplied.modelDefaultEfforts),
     stateDirectory: path.join(path.dirname(filename), 'state'),

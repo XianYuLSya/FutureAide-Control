@@ -204,8 +204,9 @@ test('A09 oversized batch diagnostics never replace durable receipts with an opa
         const receipt = JSON.parse(result.content[0].text);
         assert.equal(receipt.truncated, undefined);
         assert.equal(receipt.wakeCmd, wakeCmd);
-        assert.equal(receipt.agents.at(-1).taskKey, taskKey);
-        assert.equal(receipt.agents[0].error.code, error.code);
+        const items = name === 'futureaide_run' ? receipt.items : receipt.agents;
+        assert.equal(items.at(-1).taskKey, taskKey);
+        assert.equal(items[0].error.code, error.code);
       }
     }
   } finally { await client.close(); await server.close(); }

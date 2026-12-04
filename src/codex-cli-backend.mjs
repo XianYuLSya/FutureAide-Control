@@ -1,3 +1,4 @@
+import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
 // Headless Codex CLI (`codex-cli`) backend implementing all 15 `BACKEND_METHODS`.
 // Mirrors `claude-cli-backend.mjs` with FAswitch active-profile/proxy routing and
@@ -5,9 +6,15 @@ import { answerCliQuestions } from './cli-question-selection.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { BACKEND_METHODS } from './agent-backend.mjs';
-import { publicRouteSummary } from './cli-proxy.mjs';
+import { publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
+import { usesExplicitCodexHomes } from './config.mjs';
 import { checkWorkerCapacity } from './process-cage.mjs';
+import { cancelCliRequest, observeCliTurnExit, pendingCliStopId } from './cli-turn-cancel.mjs';
+import { cliLoginGuidance, codexResumeProviderFailure } from './control-errors.mjs';
 import * as cliRunner from './codex-cli-runner.mjs';
+import { visibleModelReader } from './visible-models.mjs';
+
+export { cancelCliRequest, observeCliTurnExit, pendingCliStopId };
 
 const coverage = {
   source: 'codex-cli',
@@ -16,6 +23,17 @@ const coverage = {
 };
 export const CLI_STALLED_THRESHOLD_SECONDS = 180;
 const fail = (code, message, extra) => Object.assign(new Error(message), { code, ...extra });
+
+function projectCachedFailure(requestId, failure, native) {
+  const { message: _cachedMessage, ...detail } = failure;
+  if (native?.requestId !== requestId || native.state !== 'failed' || !native.error) return { failure: detail };
+
+  const error = native.error.code === detail.code || failure.source === 'dispatch'
+    ? native.error : codexResumeProviderFailure(native.error);
+  if (!error || error.code !== detail.code) return { failure: detail };
+  if (typeof error.message === 'string') detail.message = error.message;
+  return { failure: detail, lastActivity: native.lastActivity };
+}
 
 function sumUsageList(items) {
   const valid = items.filter(item => item && typeof item === 'object');
@@ -42,18 +60,21 @@ function sumUsageList(items) {
 }
 
 function formatRunningActivity(native, nowMs = Date.now()) {
+  if (native?.waitingInFlight === true) {
+    return { stalled: false, waitingInFlight: true, activity: '等待下属收工' };
+  }
   const refIso = native?.lastEventAt ?? native?.updatedAt ?? native?.startedAt;
   const parsedMs = typeof refIso === 'string' && refIso ? Date.parse(refIso) : NaN;
   const hasTimestamp = Number.isFinite(parsedMs);
   const hasStep = typeof native?.lastStep === 'string' && native.lastStep.trim().length > 0;
-  if (!hasTimestamp && !hasStep) return { stalled: false, activity: 'running' };
+  if (!hasTimestamp && !hasStep) return { stalled: false, waitingInFlight: false, activity: 'running' };
   const step = hasStep ? native.lastStep.trim() : '运行中';
-  if (!hasTimestamp) return { stalled: false, activity: step };
+  if (!hasTimestamp) return { stalled: false, waitingInFlight: false, activity: step };
   const silentSec = Math.max(0, Math.floor((nowMs - parsedMs) / 1000));
   if (silentSec >= CLI_STALLED_THRESHOLD_SECONDS) {
-    return { stalled: true, silentSeconds: silentSec, activity: `⚠ 已静默 ${silentSec}s · ${step}` };
+    return { stalled: true, waitingInFlight: false, silentSeconds: silentSec, activity: `⚠ 已静默 ${silentSec}s · ${step}` };
   }
-  return { stalled: false, silentSeconds: silentSec, activity: `${silentSec}s前 · ${step}` };
+  return { stalled: false, waitingInFlight: false, silentSeconds: silentSec, activity: `${silentSec}s前 · ${step}` };
 }
 
 export function createCodexCliBackend(record, deps = {}) {
@@ -69,16 +90,27 @@ export function createCodexCliBackend(record, deps = {}) {
     && typeof deps.codexCliReportConfig === 'function';
 
   let checked;
-  async function preflight({ fresh = false } = {}) {
-    if (fresh) checked = undefined;
+  async function readProbe({ fresh = false, checkProxy } = {}) {
+    if (fresh || checkProxy) checked = undefined;
+    const resolveRoute = checkProxy
+      ? options => (deps.resolveRoute ?? resolveCliRoute)({ ...options, checkProxy })
+      : deps.resolveRoute;
     checked ??= runner.probeCodexCli({
       ...(deps.config?.codexCliPath ? { cliPath: deps.config.codexCliPath } : {}),
       config: deps.config ?? {},
-      ...(deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : {}),
+      workspace: load().workspace,
+      ...(resolveRoute ? { resolveRoute } : {}),
     });
-    const result = await checked;
+    return checked;
+  }
+
+  async function preflight(options) {
+    const result = await readProbe(options);
     if (!result?.ok) {
-      throw fail(result?.code ?? 'codex-cli-not-ready', result?.error ?? 'Codex CLI is not ready.', {
+      const message = result?.code === 'codex-cli-auth-required'
+        ? 'The Codex CLI is not signed in. ' + cliLoginGuidance('codex-cli')
+        : result?.error ?? 'Codex CLI is not ready.';
+      throw fail(result?.code ?? 'codex-cli-not-ready', message, {
         ...(result?.route ? { route: publicRouteSummary(result.route) } : {}),
       });
     }
@@ -103,12 +135,20 @@ export function createCodexCliBackend(record, deps = {}) {
     return path.join(deps.requestDirectory(), 'codex-cli', 'turns', requestId);
   }
 
-  async function refresh(value) {
-    const id = value.active;
+  async function readCachedTurn(requestId) {
+    try { return await runner.readCodexTurn(directory(requestId)); }
+    catch (error) {
+      if (error?.code === 'codex-turn-not-found' || error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+
+  async function refresh(value, native, reusedPids) {
+    const id = value.active ?? pendingCliStopId(value, load().task);
     if (!id) return undefined;
     const request = value.requests[id];
-    let native;
-    try { native = await runner.readCodexTurn(directory(id)); }
+    if (request.cageStopPending) return { state: 'running', requestId: id, cleanupPending: true };
+    try { native ??= await runner.readCodexTurn(directory(id)); }
     catch (error) {
       if (request?.status === 'unknown' && error?.code === 'codex-turn-not-found') {
         request.status = 'retryable';
@@ -119,10 +159,15 @@ export function createCodexCliBackend(record, deps = {}) {
       throw error;
     }
 
+    native = await observeCliTurnExit(native, request, reusedPids);
     const refused = native?.notSent === true || native?.error?.notSent === true;
     const next = refused ? 'rejected' : 'accepted';
     let changed = request.status !== next;
     request.status = next;
+    if (!request.startedAt && native.executionStartedAt) {
+      request.startedAt = native.executionStartedAt;
+      changed = true;
+    }
 
     if (typeof native.threadId === 'string' && native.threadId && native.threadId !== value.threadId) {
       value.threadId = native.threadId;
@@ -161,6 +206,7 @@ export function createCodexCliBackend(record, deps = {}) {
             code: 'codex-cli-failed',
             message: 'The Codex CLI turn failed.',
             ...native.error,
+            ...codexResumeProviderFailure(native.error),
           })
         : undefined;
       const kind = failure ? 'error' : native.state === 'cancelled' ? 'cancelled' : 'completed';
@@ -179,15 +225,8 @@ export function createCodexCliBackend(record, deps = {}) {
   }
 
   async function cancel() {
-    const value = state();
-    const id = value.active;
-    if (!id) return { cancelRequested: true };
-    const result = await runner.cancelCodexTurn(directory(id));
-    if (result !== true && result?.stopped !== true) {
-      return { cancelRequested: false, reason: result?.note ?? 'The Codex CLI process tree is still running.' };
-    }
-    await refresh(value);
-    return { cancelRequested: true };
+    return cancelCliRequest(state(), load().task, { directory, readTurn: runner.readCodexTurn, stopTurn: runner.cancelCodexTurn,
+      refresh, save, missingTurn: 'codex-turn-not-found', host: 'Codex CLI', killCage: deps.killCage });
   }
 
   const backend = {
@@ -195,9 +234,9 @@ export function createCodexCliBackend(record, deps = {}) {
     labels: { host: 'Codex CLI', bridge: 'The Codex CLI runner' },
     requiredMethods: BACKEND_METHODS,
 
-    async probe() {
+    async probe(options) {
       let info;
-      if (!load().created) info = await preflight();
+      if (!load().created) info = await preflight({ checkProxy: options?.checkProxy });
       return {
         identity: { application: 'codex-cli' },
         methods: BACKEND_METHODS,
@@ -216,12 +255,10 @@ export function createCodexCliBackend(record, deps = {}) {
       return { sessionId: load().sessionId, modelRequestsStarted: 0 };
     },
 
-    async beginTask({ readOnly } = {}) {
+    async beginTask() {
       const value = state();
       await refresh(value);
       const taskId = load().task?.taskId;
-      const constrained = readOnly === true || load().readOnlyScout === true;
-      if (constrained && value.readOnly !== true) { value.readOnly = true; save(value); }
       if (taskId !== value.taskId) {
         value.taskId = taskId;
         value.answered = [];
@@ -238,26 +275,32 @@ export function createCodexCliBackend(record, deps = {}) {
 
     async observe() {
       const value = state();
+      const active = value.active;
       const native = await refresh(value);
       const running = native?.state === 'running';
       const current = load();
       const status = running ? 'running' : 'idle';
-      const liveActivity = running ? formatRunningActivity(native, nowFn()) : { stalled: false, activity: 'idle' };
+      const liveActivity = running ? formatRunningActivity(native, nowFn()) : { stalled: false, waitingInFlight: false, activity: 'idle' };
       const allRequests = Object.values(value.requests);
       const taskEntries = Object.entries(value.requests).filter(([, request]) => request.taskId === current.task?.taskId);
       const taskRequests = taskEntries.map(([, request]) => request);
       const [lastRequestId, lastBusiness] = taskEntries.findLast(([id]) =>
         !current.task?.dispatches?.some(dispatch => dispatch.requestId === id && dispatch.reminder)) ?? [];
-      const failed = !running && lastBusiness?.terminal?.failure;
+      const cached = !running && lastBusiness?.terminal?.failure;
+      const projected = cached && projectCachedFailure(lastRequestId, cached,
+        active === lastRequestId ? native : await readCachedTurn(lastRequestId));
+      const failed = projected?.failure;
       const turnFailure = failed && { requestId: lastRequestId, ...failed,
-        ...(lastBusiness.terminal.lastActivity ? { lastActivity: lastBusiness.terminal.lastActivity } : {}) };
+        ...(projected.lastActivity ? { lastActivity: projected.lastActivity } : {}) };
       const taskUsage = sumUsageList(taskRequests.map(r => r.usage));
       const agentUsage = sumUsageList(allRequests.map(r => r.usage));
       return {
         sessionId: current.sessionId,
         taskId: current.task?.taskId,
         running,
+        ...(native?.cleanupPending ? { cancelPending: true } : {}),
         stalled: liveActivity.stalled,
+        waitingInFlight: liveActivity.waitingInFlight === true,
         activity: liveActivity.activity,
         ...(turnFailure ? { turnFailure } : {}),
         ...(liveActivity.silentSeconds !== undefined ? { silentSeconds: liveActivity.silentSeconds } : {}),
@@ -272,13 +315,15 @@ export function createCodexCliBackend(record, deps = {}) {
         tree: {
           settled: !running,
           running,
-          ...(failed ? { rootSummary: { ready: true, state: 'failed', reply: failed.message } } : {}),
+          ...(failed ? { rootSummary: { ready: true, state: 'failed',
+            ...(failed.message !== undefined ? { reply: failed.message } : {}) } } : {}),
           nodes: [{
             sessionId: current.sessionId,
             parentSessionId: null,
             name: current.name,
             status,
             activity: liveActivity.activity,
+            ...(liveActivity.waitingInFlight ? { waitingInFlight: true } : {}),
             ...(liveActivity.stalled ? { stalled: true } : {}),
             changes: [],
             coverage,
@@ -298,16 +343,24 @@ export function createCodexCliBackend(record, deps = {}) {
         id => value.requests[id].taskId === current.task?.taskId
           && (value.requests[id].status === 'accepted' || value.requests[id].terminal?.failure),
       );
+      const failureId = requestId ?? ids.at(-1);
+      const cached = value.requests[failureId]?.terminal?.failure;
+      let failureTurn;
       let hasMore = false;
       for (let index = ids.length - 1; index >= 0; index--) {
-        const native = await runner.readCodexTurn(directory(ids[index]));
+        const id = ids[index];
+        const native = value.requests[id].terminal?.failure
+          ? await readCachedTurn(id) : await runner.readCodexTurn(directory(id));
+        if (id === failureId) failureTurn = native;
+        if (!native) continue;
         messages.unshift(...(native.messages ?? []));
         if (native.messagesDropped > 0 || messages.length >= maxMessages) {
           hasMore = native.messagesDropped > 0 || messages.length > maxMessages || index > 0;
           break;
         }
       }
-      const failure = value.requests[requestId ?? ids.at(-1)]?.terminal?.failure;
+      const failure = cached && projectCachedFailure(failureId, cached,
+        failureTurn === undefined ? await readCachedTurn(failureId) : failureTurn).failure;
       return { messages: messages.slice(-maxMessages), hasMore, ...(failure ? { failure } : {}) };
     },
 
@@ -315,13 +368,19 @@ export function createCodexCliBackend(record, deps = {}) {
       return answerCliQuestions(input, { value: state(), load, submissions, save });
     },
 
-    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority, writeBlockReason, readOnly } = {}) {
+    async compactSwitchRequest(runId) {
+      return readEndedCompactSwitch({ record: load(), value: state(), runId, directory: directory(runId),
+        refresh, readTurn: runner.readCodexTurn, nativeSessionKey: 'threadId' });
+    },
+
+    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority,
+      writeBlockReason, compactSwitchFrom } = {}) {
       if (!message?.trim() || !requestId || (explicitModel === true && !model?.model) || (model && !model.model)) {
         throw fail('invalid-dispatch', 'A request id, message and consistent model selection are required.', { terminal: true });
       }
       const dir = directory(requestId);
       const value = state();
-      await refresh(value);
+      const native = await refresh(value);
       const hash = createHash('sha256').update(message).digest('hex');
       const prior = value.requests[requestId];
       if (prior && (prior.messageHash !== hash || prior.model?.model !== model?.model
@@ -329,7 +388,9 @@ export function createCodexCliBackend(record, deps = {}) {
         throw fail('request-id-conflict', 'The request id already belongs to a different input.');
       }
       if (prior && prior.status !== 'retryable') {
-        return { accepted: prior.status === 'accepted', status: prior.status, afterSeq: prior.afterSeq };
+        return { accepted: prior.status === 'accepted', status: prior.status, afterSeq: prior.afterSeq,
+          ...(prior.startedAt ? { startedAt: prior.startedAt }
+            : native?.requestId === requestId && native.executionPending ? { executionPending: true } : {}) };
       }
       if (value.active) return { accepted: false, status: 'retryable' };
 
@@ -364,14 +425,14 @@ export function createCodexCliBackend(record, deps = {}) {
           directory: dir,
           workspace: current.workspace,
           name: current.name,
-          threadId: value.threadId,
-          resume: Boolean(value.threadId),
+          threadId: compactSwitchFrom ? undefined : value.threadId,
+          resume: !compactSwitchFrom && Boolean(value.threadId),
           message,
           model: model?.model,
           effort: model?.reasoningEffort,
           reportConfig: { ...reportConfig, callerEnv: { ...reportConfig?.callerEnv, FUTUREAIDE_MANAGED_TARGET: 'codex-cli' } },
-          readOnly: readOnly === true || value.readOnly === true || current.readOnlyScout === true || reportConfig?.readOnly === true,
           requestId,
+          compactSwitchFrom,
           agentId: current.agentId,
           taskId: current.task?.taskId,
           sessionId: current.sessionId,
@@ -402,6 +463,7 @@ export function createCodexCliBackend(record, deps = {}) {
         accepted: true,
         status: 'accepted',
         afterSeq: request.afterSeq,
+        executionPending: true,
         ...(model?.model ? { actualModel: model.model } : {}),
         ...(model?.reasoningEffort ? { actualEffort: model.reasoningEffort, actualEffortSource: 'host-readback' } : {}),
       };
@@ -409,11 +471,15 @@ export function createCodexCliBackend(record, deps = {}) {
 
     async receipt({ requestId }) {
       const value = state();
-      if (value.requests[requestId]?.status === 'unknown') await refresh(value);
+      const saved = value.requests[requestId];
+      const native = value.active === requestId && (saved?.status === 'unknown' || !saved?.startedAt)
+        ? await refresh(value) : undefined;
       const request = value.requests[requestId];
       return request && {
         status: request.status,
         afterSeq: request.afterSeq,
+        ...(request.startedAt ? { startedAt: request.startedAt }
+          : native?.executionPending ? { executionPending: true } : {}),
         ...(request.status === 'rejected' ? { notSent: true, error: request.terminal?.failure } : {}),
         ...(request.status === 'failed' ? { error: request.terminal?.failure } : {}),
         ...(request.status === 'accepted' ? {
@@ -428,16 +494,43 @@ export function createCodexCliBackend(record, deps = {}) {
       const value = state();
       if (value.active === requestId) await refresh(value);
       const request = value.requests[requestId];
-      return request?.terminal && request.status !== 'unknown'
+      return request?.terminal && !request.cageStopPending && request.status !== 'unknown'
         ? { state: 'ended', correlation: 'request-id', ...request.terminal }
         : { state: 'running', ...(request?.status === 'accepted' ? { correlation: 'request-id' } : {}) };
     },
 
-    async models() {
-      const info = await preflight().catch(() => null);
-      const codexHome = runner.resolveCodexHome({ route: info?.route });
-      return runner.readCodexCliModels({ codexHome });
-    },
+    models: visibleModelReader('codex-cli', () => deps.config, async ({ configuredModels } = {}) => {
+      let probeError;
+      const info = await readProbe().catch(error => { probeError = error; return null; });
+      if (info?.code === 'codex-cli-no-enabled-home') throw fail(info.code, info.error);
+      const native = deps.readNativeState?.();
+      const boundHome = info?.ok ? undefined : native?.codexHome;
+      const knownHome = boundHome ?? info?.codexHome;
+      const workspace = load().workspace;
+      const config = deps.config ?? {};
+      const explicitHomes = usesExplicitCodexHomes(config);
+      const threadId = native?.threadId;
+      let route = info?.route;
+      if (!route && (knownHome == null || threadId)) {
+        route = await cliRunner.resolveCodexProbeRoute({ config, resolveRoute: deps.resolveRoute }).catch(() => undefined);
+      }
+      const pooledFallback = info == null && knownHome == null;
+      const poolHome = threadId || pooledFallback
+        ? await cliRunner.resolveCodexPoolHome({ route, workspace, config, threadId, ownedOnly: !pooledFallback })
+          .catch(error => {
+            if (error.code === 'codex-cli-no-enabled-home' || (explicitHomes && knownHome == null)) {
+              throw fail(error.code ?? 'codex-cli-home-unavailable', error.message);
+            }
+          })
+        : undefined;
+      let codexHome = poolHome ?? knownHome;
+      if (codexHome == null) {
+        if (explicitHomes && probeError) throw fail(probeError.code ?? 'codex-cli-home-unavailable', probeError.message);
+        const rawHome = runner.resolveCodexHome({ route });
+        codexHome = workspace ? path.resolve(workspace, rawHome) : path.resolve(rawHome);
+      }
+      return runner.readCodexCliModels({ codexHome, ...(configuredModels ? { configuredModels } : {}) });
+    }),
 
     async model() {
       const value = state();
@@ -501,7 +594,7 @@ export function createCodexCliBackend(record, deps = {}) {
   };
 
   if (deps.withHostLock) {
-    for (const method of ['beginTask', 'observe', 'answer', 'deliver', 'receipt', 'turn', 'model', 'preemptTurn', 'cancel', 'destroy']) {
+    for (const method of ['beginTask', 'observe', 'answer', 'deliver', 'receipt', 'turn', 'model', 'preemptTurn', 'cancel', 'destroy', 'compactSwitchRequest']) {
       const action = backend[method];
       backend[method] = (...args) => deps.withHostLock(() => action(...args), { key: load().agentId });
     }

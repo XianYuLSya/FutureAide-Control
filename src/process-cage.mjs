@@ -5,12 +5,15 @@
 // helper once into os.tmpdir() using Windows' built-in .NET Framework csc.exe,
 // with graceful fallback when running on non-Windows or stripped environments.
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { constants as osConstants, freemem, homedir, setPriority, tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { FALLBACK_PROXY_ENV_KEY, PROXY_ENV_KEY, TARGET_ENV_KEYS } from './cli-proxy.mjs';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -20,6 +23,8 @@ const execFileAsync = promisify(execFile);
 
 const HELPER_TIMEOUT_MS = 15000;
 const CAGE_READY_TIMEOUT_MS = 8000;
+const EXCLUSIVE_WAIT_TIMEOUT_MS = 15000;
+const EXCLUSIVE_TIMEOUT_CODE = 'worker-cage-exclusive-timeout';
 
 const CSHARP_HELPER_SOURCE = String.raw`
 using System;
@@ -36,14 +41,20 @@ internal static class Program {
   private const uint PROCESS_TERMINATE = 0x0001;
   private const uint PROCESS_VM_READ = 0x0010;
   private const uint PROCESS_SET_QUOTA = 0x0100;
+  private const uint PROCESS_SET_INFORMATION = 0x0200;
   private const uint PROCESS_QUERY_INFORMATION = 0x0400;
   private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
   private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
   private const uint JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008;
   private const uint JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x00000020;
+  private const uint JOB_OBJECT_LIMIT_SCHEDULING_CLASS = 0x00000080;
   private const uint JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200;
   private const uint IDLE_PRIORITY_CLASS = 0x00000040;
   private const uint BELOW_NORMAL_PRIORITY_CLASS = 0x00004000;
+  private const int ProcessIoPriority = 33;
+  private const int ProcessPagePriority = 39;
+  private const int ProcessMemoryPriority = 0;
+  private const int ProcessPowerThrottling = 4;
   private const uint CPU_HARD_CAP = 0x1 | 0x4;
   private const uint JOB_CONFIGURE_ACCESS = 0x1 | 0x2 | 0x4; // Assign, set attributes, query.
   private const uint MUTEX_MODIFY_STATE = 0x1;
@@ -51,6 +62,9 @@ internal static class Program {
   private const uint CREATE_ALWAYS = 2;
   private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
   private const int ERROR_FILE_NOT_FOUND = 2;
+  private const int ERROR_ACCESS_DENIED = 5;
+  private const int ERROR_NO_MORE_FILES = 18;
+  private const int ERROR_INVALID_PARAMETER = 87;
   private const int ERROR_ALREADY_EXISTS = 183;
   private const string JOB_DACL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x7;;;AU)";
   private const string MUTEX_DACL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)";
@@ -152,9 +166,29 @@ internal static class Program {
     public string szExeFile;
   }
 
+  [StructLayout(LayoutKind.Sequential)]
+  private struct MEMORY_PRIORITY_INFORMATION {
+    public uint MemoryPriority;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct PROCESS_POWER_THROTTLING_STATE {
+    public uint Version;
+    public uint ControlMask;
+    public uint StateMask;
+  }
+
   [DllImport("ntdll.dll")]
   private static extern int NtQueryInformationProcess(
     IntPtr hProcess, int pic, ref PROCESS_BASIC_INFORMATION pbi, int cb, out int retLen);
+
+  [DllImport("ntdll.dll")]
+  private static extern int NtSetInformationProcess(
+    IntPtr hProcess, int pic, ref int value, int cb);
+
+  [DllImport("ntdll.dll")]
+  private static extern int NtQueryInformationProcess(
+    IntPtr hProcess, int pic, out int value, int cb, out int retLen);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -220,6 +254,17 @@ internal static class Program {
 
   [DllImport("kernel32.dll", SetLastError = true)]
   private static extern uint GetPriorityClass(IntPtr process);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetPriorityClass(IntPtr process, uint priorityClass);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetProcessInformation(
+    IntPtr hProcess, int ProcessInformationClass, ref MEMORY_PRIORITY_INFORMATION info, int cb);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetProcessInformation(
+    IntPtr hProcess, int ProcessInformationClass, ref PROCESS_POWER_THROTTLING_STATE info, int cb);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
@@ -361,18 +406,62 @@ internal static class Program {
     }
   }
 
-  private static JOBOBJECT_EXTENDED_LIMIT_INFORMATION TreeLimits(uint maximumProcesses, ulong memoryBytes, uint priorityClass) {
+  private static JOBOBJECT_EXTENDED_LIMIT_INFORMATION TreeLimits(
+      uint maximumProcesses, ulong memoryBytes, uint priorityClass, uint schedulingClass) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (maximumProcesses == 0) return info;
-    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+      | JOB_OBJECT_LIMIT_PRIORITY_CLASS | JOB_OBJECT_LIMIT_SCHEDULING_CLASS;
     info.BasicLimitInformation.ActiveProcessLimit = maximumProcesses;
     info.BasicLimitInformation.PriorityClass = priorityClass;
+    info.BasicLimitInformation.SchedulingClass = schedulingClass;
     if (UIntPtr.Size == 8 || memoryBytes <= uint.MaxValue) {
       info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
       info.JobMemoryLimit = new UIntPtr(memoryBytes);
     }
     return info;
+  }
+
+  private static void TrySetIoPriority(IntPtr hProcess, int ioPriority) {
+    try {
+      int value = ioPriority;
+      int status = NtSetInformationProcess(hProcess, ProcessIoPriority, ref value, sizeof(int));
+      if (status < 0 && ioPriority == 0) {
+        value = 1;
+        NtSetInformationProcess(hProcess, ProcessIoPriority, ref value, sizeof(int));
+      }
+    } catch { }
+  }
+
+  private static void TrySetMemoryPriority(IntPtr hProcess, uint memoryPriority) {
+    try {
+      MEMORY_PRIORITY_INFORMATION info = new MEMORY_PRIORITY_INFORMATION();
+      info.MemoryPriority = memoryPriority;
+      SetProcessInformation(hProcess, ProcessMemoryPriority, ref info, Marshal.SizeOf(info));
+    } catch (EntryPointNotFoundException) {
+    } catch { }
+  }
+
+  private static void TrySetPowerThrottling(IntPtr hProcess, bool enableEcoQos) {
+    try {
+      PROCESS_POWER_THROTTLING_STATE info = new PROCESS_POWER_THROTTLING_STATE();
+      info.Version = 1;
+      info.ControlMask = 1;
+      info.StateMask = enableEcoQos ? 1u : 0u;
+      SetProcessInformation(hProcess, ProcessPowerThrottling, ref info, Marshal.SizeOf(info));
+    } catch (EntryPointNotFoundException) {
+    } catch { }
+  }
+
+  private static void ApplyWorkerResourcePriorities(IntPtr hProcess, string tier) {
+    if (hProcess == IntPtr.Zero) return;
+    int ioPriority = tier == "low" ? 0 : 1;
+    uint memoryPriority = tier == "high" ? 3u : tier == "normal" ? 2u : 1u;
+    bool enableEcoQos = tier != "high";
+    TrySetIoPriority(hProcess, ioPriority);
+    TrySetMemoryPriority(hProcess, memoryPriority);
+    TrySetPowerThrottling(hProcess, enableEcoQos);
   }
 
   private static string CageStatus(IntPtr worker, IntPtr shared, IntPtr leaf, int sharedError, int treeError, int splitError) {
@@ -388,7 +477,7 @@ internal static class Program {
       + limits.JobMemoryLimit.ToUInt64() + "\t" + IntPtr.Size + "\t" + Marshal.SizeOf(limits) + "\t"
       + Marshal.OffsetOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION), "JobMemoryLimit").ToInt64() + "\t"
       + sharedLimits.BasicLimitInformation.LimitFlags + "\t" + sharedLimits.BasicLimitInformation.PriorityClass + "\t"
-      + limits.BasicLimitInformation.PriorityClass;
+      + limits.BasicLimitInformation.PriorityClass + "\t" + limits.BasicLimitInformation.SchedulingClass;
   }
 
   private static string QuoteArg(string value) {
@@ -435,9 +524,9 @@ internal static class Program {
     }
   }
 
-  private static IntPtr NewTree(string name, uint count, ulong memory, uint priorityClass, out int error) {
+  private static IntPtr NewTree(string name, uint count, ulong memory, uint priorityClass, uint schedulingClass, out int error) {
     IntPtr job = CreateJobObjectW(IntPtr.Zero, name);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = TreeLimits(count, memory, priorityClass);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = TreeLimits(count, memory, priorityClass, schedulingClass);
     error = 0;
     if (job != IntPtr.Zero && SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits))) return job;
     error = Marshal.GetLastWin32Error();
@@ -446,10 +535,12 @@ internal static class Program {
   }
 
   private static int RunLaunch(string sharedName, string treeName, uint rate, uint count, ulong memory, uint splitRate,
-      uint priorityClass, string exe, string script, string directory) {
+      string tier, string exe, string script, string directory) {
+    uint priorityClass = tier == "high" ? BELOW_NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS;
+    uint schedulingClass = tier == "high" ? 4u : tier == "normal" ? 2u : 0u;
     int sharedError, treeError, splitError = 0;
     IntPtr shared = OpenSharedJob(sharedName, rate, out sharedError);
-    IntPtr tree = NewTree(treeName, count, memory, priorityClass, out treeError);
+    IntPtr tree = NewTree(treeName, count, memory, priorityClass, schedulingClass, out treeError);
     PROCESS_INFORMATION child = new PROCESS_INFORMATION();
     try {
       if (shared != IntPtr.Zero && tree != IntPtr.Zero) {
@@ -464,7 +555,7 @@ internal static class Program {
           // The first creation can associate the tree with its parent before the
           // OS refuses the child. Create a fresh private object for the fallback.
           CloseHandle(tree);
-          tree = NewTree(treeName + ".split", count, memory, priorityClass, out treeError);
+          tree = NewTree(treeName + ".split", count, memory, priorityClass, schedulingClass, out treeError);
           treeName += ".split";
         }
         if (tree != IntPtr.Zero) {
@@ -478,6 +569,7 @@ internal static class Program {
         int launchError = CreateWorker(exe, script, directory, new IntPtr[0], priorityClass, out child);
         if (launchError != 0) { Console.Error.WriteLine("CreateProcessW failed: " + launchError); return 2; }
       }
+      ApplyWorkerResourcePriorities(child.process, tier);
       string status = CageStatus(child.process, shared, tree, sharedError, treeError, splitError);
       int holder = Process.GetCurrentProcess().Id;
       string readyPath = ExtendedPath(Path.Combine(directory, "worker-job.ready"));
@@ -507,7 +599,7 @@ internal static class Program {
     }
   }
 
-  private static int RunCage(int workerPid) {
+  private static int RunCage(int workerPid, string tier) {
     IntPtr hWorker = OpenProcess(
       SYNCHRONIZE | PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
       false,
@@ -545,12 +637,53 @@ internal static class Program {
       Console.Error.WriteLine("AssignProcessToJobObject failed: " + err);
       return 5;
     }
+    if (!String.IsNullOrEmpty(tier)) {
+      IntPtr hInfo = OpenProcess(PROCESS_SET_INFORMATION, false, workerPid);
+      if (hInfo != IntPtr.Zero) {
+        try {
+          SetPriorityClass(hInfo, tier == "high" ? BELOW_NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS);
+          ApplyWorkerResourcePriorities(hInfo, tier);
+        } finally {
+          CloseHandle(hInfo);
+        }
+      }
+    }
     Console.Out.WriteLine("READY");
     Console.Out.Flush();
     WaitForSingleObject(hWorker, INFINITE);
     CloseHandle(hJob);
     CloseHandle(hWorker);
     return 0;
+  }
+
+  private static int RunLowerBackground(int pid) {
+    IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (h == IntPtr.Zero) return 1;
+    try {
+      SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+      TrySetIoPriority(h, 1);
+      TrySetMemoryPriority(h, 3u);
+      return 0;
+    } finally {
+      CloseHandle(h);
+    }
+  }
+
+  private static int RunQueryPriorities(int pid) {
+    IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (h == IntPtr.Zero) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (h == IntPtr.Zero) return 1;
+    try {
+      uint priorityClass = GetPriorityClass(h);
+      if (priorityClass == 0) return 1;
+      int ioPriority = -1, pagePriority = -1, retLen;
+      if (NtQueryInformationProcess(h, ProcessIoPriority, out ioPriority, sizeof(int), out retLen) < 0) ioPriority = -1;
+      if (NtQueryInformationProcess(h, ProcessPagePriority, out pagePriority, sizeof(int), out retLen) < 0) pagePriority = -1;
+      Console.Out.WriteLine(priorityClass.ToString() + "\t" + ioPriority.ToString() + "\t" + pagePriority.ToString());
+      return 0;
+    } finally {
+      CloseHandle(h);
+    }
   }
 
   private static int RunJobMember(string name, int pid) {
@@ -607,38 +740,36 @@ internal static class Program {
     }
   }
 
-  private static bool ProcessMatchesMarkers(int pid, List<string> cmdMarkers, List<string> envExactLines) {
-    IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
-    if (h == IntPtr.Zero) return false;
+  private static bool CanReadProcessMarkers(IntPtr h) {
+    bool wow64;
+    return IntPtr.Size == 8 && IsWow64Process(h, out wow64) && !wow64;
+  }
+
+  private static bool? ProcessMatchesMarkers(IntPtr h, List<string> cmdMarkers, List<string> envExactLines) {
     try {
-      long cTime, eTime, kTime, uTime;
-      if (!GetProcessTimes(h, out cTime, out eTime, out kTime, out uTime) || eTime != 0) return false;
-      if (IntPtr.Size == 8) {
-        bool wow64;
-        if (IsWow64Process(h, out wow64) && wow64) return false;
-      } else {
-        return false;
-      }
       PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
       int retLen;
       if (NtQueryInformationProcess(h, 0, ref pbi, Marshal.SizeOf(pbi), out retLen) != 0 || pbi.PebBaseAddress == IntPtr.Zero) {
-        return false;
+        return null;
       }
       byte[] ptrBuf = new byte[8];
       IntPtr read;
-      if (!ReadProcessMemory(h, IntPtr.Add(pbi.PebBaseAddress, 0x20), ptrBuf, 8, out read)) return false;
+      if (!ReadProcessMemory(h, IntPtr.Add(pbi.PebBaseAddress, 0x20), ptrBuf, 8, out read)) return null;
       long procParamsAddr = BitConverter.ToInt64(ptrBuf, 0);
-      if (procParamsAddr == 0) return false;
+      if (procParamsAddr == 0) return null;
       IntPtr procParams = new IntPtr(procParamsAddr);
 
+      bool cmdReadable = cmdMarkers.Count == 0;
       byte[] usBuf = new byte[16];
       if (cmdMarkers.Count > 0 && ReadProcessMemory(h, IntPtr.Add(procParams, 0x70), usBuf, 16, out read)) {
         ushort cmdLen = BitConverter.ToUInt16(usBuf, 0);
         long cmdAddr = BitConverter.ToInt64(usBuf, 8);
+        cmdReadable = cmdLen == 0;
         if (cmdLen > 0 && cmdAddr != 0) {
           byte[] cmdBytes = new byte[cmdLen];
-          if (ReadProcessMemory(h, new IntPtr(cmdAddr), cmdBytes, cmdLen, out read) && (int)read > 0) {
-            string cmdText = Encoding.Unicode.GetString(cmdBytes, 0, (int)read);
+          cmdReadable = ReadProcessMemory(h, new IntPtr(cmdAddr), cmdBytes, cmdLen, out read) && (int)read == cmdLen;
+          if (cmdReadable) {
+            string cmdText = Encoding.Unicode.GetString(cmdBytes);
             for (int i = 0; i < cmdMarkers.Count; i++) {
               if (cmdText.IndexOf(cmdMarkers[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
             }
@@ -646,6 +777,7 @@ internal static class Program {
         }
       }
 
+      bool envReadable = envExactLines.Count == 0;
       if (envExactLines.Count > 0 && ReadProcessMemory(h, IntPtr.Add(procParams, 0x80), ptrBuf, 8, out read)) {
         long envAddr = BitConverter.ToInt64(ptrBuf, 0);
         if (envAddr != 0) {
@@ -653,8 +785,7 @@ internal static class Program {
           byte[] pageBuf = new byte[4096];
           int offset = 0;
           bool prevNull = false;
-          bool done = false;
-          while (!done && offset < 262144) {
+          while (!envReadable && offset < 262144) {
             ulong cur = (ulong)envAddr + (ulong)offset;
             int step = 4096 - (int)(cur & 0xFFFUL);
             if (!ReadProcessMemory(h, new IntPtr((long)cur), pageBuf, step, out read)) break;
@@ -663,7 +794,7 @@ internal static class Program {
             for (int i = 0; i < n; i += 2) {
               char ch = (char)(pageBuf[i] | (pageBuf[i + 1] << 8));
               if (ch == '\0') {
-                if (prevNull) { done = true; break; }
+                if (prevNull) { envReadable = true; break; }
                 prevNull = true;
                 if (curEntry.Length > 18) {
                   string entryStr = curEntry.ToString();
@@ -681,27 +812,14 @@ internal static class Program {
           }
         }
       }
-      return false;
+      return cmdReadable && envReadable ? (bool?)false : null;
     } catch {
-      return false;
-    } finally {
-      CloseHandle(h);
+      return null;
     }
   }
 
-  private static int RunFindOrphans(string excludeCsv) {
+  private static void ReadMarkers(List<string> cmdMarkers, List<string> envExactLines) {
     Console.InputEncoding = Encoding.UTF8;
-    Console.OutputEncoding = Encoding.UTF8;
-    HashSet<int> excluded = new HashSet<int>();
-    AddAncestors(System.Diagnostics.Process.GetCurrentProcess().Id, excluded);
-    if (!string.IsNullOrEmpty(excludeCsv)) {
-      foreach (string part in excludeCsv.Split(',')) {
-        int val;
-        if (int.TryParse(part.Trim(), out val) && val > 0) AddAncestors(val, excluded);
-      }
-    }
-    List<string> cmdMarkers = new List<string>();
-    List<string> envExactLines = new List<string>();
     string line;
     while ((line = Console.In.ReadLine()) != null) {
       string trimmed = line.Trim();
@@ -715,6 +833,21 @@ internal static class Program {
         cmdMarkers.Add(trimmed);
       }
     }
+  }
+
+  private static int RunFindOrphans(string excludeCsv) {
+    Console.OutputEncoding = Encoding.UTF8;
+    HashSet<int> excluded = new HashSet<int>();
+    AddAncestors(System.Diagnostics.Process.GetCurrentProcess().Id, excluded);
+    if (!string.IsNullOrEmpty(excludeCsv)) {
+      foreach (string part in excludeCsv.Split(',')) {
+        int val;
+        if (int.TryParse(part.Trim(), out val) && val > 0) AddAncestors(val, excluded);
+      }
+    }
+    List<string> cmdMarkers = new List<string>();
+    List<string> envExactLines = new List<string>();
+    ReadMarkers(cmdMarkers, envExactLines);
     if (cmdMarkers.Count == 0 && envExactLines.Count == 0) return 0;
 
     IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -722,17 +855,129 @@ internal static class Program {
     try {
       PROCESSENTRY32W entry = new PROCESSENTRY32W();
       entry.dwSize = (uint)Marshal.SizeOf(entry);
-      if (!Process32FirstW(snap, ref entry)) return 0;
+      if (!Process32FirstW(snap, ref entry)) return 1;
       do {
         int pid = (int)entry.th32ProcessID;
         if (pid <= 4 || excluded.Contains(pid)) continue;
-        if (ProcessMatchesMarkers(pid, cmdMarkers, envExactLines)) {
-          Console.Out.WriteLine(pid.ToString());
-        }
+        IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
+        if (h == IntPtr.Zero) continue;
+        try {
+          long cTime, eTime, kTime, uTime;
+          if (GetProcessTimes(h, out cTime, out eTime, out kTime, out uTime) && eTime == 0
+              && CanReadProcessMarkers(h) && ProcessMatchesMarkers(h, cmdMarkers, envExactLines) == true)
+            Console.Out.WriteLine(pid.ToString());
+        } finally { CloseHandle(h); }
       } while (Process32NextW(snap, ref entry));
-      return 0;
+      return Marshal.GetLastWin32Error() == ERROR_NO_MORE_FILES ? 0 : 1;
     } finally {
       CloseHandle(snap);
+    }
+  }
+
+  private static Dictionary<int, List<int>> SnapshotChildPids() {
+    IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE || snap == IntPtr.Zero) return null;
+    try {
+      Dictionary<int, List<int>> children = new Dictionary<int, List<int>>();
+      PROCESSENTRY32W entry = new PROCESSENTRY32W();
+      entry.dwSize = (uint)Marshal.SizeOf(entry);
+      if (!Process32FirstW(snap, ref entry)) return null;
+      do {
+        int parent = (int)entry.th32ParentProcessID;
+        List<int> pids;
+        if (!children.TryGetValue(parent, out pids)) children[parent] = pids = new List<int>();
+        pids.Add((int)entry.th32ProcessID);
+      } while (Process32NextW(snap, ref entry));
+      return Marshal.GetLastWin32Error() == ERROR_NO_MORE_FILES ? children : null;
+    } finally { CloseHandle(snap); }
+  }
+
+  private static bool VerifyChild(IntPtr child, int parentPid, long earliestCreationTime, out long creationTime) {
+    long eTime, kTime, uTime;
+    if (!GetProcessTimes(child, out creationTime, out eTime, out kTime, out uTime) || eTime != 0
+        || creationTime < earliestCreationTime) return false;
+    PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
+    int retLen;
+    return NtQueryInformationProcess(child, 0, ref pbi, Marshal.SizeOf(pbi), out retLen) == 0
+      && pbi.InheritedFromUniqueProcessId.ToInt64() == parentPid;
+  }
+
+  private static bool HasProcessExited(IntPtr h) {
+    long cTime, eTime, kTime, uTime;
+    return GetProcessTimes(h, out cTime, out eTime, out kTime, out uTime) && eTime != 0;
+  }
+
+  private static bool TerminateOrExited(IntPtr h) {
+    return TerminateProcess(h, 1) || HasProcessExited(h);
+  }
+
+  private static int KillResult(string status) {
+    Console.Out.WriteLine(status);
+    return 0;
+  }
+
+  private static int RunKillVerifiedTree(int pid, long expectedCreationTime) {
+    List<string> cmdMarkers = new List<string>();
+    List<string> envExactLines = new List<string>();
+    ReadMarkers(cmdMarkers, envExactLines);
+    IntPtr root = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
+    bool vmRead = root != IntPtr.Zero;
+    if (!vmRead && Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED)
+      root = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (root == IntPtr.Zero) {
+      if (Marshal.GetLastWin32Error() == ERROR_INVALID_PARAMETER) return KillResult("EXITED");
+      IntPtr probe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+      if (probe == IntPtr.Zero)
+        return Marshal.GetLastWin32Error() == ERROR_INVALID_PARAMETER ? KillResult("EXITED") : 1;
+      try {
+        return HasProcessExited(probe) ? KillResult("EXITED") : 1;
+      } finally { CloseHandle(probe); }
+    }
+
+    // Keep every verified handle open through termination, including ancestors.
+    List<Tuple<int, IntPtr, long>> tree = new List<Tuple<int, IntPtr, long>>();
+    try {
+      long cTime, eTime, kTime, uTime;
+      if (!GetProcessTimes(root, out cTime, out eTime, out kTime, out uTime)) return 1;
+      if (eTime != 0) return KillResult("EXITED");
+      if (expectedCreationTime != 0 && Math.Abs(cTime - expectedCreationTime) > 5 * TimeSpan.TicksPerMillisecond)
+        return KillResult("REUSED");
+      if (cmdMarkers.Count > 0 || envExactLines.Count > 0) {
+        bool? matches = vmRead && CanReadProcessMarkers(root) ? ProcessMatchesMarkers(root, cmdMarkers, envExactLines) : null;
+        if (matches != true) {
+          if (HasProcessExited(root)) return KillResult("EXITED");
+          return matches == false ? KillResult("REUSED") : 1;
+        }
+      } else if (expectedCreationTime == 0) return 1;
+
+      Dictionary<int, List<int>> children = SnapshotChildPids();
+      if (children == null) return 1;
+      tree.Add(Tuple.Create(pid, root, cTime));
+      HashSet<int> seen = new HashSet<int>();
+      seen.Add(pid);
+      for (int i = 0; i < tree.Count; i++) {
+        Tuple<int, IntPtr, long> parent = tree[i];
+        List<int> pids;
+        if (!children.TryGetValue(parent.Item1, out pids)) continue;
+        long earliestCreationTime = Math.Max(cTime, parent.Item3);
+        foreach (int childPid in pids) {
+          if (childPid <= 4 || !seen.Add(childPid)) continue;
+          IntPtr child = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, childPid);
+          if (child == IntPtr.Zero) continue;
+          long childCreationTime;
+          if (VerifyChild(child, parent.Item1, earliestCreationTime, out childCreationTime))
+            tree.Add(Tuple.Create(childPid, child, childCreationTime));
+          else CloseHandle(child);
+        }
+      }
+      bool success = true;
+      for (int i = tree.Count - 1; i >= 0; i--) {
+        if (!TerminateOrExited(tree[i].Item2)) success = false;
+      }
+      return success ? KillResult("KILLED") : 1;
+    } finally {
+      for (int i = 1; i < tree.Count; i++) CloseHandle(tree[i].Item2);
+      CloseHandle(root);
     }
   }
 
@@ -754,12 +999,22 @@ internal static class Program {
       if (!uint.TryParse(args[3], out cpuRate) || !uint.TryParse(args[4], out count)
           || !ulong.TryParse(args[5], out bytes) || !uint.TryParse(args[6], out splitRate)) return 2;
       if (args[7] != "high" && args[7] != "normal" && args[7] != "low") return 2;
-      uint priorityClass = args[7] == "high" ? BELOW_NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS;
-      return RunLaunch(args[1], args[2], cpuRate, count, bytes, splitRate, priorityClass, args[8], args[9], args[10]);
+      return RunLaunch(args[1], args[2], cpuRate, count, bytes, splitRate, args[7], args[8], args[9], args[10]);
     }
     if (mode == "cage" && args.Length >= 2) {
       int pid;
-      return int.TryParse(args[1], out pid) && pid > 0 ? RunCage(pid) : 2;
+      if (!int.TryParse(args[1], out pid) || pid <= 0) return 2;
+      string tier = args.Length >= 3 ? args[2] : "normal";
+      if (tier != "high" && tier != "normal" && tier != "low") return 2;
+      return RunCage(pid, tier);
+    }
+    if (mode == "lower-background" && args.Length == 2) {
+      int pid;
+      return int.TryParse(args[1], out pid) && pid > 0 ? RunLowerBackground(pid) : 2;
+    }
+    if (mode == "query-priorities" && args.Length == 2) {
+      int pid;
+      return int.TryParse(args[1], out pid) && pid > 0 ? RunQueryPriorities(pid) : 2;
     }
     if (mode == "job-member" && args.Length == 3) {
       int pid;
@@ -772,6 +1027,14 @@ internal static class Program {
     if (mode == "find-orphans") {
       return RunFindOrphans(args.Length >= 2 ? args[1] : "");
     }
+    if (mode == "kill-verified-tree" && args.Length >= 2 && args.Length <= 3) {
+      int pid;
+      long creationTime = 0;
+      if (!int.TryParse(args[1], out pid) || pid <= 4) return 2;
+      if (args.Length == 3 && args[2].Length > 0
+          && (!long.TryParse(args[2], out creationTime) || creationTime <= 0)) return 2;
+      return RunKillVerifiedTree(pid, creationTime);
+    }
     return 2;
   }
 }
@@ -780,7 +1043,6 @@ internal static class Program {
 const HELPER_HASH = createHash('sha256').update(CSHARP_HELPER_SOURCE).digest('hex').slice(0, 16);
 
 let helperPromise = null;
-let helperBinaryPath = null;
 let activeCagePromise = null;
 let activeCagePid = null;
 let activeCageResult, activeWorkerSlot;
@@ -826,21 +1088,31 @@ const capacityError = (reason, detail) => Object.assign(new Error(
 function slotDb(root, busyMs = 250) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(root, 'slots.sqlite'));
-  db.exec('PRAGMA busy_timeout=' + busyMs);
-  return db;
+  try {
+    // Readers need the last committed rows even during an exclusive writer transaction.
+    db.exec('PRAGMA busy_timeout=' + busyMs + '; PRAGMA journal_mode=WAL');
+    return db;
+  } catch (error) { db.close(); throw error; }
 }
 
-function lockedSlots(root, operation) {
-  const db = slotDb(root);
+const sqliteBusy = error => [5, 6].includes(error.errcode & 0xff);
+
+function lockedSlots(root, operation, busyMs, beforeCommit) {
+  const db = slotDb(root, busyMs);
   try {
     db.exec('BEGIN IMMEDIATE');
     db.exec(`CREATE TABLE IF NOT EXISTS worker_slots (
       slot INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, pid INTEGER NOT NULL,
       expires INTEGER NOT NULL, running_limit INTEGER NOT NULL,
-      single_tree INTEGER NOT NULL DEFAULT 0, executing INTEGER NOT NULL DEFAULT 0
+      single_tree INTEGER NOT NULL DEFAULT 0, executing INTEGER NOT NULL DEFAULT 0,
+      exclusive_deadline_ms INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS slot_reap (last_at INTEGER NOT NULL)`);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_slots') WHERE name='exclusive_deadline_ms'").get()) {
+      db.exec('ALTER TABLE worker_slots ADD COLUMN exclusive_deadline_ms INTEGER NOT NULL DEFAULT 0');
+    }
     const result = operation(db);
+    beforeCommit?.(result);
     db.exec('COMMIT');
     return result;
   } finally { db.close(); }
@@ -848,10 +1120,17 @@ function lockedSlots(root, operation) {
 
 // The worker holds this lock until process exit, including crashes. When Windows
 // reuses a PID the new process cannot inherit the former worker's SQLite lock.
-function lockWorkerLifetime(root, slot) {
-  const db = new DatabaseSync(path.join(root, 'slot-' + slot + '.sqlite'));
+const workerLifetimeFile = (root, slot) => path.join(root, 'slot-' + slot + '.sqlite');
+
+function lockWorkerLifetime(root, slot, activate = false) {
+  const db = new DatabaseSync(workerLifetimeFile(root, slot));
   try {
-    db.exec('BEGIN IMMEDIATE');
+    db.exec(activate ? 'BEGIN EXCLUSIVE' : 'BEGIN IMMEDIATE');
+    if (activate && db.prepare('PRAGMA user_version').get().user_version !== 1) {
+      // Mark the lock protocol before taking the exclusive lock. The slots
+      // writer serializes activation, including across this commit.
+      db.exec('PRAGMA user_version=1; COMMIT; BEGIN EXCLUSIVE');
+    }
     return db;
   } catch (error) { db.close(); throw error; }
 }
@@ -871,46 +1150,123 @@ function enforceFreeMemory(baselineMB, priority, freeMemory) {
   }
 }
 
-const isActiveWorkerSlot = (row, at) => isProcessAlive(row.pid) && (!row.expires || row.expires > at);
+function workerLifetimeHeld(root, slot) {
+  try {
+    // An activated slot already has a lifetime database. Probe its lock without writing any data.
+    statSync(workerLifetimeFile(root, slot));
+    lockWorkerLifetime(root, slot).close();
+    return false;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    if (sqliteBusy(error)) return true;
+    throw error;
+  }
+}
+
+function isActiveWorkerSlot(row, at, exclusiveHeld) {
+  if (!isProcessAlive(row.pid)) return false;
+  if (row.expires) return row.expires > at;
+  if (!row.single_tree) return true;
+  if (!row.executing && row.exclusive_deadline_ms && row.exclusive_deadline_ms <= at) return false;
+  return exclusiveHeld(row);
+}
+
+function workerLifetimeReleased(root, row) {
+  const file = workerLifetimeFile(root, row.slot);
+  let db;
+  try {
+    statSync(file);
+    db = new DatabaseSync(file, { readOnly: true });
+    // Under the current lifetime protocol any read fails while the lock is held.
+    if (db.prepare('PRAGMA user_version').get().user_version === 1) return true;
+    // A live worker started by the previous build uses a reserved lock instead.
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='released_worker'").get()) return false;
+    return db.prepare('SELECT 1 FROM released_worker WHERE token=?').get(row.token) !== undefined;
+  } catch (error) {
+    if (error.code === 'ENOENT') return true;
+    if (sqliteBusy(error)) return false;
+    throw error;
+  } finally { db?.close(); }
+}
+const releasedWorkerFile = root => path.join(root, 'released-tokens.sqlite');
+
+function openReleasedWorkers(root) {
+  const db = new DatabaseSync(releasedWorkerFile(root));
+  try {
+    db.exec(`PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+      CREATE TABLE IF NOT EXISTS released_tokens (token TEXT PRIMARY KEY, released_at INTEGER NOT NULL)`);
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+function readReleasedWorkerTokens(root) {
+  const file = releasedWorkerFile(root);
+  let db;
+  try {
+    statSync(file);
+    db = new DatabaseSync(file, { readOnly: true });
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='released_tokens'").get()) {
+      return new Set(db.prepare('SELECT token FROM released_tokens').all().map(row => row.token));
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !sqliteBusy(error)) throw error;
+  } finally { db?.close(); }
+  return new Set();
+}
+
+function clearReleasedWorkerTokens(root, tokens) {
+  if (!tokens.size) return;
+  // The main transaction already committed; a concurrent admission can retry cleanup.
+  let db;
+  try {
+    db = new DatabaseSync(releasedWorkerFile(root));
+    db.exec('BEGIN IMMEDIATE');
+    const remove = db.prepare('DELETE FROM released_tokens WHERE token=?');
+    for (const token of tokens) remove.run(token);
+    db.exec('COMMIT');
+  } catch { /* A leftover marker is reaped by the next admission. */ }
+  finally { db?.close(); }
+}
 const activeRunningLimit = (active, policy) =>
   active.reduce((maximum, row) => Math.min(maximum, row.running_limit), policy.runningLimit);
 
-function inspectWorkerSlots(db, root, policy) {
+function inspectWorkerSlots(db, root, policy, released = readReleasedWorkerTokens(root)) {
   const at = Date.now();
   const slots = db.prepare('SELECT * FROM worker_slots ORDER BY slot').all();
   const remove = db.prepare('DELETE FROM worker_slots WHERE token=?');
   let active = slots.filter(row => {
-    const valid = isActiveWorkerSlot(row, at);
+    const valid = !released.has(row.token) && isActiveWorkerSlot(row, at, row => workerLifetimeHeld(root, row.slot));
     if (!valid) remove.run(row.token);
     return valid;
   });
   const limit = () => activeRunningLimit(active, policy);
-  // Recheck live-looking PIDs only under contention and at most once per five
-  // seconds across the installation. These are SQLite lock probes, no process scan.
-  if (active.length >= limit() && (db.prepare('SELECT last_at FROM slot_reap').get()?.last_at ?? 0) < at - 5000) {
+  const reapExecuting = active.length >= limit()
+    && (db.prepare('SELECT last_at FROM slot_reap').get()?.last_at ?? 0) < at - 5000;
+  if (reapExecuting) {
     db.exec('DELETE FROM slot_reap');
     db.prepare('INSERT INTO slot_reap VALUES (?)').run(at);
-    active = active.filter(row => {
-      if (row.expires) return true;
-      try {
-        lockWorkerLifetime(root, row.slot).close();
-        remove.run(row.token);
-        return false;
-      } catch (error) {
-        if (error.errcode === 5 || error.errcode === 6) return true;
-        throw error;
-      }
-    });
   }
+  // Retain the existing contention-based lifetime probes for aggregate workers.
+  active = active.filter(row => {
+    if (row.expires || row.single_tree || (row.executing && !reapExecuting)) return true;
+    if (workerLifetimeHeld(root, row.slot)) return true;
+    remove.run(row.token);
+    return false;
+  });
   return { active, limit: limit() };
 }
 
-function readAdmissionSlots(root, operation) {
-  try {
-    return lockedSlots(root, operation);
-  } catch (error) {
-    if (error.errcode === 5 || error.errcode === 6) throw capacityError('busy');
-    throw error;
+async function readAdmissionSlots(root, operation) {
+  const deadline = performance.now() + 250;
+  for (;;) {
+    try { return lockedSlots(root, operation, Math.max(0, Math.ceil(deadline - performance.now()))); }
+    catch (error) {
+      if (!sqliteBusy(error)) throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw capacityError('busy');
+      // Concurrent first opens can fail a journal-mode upgrade before busy_timeout applies.
+      await delay(Math.min(20, remaining));
+    }
   }
 }
 
@@ -926,7 +1282,7 @@ function readCommittedWorkerSlots(root) {
   try {
     db = new DatabaseSync(filename, { readOnly: true });
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_slots'").get()) return [];
-    return db.prepare('SELECT pid, expires, running_limit FROM worker_slots').all();
+    return db.prepare('SELECT * FROM worker_slots').all();
   } catch (error) {
     const code = error.errcode & 0xff;
     if (code === 5 || code === 6) return null; // SQLITE_BUSY or SQLITE_LOCKED, including extended codes.
@@ -938,10 +1294,12 @@ export async function getWorkerCapacitySnapshot(config, { root, freeMemory = fre
   root = root ? path.resolve(root) : await admissionRoot();
   const totalMemoryBytes = totalMemory();
   const policy = workerPolicy(config, totalMemoryBytes);
-  // Admission owns reaping. Telemetry reads committed rows even during a reservation.
+  // Read markers first: admission commits row deletion before clearing a marker.
+  const released = readReleasedWorkerTokens(root);
   const slots = readCommittedWorkerSlots(root);
   const at = Date.now();
-  const active = slots?.filter(row => isActiveWorkerSlot(row, at));
+  const active = slots?.filter(row => !released.has(row.token)
+    && isActiveWorkerSlot(row, at, row => !workerLifetimeReleased(root, row)));
   return {
     freeMemoryMB: Math.floor(freeMemory() / MIB), totalMemoryMB: Math.floor(totalMemoryBytes / MIB),
     runningCount: active?.length ?? null,
@@ -954,9 +1312,12 @@ async function checkOrReserveSlot(config, { root, freeMemory = freemem, totalMem
   root = root ? path.resolve(root) : await admissionRoot();
   const policy = workerPolicy(config, totalMemory());
   priority = workerPriority(priority);
-  const result = readAdmissionSlots(root, db => {
+  let released;
+  const result = await readAdmissionSlots(root, db => {
     enforceFreeMemory(policy.freeMemoryMB, priority, freeMemory);
-    const { active, limit } = inspectWorkerSlots(db, root, policy);
+    released = readReleasedWorkerTokens(root);
+    const { active, limit } = inspectWorkerSlots(db, root, policy, released);
+    for (const row of active) released.delete(row.token);
     if (active.length >= limit) return { blocked: capacityError('slots', { running: active.length, limit }) };
     if (!reserve) return {};
     const used = new Set(active.map(row => row.slot));
@@ -967,6 +1328,7 @@ async function checkOrReserveSlot(config, { root, freeMemory = freemem, totalMem
       slot, token, process.pid, Date.now() + CLAIM_WINDOW_MS, policy.runningLimit);
     return { root, slot, token, policy, freeMemory, priority };
   });
+  clearReleasedWorkerTokens(root, released);
   if (result.blocked) throw result.blocked;
   return result;
 }
@@ -1005,7 +1367,7 @@ async function activateWorkerSlot() {
       const lifetime = lockedSlots(root, db => {
         const row = db.prepare('SELECT expires FROM worker_slots WHERE slot=? AND token=?').get(slot, token);
         if (!row?.expires || row.expires <= Date.now()) throw new Error('Worker slot expired before activation.');
-        const lock = lockWorkerLifetime(root, slot);
+        const lock = lockWorkerLifetime(root, slot, true);
         try {
           db.prepare('UPDATE worker_slots SET pid=?, expires=0 WHERE slot=? AND token=?').run(process.pid, slot, token);
           return lock;
@@ -1063,9 +1425,7 @@ export async function spawnHeadlessWorker(script, directory, {
     if (!slot && managedResources) slot = await reserveWorkerSlot(config, { priority });
     if (slot && process.platform === 'win32') native = await ensureWin32Helper();
     const program = native ?? process.execPath;
-    const args = native ? ['launch', workerJobName(slot.root), workerTreeName(slot), String(slot.policy.cpuRate),
-      String(slot.policy.processLimit), String(slot.policy.memoryBytes), String(splitWorkerRate(slot.policy)),
-      priority, process.execPath, script, path.resolve(directory)] : [script, '--turn', directory];
+    const args = native ? workerLauncherArgs(slot, priority, script, directory) : [script, '--turn', directory];
     const start = () => spawn(program, args, {
       detached: true, stdio: native ? ['ignore', 'pipe', 'ignore'] : 'ignore', windowsHide: true, env: childEnv,
     });
@@ -1141,19 +1501,33 @@ const workerJobName = root => 'Global\\FutureAide.WorkerCpu.v1.'
 const workerTreeName = slot => 'Local\\FutureAide.WorkerTree.' + slot.token;
 const splitWorkerRate = policy => Math.max(1, Math.floor(policy.cpuRate / policy.runningLimit));
 
+function workerLauncherArgs(slot, priority, script, directory) {
+  const { policy } = slot;
+  return ['launch', workerJobName(slot.root), workerTreeName(slot), String(policy.cpuRate),
+    String(policy.processLimit), String(policy.memoryBytes), String(splitWorkerRate(policy)),
+    priority, process.execPath, script, path.resolve(directory)];
+}
+
 function decodeCageResult(line, cagePid, jobName, treeName) {
   if (!jobName) return { ok: true, supported: true, cagePid };
   const [, mode, ...values] = line.trimEnd().split('\t');
   const [tree, sharedError, treeError, splitError, cpuFlags, cpuRate, priorityClass,
     treeFlags, activeProcessLimit, jobMemoryBytes, pointerBytes, extendedLimitBytes, jobMemoryOffset,
-    sharedLimitFlags, sharedPriorityClass, treePriorityClass] = values.map(Number);
+    sharedLimitFlags, sharedPriorityClass, treePriorityClass, treeSchedulingClass] = values.map(Number);
   return { ok: tree === 1, supported: true, cagePid, jobName, treeName, mode,
     sharedError, treeError, splitError, cpuFlags, cpuRate, priorityClass, treeFlags, activeProcessLimit,
-    jobMemoryBytes, pointerBytes, extendedLimitBytes, jobMemoryOffset, sharedLimitFlags, sharedPriorityClass, treePriorityClass };
+    jobMemoryBytes, pointerBytes, extendedLimitBytes, jobMemoryOffset, sharedLimitFlags, sharedPriorityClass,
+    treePriorityClass, treeSchedulingClass };
 }
 
 async function enterWorkerExecution(slot, limits) {
   const fallback = process.platform === 'win32' && (!limits.ok || limits.mode !== 'aggregate');
+  const waitMs = fallback ? workerExclusiveWaitMs(process.env.FUTUREAIDE_EXCLUSIVE_WAIT_TIMEOUT_MS) : Infinity;
+  const deadline = performance.now() + waitMs;
+  const deadlineMs = Date.now() + waitMs;
+  const expired = () => performance.now() >= deadline || Date.now() >= deadlineMs;
+  const rolledBack = Symbol();
+  limits.exclusive = fallback;
   if (fallback) {
     // The native launcher already applied the process class, including for fallback trees.
     if (!slot.prebound) {
@@ -1161,28 +1535,70 @@ async function enterWorkerExecution(slot, limits) {
       try { setPriority(process.pid, priority); } catch { /* The host may deny it. */ }
     }
     limits.mode ??= 'single-tree';
-    limits.exclusive = true;
   }
   await writeFile(path.join(slot.directory, 'worker-limits.json'), JSON.stringify(limits) + '\n', { mode: 0o600 })
     .catch(() => undefined);
-  for (;;) {
-    let admitted = false;
+  while (!expired()) {
+    let result;
     try {
-      admitted = lockedSlots(slot.root, db => {
-        if (fallback) db.prepare('UPDATE worker_slots SET single_tree=1, running_limit=1 WHERE token=? AND single_tree=0').run(slot.token);
-        const rows = db.prepare('SELECT token, pid, single_tree, executing FROM worker_slots WHERE expires=0 ORDER BY slot').all();
-        const active = rows.filter(row => isProcessAlive(row.pid));
+      result = lockedSlots(slot.root, db => {
+        if (expired()) return 'timeout';
+        if (fallback) db.prepare(`UPDATE worker_slots SET single_tree=1, running_limit=1, exclusive_deadline_ms=?
+          WHERE token=? AND single_tree=0`).run(deadlineMs, slot.token);
+        const { active } = inspectWorkerSlots(db, slot.root, slot.policy);
         const exclusive = active.find(row => row.single_tree);
-        if (exclusive && exclusive.token !== slot.token) return false;
-        if (exclusive && active.some(row => row.token !== slot.token && row.executing)) return false;
-        return db.prepare('UPDATE worker_slots SET executing=1 WHERE token=?').run(slot.token).changes === 1;
+        if (exclusive && (exclusive.token !== slot.token || active.some(row => row.token !== slot.token && row.executing))) {
+          return 'waiting';
+        }
+        if (expired()) return 'timeout';
+        return db.prepare('UPDATE worker_slots SET executing=1 WHERE token=?').run(slot.token).changes ? 'admitted' : 'missing';
+      }, fallback ? 0 : undefined, result => {
+        if (result === 'admitted' && expired()) throw rolledBack;
       });
     } catch (error) {
-      if (error.errcode !== 5 && error.errcode !== 6) throw error;
+      if (error === rolledBack) break;
+      if (!sqliteBusy(error)) throw error;
     }
-    if (admitted) return;
-    await delay(1000);
+    // A commit (or an OS process query inside the transaction) can cross the deadline.
+    if (result === 'timeout' || expired()) break;
+    if (result === 'admitted') return;
+    if (result === 'missing') throw new Error('Worker slot was lost before execution.');
+    await delay(Math.min(result === 'waiting' ? 1000 : 40, Math.max(0, deadline - performance.now())));
   }
+
+  const error = Object.assign(new Error('The Windows worker cage could not start exclusively before its wait expired.'), {
+    code: EXCLUSIVE_TIMEOUT_CODE, notSent: true,
+  });
+  try { await releaseTimedOutWorkerSlot(slot); }
+  catch (cleanupError) { error.cause = cleanupError; }
+  throw error;
+}
+
+export function workerExclusiveWaitMs(value) {
+  const requested = Number(value);
+  return Number.isSafeInteger(requested) && requested >= 1 ? Math.min(requested, EXCLUSIVE_WAIT_TIMEOUT_MS) : EXCLUSIVE_WAIT_TIMEOUT_MS;
+}
+
+async function releaseTimedOutWorkerSlot(slot) {
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return lockedSlots(slot.root, db => {
+          db.prepare('DELETE FROM worker_slots WHERE token=?').run(slot.token);
+        }, 0);
+      } catch (error) {
+        if (!sqliteBusy(error)) throw error;
+        if (attempt === 4) {
+          // The standalone WAL commit completes before releasing the lifetime lock.
+          const db = openReleasedWorkers(slot.root);
+          try { db.prepare('INSERT OR IGNORE INTO released_tokens VALUES (?, ?)').run(slot.token, Date.now()); }
+          finally { db.close(); }
+          return;
+        }
+        await delay(20 * (attempt + 1));
+      }
+    }
+  } finally { slot.lifetime.close(); }
 }
 
 export function isProcessAlive(pid) {
@@ -1215,23 +1631,28 @@ async function findCscCompiler() {
   return null;
 }
 
-export async function ensureWin32Helper() {
-  if (process.platform !== 'win32') return null;
-  if (helperBinaryPath && await isRegularFile(helperBinaryPath)) return helperBinaryPath;
-  if (helperPromise) return helperPromise;
-
-  helperPromise = (async () => {
-    const cacheDir = path.join(tmpdir(), 'futureaide-process-cage');
-    const targetExe = path.join(cacheDir, `cage-helper-${HELPER_HASH}.exe`);
-    if (await isRegularFile(targetExe)) {
-      helperBinaryPath = targetExe;
-      return targetExe;
+async function compileWin32Helper(targetExe) {
+  const cacheDir = path.dirname(targetExe);
+  await mkdir(cacheDir, { recursive: true });
+  // SQLite's file lock is atomic across processes and the OS releases it on
+  // owner exit. Keep the lock file in place so every caller locks the same file.
+  const lock = new DatabaseSync(targetExe + '.lock');
+  try {
+    const deadline = Date.now() + HELPER_TIMEOUT_MS + 1000;
+    for (;;) {
+      try { lock.exec('BEGIN IMMEDIATE'); break; }
+      catch (error) {
+        if (error.errcode !== 5 && error.errcode !== 6) throw error;
+        if (await isRegularFile(targetExe)) return targetExe;
+        if (Date.now() >= deadline) return null;
+        await delay(100);
+      }
     }
+    if (await isRegularFile(targetExe)) return targetExe;
     const csc = await findCscCompiler();
     if (!csc) return null;
 
-    await mkdir(cacheDir, { recursive: true });
-    const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
+    const nonce = randomUUID();
     const tempCs = path.join(cacheDir, `cage-helper-${nonce}.cs`);
     const tempExe = path.join(cacheDir, `cage-helper-${nonce}.exe`);
     try {
@@ -1240,25 +1661,346 @@ export async function ensureWin32Helper() {
         windowsHide: true,
         timeout: HELPER_TIMEOUT_MS,
       });
-      try {
-        await rename(tempExe, targetExe);
-      } catch {
-        if (!(await isRegularFile(targetExe))) throw new Error('Failed to publish cage-helper binary.');
-      }
-      helperBinaryPath = targetExe;
+      await rename(tempExe, targetExe);
       return targetExe;
-    } catch {
-      return null;
     } finally {
       await unlink(tempCs).catch(() => undefined);
       await unlink(tempExe).catch(() => undefined);
     }
-  })();
+  } finally { lock.close(); }
+}
 
+export async function ensureWin32Helper({ cachedOnly = false } = {}) {
+  if (process.platform !== 'win32') return null;
+  const targetExe = path.join(tmpdir(), 'futureaide-process-cage', `cage-helper-${HELPER_HASH}.exe`);
+  if (await isRegularFile(targetExe)) return targetExe;
+  if (cachedOnly) return null;
+  return helperPromise ??= compileWin32Helper(targetExe).catch(() => null).finally(() => { helperPromise = null; });
+}
+
+const MONITOR_SCRIPT = fileURLToPath(new URL('./scoped-worker.mjs', import.meta.url));
+const MONITOR_STARTUP_ENV = 'FUTUREAIDE_MONITOR_STARTUP';
+const MONITOR_BROKERED_ENV = 'FUTUREAIDE_MONITOR_BROKERED';
+const MONITOR_ADMISSION_BASE_ENV = 'FUTUREAIDE_TEST_ADMISSION_BASE';
+const MONITOR_BOOTSTRAP_KEYS = new Set(['APPDATA', 'LOCALAPPDATA', 'ALLUSERSPROFILE', 'USERPROFILE', 'HOME',
+  'HOMEDRIVE', 'HOMEPATH', 'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'TEMP', 'TMP', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+  'XDG_CONFIG_HOME', 'ANTIGRAVITY_APP_DATA_DIR', 'DSH_CONTROL_CONFIG', 'NODE_EXTRA_CA_CERTS', MONITOR_ADMISSION_BASE_ENV]);
+const MONITOR_APPLICATION_KEYS = new Set(['AGY_CLI', 'CLAUDE_CLI', 'CODEX_CLI', 'OPENAI_API_KEY', 'OPENAI_BASE_URL',
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'FASWITCH_HOME',
+  'XDG_DATA_HOME', 'AGY_HOME', 'GEMINI_CLI_HOME']);
+const monitorProxyKeys = new Set([FALLBACK_PROXY_ENV_KEY, ...Object.values(TARGET_ENV_KEYS).flat()]);
+const validRoster = roster => typeof roster === 'string' && /^[a-f0-9]{64}$/.test(roster);
+const invalidMonitorLaunch = () => new Error('Invalid monitor launch arguments or environment.');
+
+function monitorEnvironment(env, ignoredKeys) {
+  const normalized = new Map();
+  for (const [name, value] of Object.entries(env ?? {})) {
+    const key = name.toUpperCase();
+    if (ignoredKeys?.has(key)) continue;
+    if (normalized.has(key)) throw invalidMonitorLaunch();
+    normalized.set(key, value);
+  }
+  return normalized;
+}
+
+const monitorBootstrapEnvironment = () => Object.fromEntries(
+  [...monitorEnvironment(process.env)].filter(([key]) => MONITOR_BOOTSTRAP_KEYS.has(key)));
+
+function monitorApplicationEnvironment(env) {
+  const normalized = monitorEnvironment(env, MONITOR_BOOTSTRAP_KEYS);
+  assertMonitorCanLaunch(Object.fromEntries(normalized));
+  return new Map([...normalized].filter(([key, value]) =>
+    (MONITOR_APPLICATION_KEYS.has(key) || monitorProxyKeys.has(key) || PROXY_ENV_KEY.test(key)
+      || /^FUTUREAIDE_[A-Z0-9_]+$/.test(key))
+      && typeof value === 'string' && !value.includes('\0')));
+}
+
+function validateMonitorArgs(argv) {
+  const args = new Map();
+  for (let i = 0; i < argv.length; i += 2) {
+    const [flag, value] = argv.slice(i, i + 2);
+    if (!['--config', '--lease', '--profile', '--state'].includes(flag) || args.has(flag)
+        || typeof value !== 'string' || !value || value.includes('\0')) throw invalidMonitorLaunch();
+    args.set(flag, value);
+  }
+  if (!path.isAbsolute(args.get('--config') ?? '') || !/^monitor-[0-9a-f-]{36}$/.test(args.get('--lease') ?? '')
+      || (args.has('--state') && !path.isAbsolute(args.get('--state')))) throw invalidMonitorLaunch();
+}
+
+const monitorPowerShell = () => path.join(process.env.SystemRoot,
+  'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const monitorPowerShellArgs = script => ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+  '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+
+async function runHiddenMonitorCommand(exe, args, env, input) {
+  const child = spawn(exe, args, {
+    env, windowsHide: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    signal: AbortSignal.timeout(CAGE_READY_TIMEOUT_MS),
+  });
+  let stdout = '', stderr = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  if (input) {
+    child.stdin.on('error', () => {}); // An early shell exit is reported by its status below.
+    child.stdin.end(input);
+  }
+  const [code] = await once(child, 'close');
+  if (code !== 0) throw new Error(stderr.trim() || 'The Windows monitor cage probe failed.');
+  return stdout.trim();
+}
+
+export async function verifyWin32MonitorHost(config) {
+  const helper = await ensureWin32Helper({ cachedOnly: true });
+  const bootstrap = monitorBootstrapEnvironment();
+  const testBase = process.env.FUTUREAIDE_TEST_ADMISSION_BASE;
+  let root;
+  if (testBase) root = path.resolve(testBase, 'FutureAide.WorkerAdmission.v2');
+  else if (helper) root = await admissionRoot();
+  else {
+    const locate = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
+      + '[Console]::WriteLine([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData))';
+    const base = await runHiddenMonitorCommand(monitorPowerShell(), monitorPowerShellArgs(locate), bootstrap);
+    if (!path.isAbsolute(base)) throw new Error('CommonApplicationData is unavailable.');
+    root = path.join(base, 'FutureAide.WorkerAdmission.v2');
+  }
+  const options = { job: workerJobName(root), tree: workerTreeName({ token: randomUUID() }), policy: workerPolicy(config),
+    exe: process.execPath, script: MONITOR_SCRIPT, directory: process.cwd(), pid: process.pid };
+  // Exercise the production dual-Job CreateWorker while it is still suspended.
+  // A cold cache builds the unchanged source in memory as a library.
+  const probe = String.raw`
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        if ($env:FA_MONITOR_HELPER) {
+          $type = [Reflection.Assembly]::LoadFrom($env:FA_MONITOR_HELPER).GetType('Program', $true)
+        } else {
+          $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))
+          $type = Add-Type -TypeDefinition $source -PassThru | Where-Object Name -eq 'Program'
+        }
+        $probe = ConvertFrom-Json -InputObject $env:FA_MONITOR_PROBE
+        $flags = [Reflection.BindingFlags]'NonPublic,Static'
+        $sharedArgs = [object[]]@([string]$probe.job, [uint32]$probe.policy.cpuRate, [int]0)
+        $shared = $type.GetMethod('OpenSharedJob', $flags).Invoke($null, $sharedArgs)
+        $tree = [IntPtr]::Zero
+        $close = $type.GetMethod('CloseHandle', $flags)
+        try {
+          $status = $sharedArgs[2]
+          if ($shared -ne [IntPtr]::Zero) {
+            $treeArgs = [object[]]@([string]$probe.tree, [uint32]$probe.policy.processLimit, [uint64]$probe.policy.memoryBytes,
+              [uint32]0x40, [uint32]2, [int]0)
+            $tree = $type.GetMethod('NewTree', $flags).Invoke($null, $treeArgs)
+            $status = $treeArgs[5]
+            if ($tree -ne [IntPtr]::Zero) {
+              $createArgs = [object[]]@([string]$probe.exe, [string]$probe.script, [string]$probe.directory,
+                [IntPtr[]]@($shared, $tree), [uint32]0x40, $null)
+              $status = $type.GetMethod('CreateWorker', $flags).Invoke($null, $createArgs)
+              if ($status -eq 0) {
+                $child = $createArgs[5]
+                try {
+                  if (-not $type.GetMethod('TerminateProcess', $flags).Invoke($null, [object[]]@($child.process, [uint32]0)) -or
+                      $type.GetMethod('WaitForSingleObject', $flags).Invoke($null, [object[]]@($child.process, [uint32]2000)) -ne 0) {
+                    throw 'Suspended Job probe could not be stopped.'
+                  }
+                } finally {
+                  [void]$close.Invoke($null, [object[]]@($child.thread))
+                  [void]$close.Invoke($null, [object[]]@($child.process))
+                }
+              }
+            }
+          }
+        } finally {
+          if ($tree -ne [IntPtr]::Zero) { [void]$close.Invoke($null, [object[]]@($tree)) }
+          if ($shared -ne [IntPtr]::Zero) { [void]$close.Invoke($null, [object[]]@($shared)) }
+        }
+        $monitor = Get-Process -Id ([int]$probe.pid)
+        try {
+          $membership = [object[]]@($monitor.Handle, [IntPtr]::Zero, $false)
+          $check = $type.GetMethod('IsProcessInJob', $flags)
+          if (-not $check.Invoke($null, $membership)) { throw 'Monitor Job membership could not be verified.' }
+          [Console]::WriteLine(('{0}:{1}:{2}' -f $monitor.StartTime.ToFileTimeUtc(), [int]$membership[2], $status))
+        } finally { $monitor.Dispose() }
+  `;
+  const result = await runHiddenMonitorCommand(monitorPowerShell(), monitorPowerShellArgs(probe),
+    { ...bootstrap, FA_MONITOR_HELPER: helper ?? '', FA_MONITOR_PROBE: JSON.stringify(options) },
+    helper ? undefined : Buffer.from(CSHARP_HELPER_SOURCE).toString('base64'));
+  const [, startTime, inJob, status] = /^(\d+):([01]):(\d+)$/.exec(result) ?? [];
+  if (!startTime) throw new Error('The Windows monitor Job probe did not report its result.');
+  const sharedError = Number(status);
+  return { ok: sharedError === 0, sharedError, startTime, inJob: inJob === '1' };
+}
+
+export function assertMonitorCanLaunch(env) {
+  if (process.env.FUTUREAIDE_MONITOR_BROKERED === '1' || env?.FUTUREAIDE_MONITOR_BROKERED === '1') {
+    throw Object.assign(new Error('A brokered shared monitor cannot start another monitor.'), {
+      code: 'monitor-broker-recursion',
+    });
+  }
+}
+
+const WMI_MONITOR_SCRIPT = String.raw`
+  $ErrorActionPreference = 'Stop'
+  $ProgressPreference = 'SilentlyContinue'
+  [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+  $payload = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+  foreach ($file in @($payload.exe, $payload.worker)) {
+    if (-not [IO.Path]::IsPathRooted($file)) { throw 'Invalid monitor launch path.' }
+    $item = Get-Item -LiteralPath $file -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid monitor launch file.' }
+  }
+  if ([IO.Path]::GetFileName($payload.exe) -ine 'node.exe' -or [IO.Path]::GetFileName($payload.worker) -ine 'scoped-worker.mjs') {
+    throw 'Invalid monitor launch executable or script.'
+  }
+  $psSignature = Get-AuthenticodeSignature -LiteralPath (Join-Path $PSHOME 'powershell.exe')
+  if ($psSignature.Status -ne 'Valid' -or $psSignature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)' -or
+      (Get-AuthenticodeSignature -LiteralPath $payload.exe).Status -ne 'Valid') { throw 'Invalid monitor launcher signature.' }
+  $startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()
+  $startup.SetPropertyValue('ShowWindow', [uint16]0)
+  $startup.SetPropertyValue('CreateFlags', [uint32]0x08000000)
+  $startup.SetPropertyValue('EnvironmentVariables', [string[]]$payload.env)
+  $process = [wmiclass]'Win32_Process'
+  $request = $process.GetMethodParameters('Create')
+  $request.SetPropertyValue('CommandLine', [string]$payload.commandLine)
+  $request.SetPropertyValue('CurrentDirectory', [string]$payload.cwd)
+  $request.SetPropertyValue('ProcessStartupInformation', $startup)
+  $result = $process.InvokeMethod('Create', $request, $null)
+  if ($result.ReturnValue -eq 21) {
+    $startup.SetPropertyValue('CreateFlags', [uint32]0x08000400)
+    $request.SetPropertyValue('ProcessStartupInformation', $startup)
+    $result = $process.InvokeMethod('Create', $request, $null)
+  }
+  if ($result.ReturnValue -ne 0) { throw ('Win32_Process.Create failed: ' + $result.ReturnValue) }
+  [Console]::WriteLine("LAUNCHED" + [char]9 + $result.ProcessId)
+`;
+
+const quoteWindowsArg = value => '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
+
+export function takeMonitorStartup() {
+  const value = process.env[MONITOR_STARTUP_ENV];
+  if (value === undefined) return undefined;
+  delete process.env[MONITOR_STARTUP_ENV];
+  const startup = JSON.parse(value);
+  if (!Number.isSafeInteger(startup?.port) || startup.port < 1 || startup.port > 65535
+      || !validRoster(startup.launchToken) || !validRoster(startup.roster)) throw invalidMonitorLaunch();
+  return startup;
+}
+
+export async function reportMonitorHost(startup, status, { roster = startup.roster, win32Error = 0 } = {}) {
+  const response = await fetch('http://127.0.0.1:' + startup.port + '/' + status, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(CAGE_READY_TIMEOUT_MS),
+    headers: { 'x-monitor-token': startup.launchToken, 'x-monitor-pid': String(process.pid),
+      'x-monitor-roster': roster, 'x-monitor-error': String(win32Error) },
+  });
+  if (response.status !== 204) throw new Error('The monitor host confirmation was rejected.');
+}
+
+export async function spawnWin32Monitor([script, ...argv], env = process.env, { invokeWmi, roster } = {}) {
+  assertMonitorCanLaunch(env);
+  if (script !== MONITOR_SCRIPT || !validRoster(roster)) throw invalidMonitorLaunch();
+  validateMonitorArgs(argv);
+  const exe = process.execPath, args = [script, ...argv], cwd = process.cwd();
+  const bootstrap = monitorBootstrapEnvironment();
+  const environment = monitorApplicationEnvironment(env);
+  const noProxy = environment.get('NO_PROXY');
+  environment.set('NO_PROXY', '127.0.0.1,localhost,::1' + (noProxy ? ',' + noProxy : ''));
+  const restricted = cause => Object.assign(new Error('The host Windows Job prevents the shared monitor from detaching.', { cause }), {
+    code: 'monitor-host-job-restricted',
+  });
+  const attempt = async (wmi, breakawayError) => {
+    const token = randomBytes(32), launchToken = token.toString('hex');
+    const started = Promise.withResolvers(), confirmed = Promise.withResolvers();
+    const timeout = new AbortController();
+    let accepted = false;
+    const server = createServer({ maxHeaderSize: 2048 }, async (request, response) => {
+      const reject = code => response.writeHead(code, { Connection: 'close' }).end(() => request.socket.destroy());
+      const { 'transfer-encoding': encoding, 'content-length': length } = request.headers;
+      if (encoding !== undefined || (length !== undefined && !/^0+$/.test(length))) return reject(413);
+      const { 'x-monitor-token': candidate, 'x-monitor-pid': pid, 'x-monitor-roster': binding,
+        'x-monitor-error': error } = request.headers;
+      const status = request.url?.slice(1);
+      if (request.method !== 'POST' || !['host-ready', 'host-enclosed', 'host-restricted'].includes(status)
+          || !validRoster(candidate) || !timingSafeEqual(Buffer.from(candidate, 'hex'), token)
+          || binding !== roster || !/^[1-9]\d*$/.test(pid ?? '')
+          || (status === 'host-restricted' && !/^\d+$/.test(error ?? ''))) {
+        return reject(403);
+      }
+      try {
+        for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+          if (chunk.length) return reject(413);
+        }
+      } catch { return; }
+      // WMI can start the child before the provider returns its PID.
+      const expectedPid = await started.promise;
+      if (accepted || Number(pid) !== expectedPid) return reject(403);
+      accepted = true;
+      response.writeHead(204).end(() => confirmed.resolve({ status, win32Error: Number(error) }));
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const startup = JSON.stringify({ port: server.address().port, launchToken, roster });
+      const childEnv = { ...bootstrap, ...Object.fromEntries(environment), [MONITOR_STARTUP_ENV]: startup };
+      delete childEnv[MONITOR_BROKERED_ENV];
+      let pid;
+      if (wmi) {
+        childEnv[MONITOR_BROKERED_ENV] = '1';
+        const envList = Object.entries(childEnv).map(([key, value]) => key + '=' + value);
+        const payload = JSON.stringify({ exe, worker: script, cwd, env: envList,
+          commandLine: [exe, ...args].map(quoteWindowsArg).join(' ') });
+        const launch = () => runHiddenMonitorCommand(monitorPowerShell(), monitorPowerShellArgs(WMI_MONITOR_SCRIPT),
+          bootstrap, Buffer.from(payload, 'utf8'));
+        const result = invokeWmi ? await invokeWmi([exe, ...args], { launch, breakawayError, env: childEnv }) : await launch();
+        const launched = /^LAUNCHED\t([1-9]\d*)$/.exec(result);
+        if (!launched) throw new Error('The Windows launcher did not start the monitor.');
+        pid = Number(launched[1]);
+      } else {
+        const child = spawn(exe, args, { cwd, detached: true, windowsHide: true, stdio: 'ignore', env: childEnv });
+        await once(child, 'spawn');
+        child.unref();
+        pid = child.pid;
+      }
+      started.resolve(pid);
+      const answer = await Promise.race([confirmed.promise, delay(CAGE_READY_TIMEOUT_MS, undefined, { signal: timeout.signal })]);
+      if (answer?.status === 'host-ready') return pid;
+      if (answer?.status === 'host-enclosed') {
+        throw Object.assign(new Error('The shared monitor still belongs to the invoking Windows Job.'), { enclosed: true });
+      }
+      if (answer?.status === 'host-restricted') {
+        throw Object.assign(new Error('The shared monitor could not enter the aggregate worker cage.'), {
+          win32Error: answer.win32Error,
+        });
+      }
+      throw new Error('The shared monitor did not confirm startup.');
+    } finally {
+      started.resolve();
+      timeout.abort();
+      server.close();
+      server.closeAllConnections();
+    }
+  };
+  try { return await attempt(false); }
+  catch (breakawayError) {
+    if (breakawayError.win32Error !== 5 && !breakawayError.enclosed) throw restricted(breakawayError);
+    try { return await attempt(true, breakawayError); }
+    catch (wmiError) { throw restricted(new AggregateError([breakawayError, wmiError])); }
+  }
+}
+
+async function recordWorkerExclusiveTimeout(directory, error) {
+  const { writeJsonFile, isAgyStateFileBusy } = await import('./agy-cli-runner.mjs');
+  const state = JSON.parse(await readFile(path.join(directory, 'state.json'), 'utf8'));
+  if (state.state !== 'running' || state.phase !== 'starting') return;
+  const endedAt = new Date().toISOString();
+  const snapshot = {
+    ...state, state: 'failed', phase: 'exited', endedAt, updatedAt: endedAt, heartbeatAt: endedAt,
+    workerPid: process.pid, notSent: true, error: { code: error.code, message: error.message, notSent: true },
+  };
+  // All three turn readers accept the terminal snapshot when a reader keeps
+  // state.json locked. Use the same atomic writer and publication budget.
   try {
-    return await helperPromise;
-  } finally {
-    helperPromise = null;
+    await writeJsonFile(directory, 'state.json', snapshot, { retryMs: 30000, mode: 0o600 });
+  } catch (publishError) {
+    if (!isAgyStateFileBusy(publishError)) throw publishError;
+    await writeJsonFile(directory, 'terminal.json', snapshot, { mode: 0o600 });
   }
 }
 
@@ -1279,7 +2021,7 @@ export async function attachCurrentProcessToJobCage() {
         path.join(activeWorkerSlot.directory, 'worker-job.ready'), 'utf8')).split(/\r?\n/);
       activeCagePid = Number(pid);
       result = activeCageResult = decodeCageResult(status, activeCagePid, jobName, treeName);
-    } else if (process.platform === 'win32') result = await attachWin32JobCage();
+    } else if (process.platform === 'win32') result = await attachWin32JobCage(activeWorkerSlot?.priority);
     else result = { ok: true, supported: false, mode: 'unsupported' };
     if (activeWorkerSlot && !activeWorkerSlot.executing) {
       await enterWorkerExecution(activeWorkerSlot, result);
@@ -1289,19 +2031,25 @@ export async function attachCurrentProcessToJobCage() {
   } catch (error) {
     const index = process.argv.indexOf('--turn');
     const directory = index >= 0 ? process.argv[index + 1] : undefined;
-    const message = 'FutureAide worker startup was fenced: ' + error.message + '\n';
-    if (directory) await writeFile(path.join(directory, 'worker.stderr.log'), message, { flag: 'wx', mode: 0o600 })
-      .catch(() => undefined);
-    process.stderr.write(message);
+    let message = 'FutureAide worker startup was fenced: ' + error.message + '\n';
+    if (error.cause) message += 'Worker slot cleanup failed: ' + error.cause.message + '\n';
+    if (directory && error.code === EXCLUSIVE_TIMEOUT_CODE) {
+      try { await recordWorkerExclusiveTimeout(directory, error); }
+      catch (publishError) { message += 'Failed to publish the worker terminal state: ' + publishError.message + '\n'; }
+    }
+    if (directory) await writeFile(path.join(directory, 'worker.stderr.log'), message, { flag: 'a', mode: 0o600 })
+      .catch(logError => { message += 'Failed to write the worker startup log: ' + logError.message + '\n'; });
+    await new Promise(resolve => process.stderr.write(message, resolve));
     process.exit(1);
   }
 }
 
-async function attachWin32JobCage() {
+async function attachWin32JobCage(priority) {
   if (activeCagePid && isProcessAlive(activeCagePid)) {
     return activeCageResult;
   }
   if (activeCagePromise) return activeCagePromise;
+  const tier = workerPriority(priority);
 
   activeCagePromise = (async () => {
     const helper = await ensureWin32Helper();
@@ -1319,7 +2067,7 @@ async function attachWin32JobCage() {
           try { child.unref(); } catch { /* ignore */ }
           resolve(value);
         };
-        const child = spawn(helper, ['cage', String(process.pid)], {
+        const child = spawn(helper, ['cage', String(process.pid), tier], {
           detached: true,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
@@ -1423,6 +2171,48 @@ async function attachWin32JobCage() {
   }
 }
 
+export function lowerBackgroundProcessPriority({ cachedOnly = false } = {}) {
+  try {
+    setPriority(process.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+  } catch { /* ignore */ }
+  if (process.platform !== 'win32') return;
+  try {
+    ensureWin32Helper({ cachedOnly }).then(helper => {
+      if (!helper) return;
+      try {
+        const child = spawn(helper, ['lower-background', String(process.pid)], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.on('error', () => {});
+        child.unref();
+      } catch { /* ignore */ }
+    }).catch(() => {});
+  } catch { /* ignore */ }
+}
+
+export async function queryWin32ProcessPriorities(pid) {
+  if (process.platform !== 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (!isProcessAlive(pid)) return null;
+  const helper = await ensureWin32Helper();
+  if (!helper) return null;
+  try {
+    const { stdout } = await execFileAsync(helper, ['query-priorities', String(pid)], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: HELPER_TIMEOUT_MS,
+      maxBuffer: 64 * 1024,
+    });
+    const parts = String(stdout ?? '').trim().split('\t');
+    if (parts.length < 3) return null;
+    const [priorityClass, ioPriority, pagePriority] = parts.map(Number);
+    if (!Number.isSafeInteger(priorityClass) || priorityClass <= 0) return null;
+    return { priorityClass, ioPriority, pagePriority };
+  } catch {
+    return null;
+  }
+}
+
 export async function queryWin32WorkerJob(jobName, pid) {
   if (process.platform !== 'win32' || !isProcessAlive(pid)) return null;
   const helper = await ensureWin32Helper();
@@ -1518,50 +2308,58 @@ function buildSearchSpec({ turnDir, runId, sessionId }) {
   return { cmdMarkers: dedup(rawCmd), envExactLines: dedup(rawEnv) };
 }
 
+function runWin32ProcessCommand(command, args, input) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, timeout: HELPER_TIMEOUT_MS,
+    });
+    let out = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.once('error', reject);
+    child.once('close', code => {
+      if (code === 0) resolve(out);
+      else reject(new Error('Process command exited with code ' + code));
+    });
+    child.stdin.once('error', reject);
+    child.stdin.end(input, 'utf8');
+  });
+}
+
+async function scanWin32Pids(command, args, input, excludePids) {
+  const stdout = await runWin32ProcessCommand(command, args, input);
+  return stdout.trim().split(/\r?\n/).filter(Boolean).map(line => {
+    const pid = Number(line.trim());
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid PID from orphan enumeration');
+    return pid;
+  }).filter(pid => !excludePids.has(pid));
+}
+
+function win32MarkerInput({ cmdMarkers, envExactLines }) {
+  return [...cmdMarkers.map(m => `CMD:${m}`), ...envExactLines.map(e => `ENV:${e}`)].join('\n') + '\n';
+}
+
 async function findOrphansWin32({ cmdMarkers, envExactLines }, excludePids) {
   if (!cmdMarkers.length && !envExactLines.length) return [];
-  const stdinPayload = [
-    ...cmdMarkers.map(m => `CMD:${m}`),
-    ...envExactLines.map(e => `ENV:${e}`),
-  ].join('\n') + '\n';
   const helper = await ensureWin32Helper();
   if (helper) {
     try {
-      const excludeArg = [...excludePids].join(',');
-      const stdout = await new Promise((resolve, reject) => {
-        const child = spawn(helper, ['find-orphans', excludeArg], {
-          stdio: ['pipe', 'pipe', 'ignore'],
-          windowsHide: true,
-        });
-        let out = '';
-        const timer = setTimeout(() => {
-          try { child.kill(); } catch { /* ignore */ }
-          reject(new Error('find-orphans timeout'));
-        }, HELPER_TIMEOUT_MS);
-        timer.unref?.();
-        child.stdout.setEncoding('utf8');
-        child.stdout.on('data', chunk => { out += chunk; });
-        child.once('error', err => { clearTimeout(timer); reject(err); });
-        child.once('close', () => { clearTimeout(timer); resolve(out); });
-        child.stdin.end(stdinPayload, 'utf8');
-      });
-      return String(stdout ?? '')
-        .split(/\r?\n/)
-        .map(line => Number.parseInt(line.trim(), 10))
-        .filter(pid => Number.isSafeInteger(pid) && pid > 0 && !excludePids.has(pid));
+      return await scanWin32Pids(helper, ['find-orphans', [...excludePids].join(',')],
+        win32MarkerInput({ cmdMarkers, envExactLines }), excludePids);
     } catch {
       // Fall through to CIM command-line scan if helper fails.
     }
   }
 
-  if (!cmdMarkers.length) return [];
+  if (!cmdMarkers.length) throw new Error('CIM cannot enumerate environment markers');
   // Fallback CIM scan by CommandLine when csc.exe helper is unavailable.
   const script = [
+    '$ErrorActionPreference = "Stop"',
     '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '$markers = @([Console]::In.ReadToEnd() -split "\\r?\\n" | Where-Object { $_.Length -gt 8 })',
     'if ($markers.Count -eq 0) { exit 0 }',
-    'foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {',
+    'foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction Stop)) {',
     '  $cmd = [string]$p.CommandLine',
     '  if (-not $cmd) { continue }',
     '  foreach ($m in $markers) {',
@@ -1569,52 +2367,76 @@ async function findOrphansWin32({ cmdMarkers, envExactLines }, excludePids) {
     '  }',
     '}',
   ].join('\n');
-  try {
-    const stdout = await new Promise((resolve, reject) => {
-      const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-        stdio: ['pipe', 'pipe', 'ignore'],
-        windowsHide: true,
-      });
-      let out = '';
-      const timer = setTimeout(() => {
-        try { child.kill(); } catch { /* ignore */ }
-        reject(new Error('CIM orphan scan timeout'));
-      }, HELPER_TIMEOUT_MS);
-      timer.unref?.();
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', chunk => { out += chunk; });
-      child.once('error', err => { clearTimeout(timer); reject(err); });
-      child.once('close', () => { clearTimeout(timer); resolve(out); });
-      child.stdin.end(cmdMarkers.join('\n') + '\n', 'utf8');
-    });
-    return String(stdout ?? '')
-      .split(/\r?\n/)
-      .map(line => Number.parseInt(line.trim(), 10))
-      .filter(pid => Number.isSafeInteger(pid) && pid > 0 && !excludePids.has(pid));
-  } catch {
-    return [];
-  }
+  return scanWin32Pids('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+    cmdMarkers.join('\n') + '\n', excludePids);
 }
+
+const procCommandLine = pid => `/proc/${pid}/cmdline`;
+const procEnvironment = pid => `/proc/${pid}/environ`;
 
 async function findOrphansPosix({ cmdMarkers, envExactLines }, excludePids) {
   if (!cmdMarkers.length && !envExactLines.length) return [];
   const lowerCmd = cmdMarkers.map(m => m.toLowerCase());
   const lowerEnv = envExactLines.map(e => e.toLowerCase());
   const matched = [];
-  let entries = [];
-  try { entries = await readdir('/proc'); } catch { return []; }
+  const entries = await readdir('/proc');
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number.parseInt(name, 10);
     if (!Number.isSafeInteger(pid) || pid <= 1 || excludePids.has(pid)) continue;
     try {
-      const cmd = (await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')).split('\0').join(' ').toLowerCase();
+      const cmd = (await readFile(procCommandLine(pid), 'utf8').catch(() => '')).split('\0').join(' ').toLowerCase();
       if (lowerCmd.some(m => cmd.includes(m))) { matched.push(pid); continue; }
-      const envEntries = (await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => '')).split('\0').map(s => s.toLowerCase());
+      const envEntries = (await readFile(procEnvironment(pid), 'utf8').catch(() => '')).split('\0').map(s => s.toLowerCase());
       if (lowerEnv.some(e => envEntries.includes(e))) matched.push(pid);
     } catch { /* process exited */ }
   }
   return matched;
+}
+
+export async function killVerifiedProcessTree(pid, { creationDate, turnDir, runId, sessionId } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 4 || pid === process.pid) return { ok: false };
+  const exited = { ok: true, exited: true };
+  const reused = { ok: true, reused: true };
+  const killed = { ok: true, reused: false };
+  const spec = buildSearchSpec({ turnDir, runId, sessionId });
+  if (process.platform === 'win32') {
+    let ticks = '';
+    if (creationDate != null) {
+      const ms = creationDate instanceof Date ? creationDate.getTime() : Date.parse(creationDate);
+      if (!Number.isFinite(ms)) return { ok: false };
+      ticks = String(BigInt(ms) * 10000n + 116444736000000000n);
+    }
+    const helper = await ensureWin32Helper();
+    if (helper) {
+      try {
+        const result = await runWin32ProcessCommand(helper, ['kill-verified-tree', String(pid), ticks], win32MarkerInput(spec));
+        switch (result.trim()) {
+          case 'KILLED': return killed;
+          case 'EXITED': return exited;
+          case 'REUSED': return reused;
+        }
+      } catch { /* the helper could not verify termination */ }
+      return { ok: false };
+    }
+    return isProcessAlive(pid) ? { ok: false } : exited;
+  }
+
+  if (!isProcessAlive(pid)) return exited;
+  if (creationDate != null || (!spec.cmdMarkers.length && !spec.envExactLines.length)) return { ok: false };
+  try {
+    const cmd = readFileSync(procCommandLine(pid), 'utf8').split('\0').join(' ').toLowerCase();
+    let matches = spec.cmdMarkers.some(marker => cmd.includes(marker.toLowerCase()));
+    if (!matches && spec.envExactLines.length) {
+      const env = readFileSync(procEnvironment(pid), 'utf8').toLowerCase().split('\0');
+      matches = spec.envExactLines.some(marker => env.includes(marker.toLowerCase()));
+    }
+    if (!matches) return reused;
+    process.kill(pid, 'SIGKILL');
+    return killed;
+  } catch {
+    return isProcessAlive(pid) ? { ok: false } : exited;
+  }
 }
 
 /**
@@ -1623,7 +2445,9 @@ async function findOrphansPosix({ cmdMarkers, envExactLines }, excludePids) {
  * or `sessionId` (catching grandchildren detached when an intermediate `cmd.exe`
  * exited early).
  */
-export async function killProcessCage({ pids = [], turnDir, runId, sessionId } = {}) {
+export async function killProcessCage({ pids = [], turnDir, runId, sessionId } = {}, {
+  findOrphans = process.platform === 'win32' ? findOrphansWin32 : findOrphansPosix,
+} = {}) {
   const killed = new Set();
   const excluded = new Set([
     process.pid,
@@ -1644,18 +2468,20 @@ export async function killProcessCage({ pids = [], turnDir, runId, sessionId } =
 
   const searchSpec = buildSearchSpec({ turnDir, runId, sessionId });
   if (searchSpec.cmdMarkers.length || searchSpec.envExactLines.length) {
-    for (let pass = 0; pass < 2; pass++) {
-      const orphans = process.platform === 'win32'
-        ? await findOrphansWin32(searchSpec, excluded)
-        : await findOrphansPosix(searchSpec, excluded);
-      if (!orphans.length) break;
-      for (const pid of orphans) {
-        if (isProcessAlive(pid)) {
-          await killSingleTree(pid);
-          killed.add(pid);
-        }
+    for (let pass = 0; ; pass++) {
+      let orphans;
+      try {
+        orphans = await findOrphans(searchSpec, excluded);
+        if (!Array.isArray(orphans)) throw new Error('Orphan enumeration did not return a PID list');
       }
-      if (pass === 0) await delay(40);
+      catch { return { ok: false, code: 'cage-enumeration-failed', killed: [...killed] }; }
+      if (!orphans.length) break;
+      if (pass === 2) return { ok: false, code: 'cage-processes-still-running', killed: [...killed] };
+      for (const pid of orphans) {
+        const result = await killVerifiedProcessTree(pid, { turnDir, runId, sessionId });
+        if (result.ok && !result.exited && !result.reused) killed.add(pid);
+      }
+      await delay(40);
     }
   }
 

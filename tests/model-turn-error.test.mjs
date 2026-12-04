@@ -15,7 +15,7 @@ test('model failure summary retains stable cause while omitting remote payloads 
   assert.deepEqual(modelTurnError(reason), expected);
   assert.doesNotMatch(JSON.stringify(modelTurnError(reason)), /private|headers|request|authorization/);
   assert.deepEqual(modelTurnError({ kind: 'error', error: { code: 'SERVER', message: 'HTTP 502: private upstream message' } }),
-    { source: 'model', code: 'SERVER', httpStatus: 502, message: 'DSH model execution failed.' });
+    { source: 'model', code: 'SERVER', httpStatus: 502, message: 'The model request failed. Check the provider status and retry.' });
   assert.equal(modelTurnError({ kind: 'error', error: { code: 'sk-private-key', message: 'private' } }).code, 'model-turn-failed');
   assert.equal(modelTurnError({ kind: 'completed' }), undefined);
   assert.equal(modelTurnError({ kind: 'cancelled' }), undefined);

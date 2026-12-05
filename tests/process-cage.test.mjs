@@ -7,13 +7,13 @@
 //      terminal states (ended / failed / cancelled), and terminal-state cancelCodexTurn /
 //      cancelClaudeTurn clean up leaked owned processes & orphans instead of skipping.
 //   4. callerEnv, reportConfig.env, dual-MCP collision shield (mcp_servers.futureaide.enabled=false),
-//      and Claude/Codex port proxy binding (buildCliProxyEnv + fail-closed TCP check).
+//      and Claude/Codex port proxy binding (buildCliProxyEnv + fail-closed protocol check).
 //   5. claude-caller-identity.mjs live process cache (<2ms for 9 hits) & 0ms dead-PID short-circuit,
 //      with bit-exact StartTime.ToFileTimeUtc() parity.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import net from 'node:net';
+import { startLoopbackConnectProxy } from './helpers/loopback-connect-proxy.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -67,22 +67,8 @@ async function waitUntil(predicate, { timeoutMs = 15000, intervalMs = 40, label 
   }
 }
 
-async function startLoopbackProxy() {
-  const server = net.createServer(socket => socket.end());
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const { port } = server.address();
-  return {
-    port,
-    proxyUrl: `http://127.0.0.1:${port}`,
-    close: () => new Promise(resolve => server.close(() => resolve())),
-  };
-}
-
 async function getUnusedLocalPort() {
-  const server = await startLoopbackProxy();
+  const server = await startLoopbackConnectProxy();
   const { port } = server;
   await server.close();
   return port;
@@ -279,7 +265,7 @@ test('killProcessCage sweeps broken-parent-chain orphan via FUTUREAIDE_TURN_DIR 
 test('Codex CLI Runner/Worker reaps broken-parent-chain grandchildren in ended, failed, cancelled & terminal-cancel states',
   { skip: process.platform !== 'win32', timeout: 60000 }, async () => {
     const dir = await makeTempDir('fa-codex-cage-');
-    const proxy = await startLoopbackProxy();
+    const proxy = await startLoopbackConnectProxy();
     try {
       const { sleeperPath, detachCmdPath } = await writeBrokenChainSpawner(dir);
       const fakeCodex = path.join(dir, 'fake-codex-orphan.mjs');
@@ -315,7 +301,7 @@ test('Codex CLI Runner/Worker reaps broken-parent-chain grandchildren in ended, 
       ].join('\n'), 'utf8');
 
       const cliSpec = { command: process.execPath, prefixArgs: [fakeCodex] };
-      const route = { ok: true, source: 'manual', mode: 'proxy', proxyUrl: proxy.proxyUrl, port: proxy.port };
+      const config = { cliRoutes: { 'codex-cli': proxy.proxyUrl } };
 
       for (const scenario of ['SCENARIO_OK', 'SCENARIO_FAIL', 'SCENARIO_HANG']) {
         const turnDir = path.join(dir, `codex-${scenario.toLowerCase()}`);
@@ -331,7 +317,7 @@ test('Codex CLI Runner/Worker reaps broken-parent-chain grandchildren in ended, 
           agentId: 'agent-codex-1',
           taskId: 'task-codex-1',
           sessionId: SESSION_ID,
-          route,
+          config,
           callerEnv: {
             FUTUREAIDE_MANAGED_CLI: '1',
             FUTUREAIDE_PARENT_AGENT_ID: 'lead-agent-99',
@@ -409,9 +395,9 @@ test('Codex CLI Runner/Worker reaps broken-parent-chain grandchildren in ended, 
   });
 
 test('Claude CLI Runner/Worker reaps broken-parent-chain grandchildren across all 3 terminal states and binds proxy fail-closed',
-  { skip: process.platform !== 'win32', timeout: 60000 }, async () => {
+  { skip: process.platform !== 'win32', timeout: 60000 }, async t => {
     const dir = await makeTempDir('fa-claude-cage-');
-    const proxy = await startLoopbackProxy();
+    const proxy = await startLoopbackConnectProxy();
     try {
       const { sleeperPath, detachCmdPath } = await writeBrokenChainSpawner(dir);
       const fakeClaude = path.join(dir, 'fake-claude-orphan.mjs');
@@ -448,7 +434,7 @@ test('Claude CLI Runner/Worker reaps broken-parent-chain grandchildren across al
 
       const cliSpec = { command: process.execPath, prefixArgs: [fakeClaude] };
       const mcpConfig = { mcpServers: { futureaide: { command: process.execPath, args: ['bridge.mjs'] } } };
-      const route = { ok: true, source: 'manual', mode: 'proxy', proxyUrl: proxy.proxyUrl, port: proxy.port };
+      const config = { cliRoutes: { 'claude-cli': proxy.proxyUrl } };
 
       // 1. Fail-closed proxy check in startClaudeTurn & probeClaudeCli & runClaudeTurn when bound port is dead!
       const deadPort = await getUnusedLocalPort();
@@ -474,18 +460,17 @@ test('Claude CLI Runner/Worker reaps broken-parent-chain grandchildren across al
 
       // Also verify worker-level fail-closed check if proxy dies right before runClaudeTurn spawns child:
       const workerProxyDir = path.join(dir, 'claude-worker-dead-proxy');
+      const queuedProxy = await startLoopbackConnectProxy();
+      t.after(queuedProxy.close);
       await startClaudeTurn({
         directory: workerProxyDir,
         cli: cliSpec,
         workspace: dir,
         sessionId: SESSION_ID,
         message: 'Worker preflight check',
-        route,
+        config: { claudeCliProxyPort: queuedProxy.port },
       }, { spawnWorker: () => ({ pid: 999998 }) });
-      const turnJsonPath = path.join(workerProxyDir, CLAUDE_TURN_FILES.turn);
-      const savedTurn = JSON.parse(await readFile(turnJsonPath, 'utf8'));
-      savedTurn.route = { ok: true, source: 'manual', mode: 'proxy', proxyUrl: `http://127.0.0.1:${deadPort}`, port: deadPort };
-      await writeFile(turnJsonPath, JSON.stringify(savedTurn, null, 2));
+      await queuedProxy.close();
       const workerOutcome = await runClaudeTurn({ directory: workerProxyDir });
       assert.equal(workerOutcome.state, 'failed');
       assert.equal(workerOutcome.error.code, 'proxy-unavailable');
@@ -504,7 +489,7 @@ test('Claude CLI Runner/Worker reaps broken-parent-chain grandchildren across al
           sessionId: SESSION_ID,
           message: scenario,
           mcpConfig,
-          route,
+          config,
           callerEnv: {
             FUTUREAIDE_MANAGED_CLI: '1',
             FUTUREAIDE_PARENT_AGENT_ID: 'claude-lead-77',

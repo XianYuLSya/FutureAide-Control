@@ -12,8 +12,8 @@ import { makeScopedServer } from '../src/mcp-server.mjs';
 import { CODEX_REPORT_SURFACE_ENV } from '../src/report-contract.mjs';
 import { SERVER_INSTRUCTIONS } from '../src/tool-contract.mjs';
 
-const guidedTools = ['futureaide_run', 'futureaide_wait', 'futureaide_answer', 'futureaide_list',
-  'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect', 'ask_parent', 'report_parent'];
+const guidedTools = ['fac_run', 'fac_wait', 'fac_answer', 'fac_list',
+  'fac_board', 'fac_team', 'fac_status', 'fac_inspect', 'ask_parent', 'report_parent'];
 
 test('the Antigravity plugin marks exactly the eight public tools and three callbacks eager', async t => {
   const pluginRoot = await mkdtemp(path.join(tmpdir(), 'fa-eager-'));

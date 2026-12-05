@@ -144,7 +144,7 @@ test('a pre-send missing debug port stays retryable instead of unknown', async (
   const f = await setup(); await f.adapter.create(); await f.adapter.beginTask();
   const lost = await createCodexBackend(f.record, { ...f.deps,
     host: { ...f.deps.host, createFirstTurn: async () => {
-      throw Object.assign(new Error('Open Codex from FAswitch, then retry.'), { code: 'codex-native-rpc-unavailable' });
+      throw Object.assign(new Error('Open Codex Desktop, then retry.'), { code: 'codex-native-rpc-unavailable' });
     } } });
   await assert.rejects(lost.deliver({ requestId: 'r', message: 'work' }), { retryableRead: true });
   assert.equal(f.state().requests.r.status, 'retryable');
@@ -210,7 +210,7 @@ test('cancel is only requested for the bound native tree and probe surfaces a mi
   assert.equal((await f.adapter.cancel()).cancelRequested, true);
   assert.equal(f.counts.cancel, 1);
   const missing = await createCodexBackend(f.record, { ...f.deps,
-    host: { ...f.deps.host, probe: async () => { throw Object.assign(new Error('Open Codex from FAswitch, then retry.'),
+    host: { ...f.deps.host, probe: async () => { throw Object.assign(new Error('Open Codex Desktop, then retry.'),
       { code: 'codex-native-rpc-unavailable' }); } } });
   await assert.rejects(missing.probe(), { code: 'codex-native-rpc-unavailable' });
 });

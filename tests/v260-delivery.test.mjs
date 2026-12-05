@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -17,13 +18,14 @@ import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { RosterStore, submissionRef } from '../src/roster-store.mjs';
 import { ownerIdForSource, TRUSTED_CALLER } from '../src/calling-context.mjs';
 import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
+import { stageTaskFailureNotice } from '../src/control-errors.mjs';
 
 const exec = promisify(execFile);
 
 async function fixture(t, backendAdapters) {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa260-delivery-'));
   const config = { workspace: dir, stateDirectory: path.join(dir, 'state'), configFile: path.join(dir, 'config.json'),
-    idleSessionCleanup: false };
+    idleSessionCleanup: false, antigravityColdStartMonitor: false };
   const file = path.join(config.stateDirectory, 'roster.sqlite');
   const store = new RosterStore(file);
   const peer = new RosterStore(file);
@@ -61,15 +63,55 @@ async function fixture(t, backendAdapters) {
   return { dir, config, file, store, peer, ownerId, extra, seed, complete, wait: service.wait, service };
 }
 
-async function cliWait(f, ...args) {
+async function invokeWaitCli(f, args, { preload, extra = f.extra } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('FUTUREAIDE_')));
-  const { stdout } = await exec(process.execPath, ['--no-warnings', 'src/cli.mjs', 'wait',
-    '--config', f.config.configFile, '--timeout', '0', ...args], {
+  const { stdout } = await exec(process.execPath, ['--no-warnings', ...(preload ? ['--import', preload] : []),
+    'src/cli.mjs', 'wait', '--config', f.config.configFile, ...args], {
     cwd: new URL('../', import.meta.url), timeout: 10000, windowsHide: true,
-    env: { ...env, CODEX_THREAD_ID: '', ANTIGRAVITY_CONVERSATION_ID: f.extra[TRUSTED_CALLER].conversationId,
+    env: { ...env, CODEX_THREAD_ID: '', ANTIGRAVITY_CONVERSATION_ID: extra[TRUSTED_CALLER].conversationId,
       FUTUREAIDE_ROSTER_PATH: f.file },
   });
   return JSON.parse(stdout);
+}
+
+const cliWait = (f, ...args) => invokeWaitCli(f, ['--timeout', '0', ...args]);
+
+function startCliWait(f, agentId, args) {
+  const marker = path.join(f.dir, 'wait-entered');
+  const source = `
+    import { writeFileSync } from 'node:fs';
+    import { RosterStore } from ${JSON.stringify(new URL('../src/roster-store.mjs', import.meta.url).href)};
+    const read = RosterStore.prototype.submissionsInOrder;
+    RosterStore.prototype.submissionsInOrder = function (...args) {
+      if (args[0] === ${JSON.stringify(agentId)}) writeFileSync(${JSON.stringify(marker)}, '');
+      return read.apply(this, args);
+    };
+  `;
+  const preload = 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
+  const result = invokeWaitCli(f, args, { preload });
+  result.catch(() => {});
+  async function entered() {
+    for (let i = 0; i < 200; i++) {
+      if (await access(marker).then(() => true, () => false)) return;
+      await delay(20);
+    }
+    await access(marker);
+  }
+  return { result, entered };
+}
+
+async function mcpWait(t, service, extra, options = {}) {
+  const server = new McpServer({ name: 'delivery-test', version: '1' });
+  const client = new Client({ name: 'delivery-client', version: '1' });
+  registerScopedTools(server, { service, extraFor: () => extra, ...options });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await server.close(); });
+  await server.connect(left);
+  await client.connect(right);
+  return async args => {
+    const response = await client.callTool({ name: 'fac_wait', arguments: { timeout_seconds: 0, ...args } });
+    return { error: response.isError === true, result: JSON.parse(response.content[0].text) };
+  };
 }
 
 function finishTeam(f, count) {
@@ -103,6 +145,170 @@ test('v2.6 compact wait preserves Unicode bodies and returns large finals togeth
     assert.ok(event.submissionRef);
   }
   assert.deepEqual((await f.wait({ timeoutSeconds: 0 }, f.extra)).events, []);
+});
+
+test('public waits share exact Unicode finals and a single publication across selectors', { timeout: 30000 }, async t => {
+  for (const firstRead of ['MCP', 'CLI']) {
+    const f = await fixture(t);
+    await writeFile(f.config.configFile, JSON.stringify(f.config));
+    const short = f.seed('short');
+    const long = f.seed('long');
+    const shortText = '𠮷'.repeat(24997) + '文\n\0';
+    const longText = shortText + '🙂';
+    const shortId = f.complete(short.record, shortText);
+    const longId = f.complete(long.record, longText);
+    const mcp = await mcpWait(t, f.service, f.extra);
+    const mcpNames = () => mcp({ name: ['short', 'long'] }).then(response => response.result.events);
+    const mcpKeys = () => mcp({ taskKeys: [short.key, long.key] }).then(response => response.result.events);
+    const names = ['--names', 'short,long'];
+    const keys = ['--task-keys', [short.key, long.key].join(',')];
+    const rawKeys = () => cliWait(f, ...keys, '--raw').then(result => result.events);
+    const modes = [mcpKeys, () => cliWait(f, ...names).then(result => result.results),
+      () => cliWait(f, ...keys).then(result => result.results),
+      () => cliWait(f, ...names, '--raw').then(result => result.events),
+      () => cliWait(f, ...keys, '--follow-chain', '--raw').then(result => result.events)];
+    let stablePath;
+    for (const read of firstRead === 'MCP' ? [mcpNames, rawKeys, ...modes] : [rawKeys, mcpNames, ...modes]) {
+      const events = await read();
+      const inline = events?.find(event => event.taskKey === short.key && event.type === 'final');
+      const file = events?.find(event => event.taskKey === long.key && event.type === 'final');
+      assert.equal(inline?.message === shortText, true, `${firstRead} first: expected 25000 code points inline, got ${inline?.message?.length} UTF-16 units`);
+      assert.equal(inline.submissionRef ?? inline.submission_ref, submissionRef(shortId));
+      assert.equal(inline.reportFile, undefined);
+      assert.ok(file?.reportFile, firstRead + ' first: expected a report file for 25001 code points');
+      assert.equal(file.message, undefined);
+      assert.equal(file.submissionRef ?? file.submission_ref, submissionRef(longId));
+      assert.deepEqual(await readFile(file.reportFile), Buffer.from(longText));
+      stablePath ??= file.reportFile;
+      assert.equal(file.reportFile, stablePath);
+      for (const [member, id] of [[short, shortId], [long, longId]]) {
+        assert.equal(f.store.submissionForDelivery(id).delivery.pullAck.ownerId, f.ownerId);
+        assert.equal(f.store.hasFinalDeliveryReceipt(member.record.agentId, f.ownerId, member.record.task.taskId), true);
+      }
+    }
+    assert.deepEqual(await readdir(path.dirname(stablePath)), [path.basename(stablePath)]);
+    const page = await f.service.readReport({ taskKey: short.key, submissionId: submissionRef(shortId), limit: 14 }, f.extra);
+    assert.equal(page.text, shortText.slice(0, 14));
+  }
+});
+
+test('CLI raw signs only after publication and reports genuine once reclamation on archived reads', { timeout: 30000 }, async t => {
+  const destroyed = [];
+  const f = await fixture(t, { 'agy-cli': record => ({
+    ...createAgyCliBackend(record),
+    async observe() {
+      return { sessionId: record.sessionId, taskId: record.task.taskId, running: false, questions: [],
+        tree: { settled: true, running: false, nodes: [{ sessionId: record.sessionId, status: 'idle' }] } };
+    },
+    async destroy() {
+      destroyed.push(record.agentId);
+      if (record.name === 'failed-cleanup') return { destroyed: false, message: 'Fixture cleanup failed' };
+      return { destroyed: true, nativeSessionRetained: false };
+    },
+  }) });
+  await writeFile(f.config.configFile, JSON.stringify(f.config));
+  const member = f.seed('one-shot', { lifetime: 'once' });
+  const body = '文🙂\n'.repeat(8334);
+  const id = f.complete(member.record, body);
+  const selectable = ['--task-keys', member.key, '--raw'];
+  await assert.rejects(cliWait(f, ...selectable, '--conv', 'foreign'),
+    error => /task-receipt-unavailable/.test(error.stderr + error.stdout));
+  await assert.rejects(access(path.join(f.dir, 'reports')), { code: 'ENOENT' });
+  const before = f.peer.get(member.record.agentId);
+  before.state = before.task.state = 'running';
+  assert.equal(f.peer.save(before), true);
+  const pending = (await cliWait(f, ...selectable)).events.find(event => event.type === 'final');
+  assert.equal(pending?.pendingRelease, true);
+  assert.equal(pending.reportFile, undefined);
+  assert.equal(pending.reclaimed, undefined);
+  assert.equal(f.store.submissionForDelivery(id).delivery.state, 'pending');
+  const finished = f.peer.get(member.record.agentId);
+  finished.state = 'delivery_pending';
+  finished.task.state = 'completed';
+  assert.equal(f.peer.save(finished), true);
+  const directory = path.join(f.dir, 'reports');
+  await writeFile(directory, 'publication blocker');
+  await assert.rejects(cliWait(f, ...selectable), error => /EEXIST|report directory/.test(error.stderr + error.stdout));
+  assert.equal(f.store.submissionForDelivery(id).delivery.state, 'pending');
+  await rm(directory);
+
+  const agentDir = path.join(f.config.stateDirectory, 'scoped', f.ownerId, member.record.agentId);
+  await mkdir(agentDir, { recursive: true });
+  const marker = path.join(agentDir, 'local-artifact');
+  await writeFile(marker, 'fixture');
+  assert.equal(f.store.get(member.record.agentId).lifetime, 'once');
+  // A settled result is the same monitor input the ordinary pull settlement consumes.
+  function attachSettledResult(record, submissionId) {
+    const ready = f.peer.get(record.agentId);
+    ready.task.result = { state: 'completed' };
+    ready.task.treeSettledConfirmed = true;
+    ready.task.reports = [{ id: submissionId, final: true, sharedSubmission: submissionId, message: body,
+      treeSettledConfirmed: true, delivery: { state: 'pending' } }];
+    assert.equal(f.peer.save(ready), true);
+  }
+  attachSettledResult(member.record, id);
+  const wait = await mcpWait(t, f.service, f.extra);
+  const signed = (await wait({ name: member.record.name })).result.events.find(event => event.type === 'final');
+  assert.ok(signed?.reportFile);
+  await f.service.flushSettlements();
+  assert.deepEqual(destroyed, [member.record.agentId]);
+  assert.equal(f.store.get(member.record.agentId), undefined);
+  await assert.rejects(access(marker), { code: 'ENOENT' });
+  const raw = await cliWait(f, ...selectable);
+  const archived = raw.events.find(event => event.type === 'delivered');
+  assert.equal(archived?.reclaimed, true);
+  assert.equal(archived.delivery, 'delivered');
+  assert.equal(archived.reportFile, signed.reportFile);
+  assert.equal(archived.message, undefined);
+  assert.deepEqual(await readFile(archived.reportFile), Buffer.from(body));
+  assert.deepEqual((await cliWait(f, ...selectable, '--after', raw.nextCursor)).events, []);
+  const legacyArgs = ['--keys', member.key, '--raw'];
+  const legacy = await cliWait(f, ...legacyArgs);
+  const legacyArchive = legacy.events.find(event => event.type === 'delivered');
+  assert.equal(legacyArchive?.reportFile, signed.reportFile);
+  assert.equal(legacyArchive.message, undefined);
+  assert.equal(legacyArchive.truncated, undefined);
+  assert.equal(legacyArchive.body.submissionId, id);
+  assert.deepEqual((await cliWait(f, ...legacyArgs, '--after', legacy.nextCursor)).events, []);
+  const compact = (await cliWait(f, '--task-keys', member.key)).results.find(event => event.type === 'delivered');
+  assert.equal(compact?.reclaimed, true);
+  assert.equal(compact.delivery, 'delivered');
+  assert.equal(compact.reportFile, signed.reportFile);
+  const publicArchive = (await wait({ taskKeys: [member.key] })).result.events.find(event => event.type === 'delivered');
+  assert.equal(publicArchive?.reportFile, signed.reportFile);
+  assert.deepEqual(await readdir(directory), [path.basename(signed.reportFile)]);
+
+  const retained = f.seed('failed-cleanup', { lifetime: 'once' });
+  const retainedId = f.complete(retained.record, body);
+  attachSettledResult(retained.record, retainedId);
+  const retainedFinal = (await wait({ name: retained.record.name })).result.events.find(event => event.type === 'final');
+  assert.ok(retainedFinal?.reportFile);
+  await f.service.flushSettlements();
+  assert.deepEqual(destroyed, [member.record.agentId, retained.record.agentId]);
+  assert.equal(f.store.get(retained.record.agentId).state, 'cleanup_failed');
+  const cleanup = await cliWait(f, '--task-keys', retained.key, '--raw');
+  assert.ok(cleanup.events.some(event => event.type === 'failed' && event.error?.message === 'Fixture cleanup failed'),
+    JSON.stringify(cleanup.events));
+  assert.ok(cleanup.events.every(event => event.reclaimed === undefined));
+
+  const unmerged = f.seed('unmerged', { lifetime: 'once' });
+  const unmergedId = f.complete(unmerged.record, body);
+  const tree = f.peer.get(unmerged.record.agentId);
+  tree.worktreePath = path.join(f.dir, 'unmerged-tree');
+  await mkdir(tree.worktreePath);
+  await writeFile(path.join(tree.worktreePath, 'unmerged-content'), 'keep');
+  assert.equal(f.peer.save(tree), true);
+  attachSettledResult(unmerged.record, unmergedId);
+  const unmergedFinal = (await wait({ name: unmerged.record.name })).result.events.find(event => event.type === 'final');
+  assert.ok(unmergedFinal?.reportFile);
+  await f.service.flushSettlements();
+  assert.equal(f.store.get(unmerged.record.agentId).unmergedWorktree, true);
+  assert.equal(await readFile(path.join(tree.worktreePath, 'unmerged-content'), 'utf8'), 'keep');
+  const signedUnmerged = (await cliWait(f, '--task-keys', unmerged.key)).results.find(event => event.type === 'final');
+  assert.equal(signedUnmerged?.reportFile, unmergedFinal.reportFile);
+  assert.equal(signedUnmerged.delivery, undefined);
+  assert.equal(signedUnmerged.reclaimed, undefined);
+  assert.equal(f.store.submissionForDelivery(unmergedId).delivery.state, 'delivered');
 });
 
 test('compact CLI claims a backlog of 101 finals and raw can still resume a small cursor', async t => {
@@ -143,21 +349,18 @@ test('raw CLI resumes the original 64 rounds and acknowledges only each visible 
 
 test('MCP naked wait returns 64 finals and can resume its signed cursor', async t => {
   const f = await fixture(t);
-  const members = finishTeam(f, 64);
-  const server = new McpServer({ name: 'delivery-test', version: '1' });
-  const client = new Client({ name: 'delivery-client', version: '1' });
-  registerScopedTools(server, { service: f.service, extraFor: () => f.extra });
-  const [left, right] = InMemoryTransport.createLinkedPair();
-  t.after(async () => { await client.close(); await server.close(); });
-  await server.connect(left);
-  await client.connect(right);
-  async function wait(args) {
-    const response = await client.callTool({ name: 'futureaide_wait', arguments: { timeout_seconds: 0, ...args } });
-    return { error: response.isError === true, result: JSON.parse(response.content[0].text) };
-  }
+  const members = finishTeam(f, 63);
+  const long = f.seed('large-final');
+  const body = '文🙂'.repeat(12501);
+  f.complete(long.record, body);
+  members.push(long);
+  const wait = await mcpWait(t, f.service, f.extra);
   const page = await wait({});
   assert.equal(page.error, false, JSON.stringify(page.result.error));
-  assert.ok(page.result.nextCursor?.length <= 20000);
+  assert.ok(page.result.nextCursor?.startsWith('_') && page.result.nextCursor.length <= 20000);
+  const file = page.result.events.find(event => event.taskKey === long.key)?.reportFile;
+  assert.ok(file);
+  assert.deepEqual(await readFile(file), Buffer.from(body));
   assert.deepEqual(page.result.events.map(event => event.taskKey).sort(), members.map(member => member.key).sort());
   const cursor = page.result.nextCursor;
   const tampered = await wait({ after: cursor.slice(0, -1) + (cursor.endsWith('A') ? 'B' : 'A') });
@@ -165,6 +368,157 @@ test('MCP naked wait returns 64 finals and can resume its signed cursor', async 
   const resumed = await wait({ after: cursor });
   assert.equal(resumed.error, false, JSON.stringify(resumed.result.error));
   assert.deepEqual(resumed.result.events, []);
+});
+
+test('MCP and CLI raw any deliver the durable failure before and after restart', { timeout: 30000 }, async t => {
+  const failure = { code: 'codex-turn-worker-lost', message: 'The turn record could not be recovered.' };
+  const backendAdapters = { 'agy-cli': record => ({
+    ...createAgyCliBackend(record),
+    async models() {
+      const model = { provider: 'google', model: 'fixture-model' };
+      return { default: model, groups: [{ id: 'google', provider: 'google', models: [model] }] };
+    },
+    async model() { return undefined; },
+  }) };
+  for (const transport of ['MCP', 'CLI']) {
+    const f = await fixture(t, backendAdapters);
+    const member = f.seed('member');
+    const other = f.seed('still-running');
+    const selector = { name: member.record.name, barrier: 'any' };
+    const args = ['--names', member.record.name, '--barrier', 'any', '--raw'];
+    let entered;
+    const waiting = new Promise(resolve => { entered = resolve; });
+    const read = f.store.submissionsInOrder.bind(f.store);
+    f.store.submissionsInOrder = (...input) => {
+      if (input[0] === member.record.agentId) entered();
+      return read(...input);
+    };
+    const wait = await mcpWait(t, f.service, f.extra);
+    await writeFile(f.config.configFile, JSON.stringify(f.config));
+    const cli = transport === 'CLI' ? startCliWait(f, member.record.agentId, ['--timeout', '5', ...args]) : undefined;
+    const pending = cli?.result ?? wait({ ...selector, timeout_seconds: 5 }).then(response => response.result);
+    pending.catch(() => {});
+    if (cli) await cli.entered();
+    else await Promise.race([waiting, pending.then(() => assert.fail('MCP returned before reading the active round'))]);
+    const failedAt = performance.now();
+    const failed = f.peer.get(member.record.agentId);
+    failed.state = failed.task.state = failed.task.dispatches[0].state = 'failed';
+    failed.task.failure = failed.error = failure;
+    stageTaskFailureNotice(failed, failure, 'CLI');
+    assert.equal(f.peer.save(failed), true);
+    const first = await pending;
+    assert.ok(performance.now() - failedAt < 1500, transport + ' should wake while the other member is still running');
+    function assertFailure(result, key) {
+      assert.equal(result.timedOut, false, JSON.stringify(result));
+      assert.deepEqual(result.events.map(event => [event.name, event.type, event.taskKey, event.error?.code, event.error?.message]),
+        [[member.record.name, 'failed', key, failure.code, failure.message]]);
+    }
+    assertFailure(first, member.key);
+    assert.equal(f.store.get(failed.agentId).task.reports.find(report => report.failure)?.delivery.state, 'delivered');
+    assert.equal(f.store.get(other.record.agentId).state, 'running');
+
+    const reopened = new RosterStore(f.file);
+    try {
+      const service = createScopedAgents(f.config, { store: reopened, backendAdapters, startSharedMonitor: async () => true });
+      const restarted = await mcpWait(t, service, f.extra);
+      const poll = (after, byKey = false) => transport === 'MCP'
+        ? restarted({ ...(byKey ? { taskKeys: [member.key], barrier: 'any' } : selector), ...(after ? { after } : {}) }).then(response => response.result)
+        : cliWait(f, ...(byKey ? ['--task-keys', member.key, '--barrier', 'any', '--raw'] : args), ...(after ? ['--after', after] : []));
+      assert.deepEqual((await poll(first.nextCursor)).events, []);
+      assertFailure(await poll(), member.key);
+      const foreign = { ...f.extra, [TRUSTED_CALLER]: { ...f.extra[TRUSTED_CALLER], conversationId: 'foreign' } };
+      const denied = await mcpWait(t, service, foreign);
+      assert.equal((await denied({ taskKeys: [member.key] })).result.error?.code, 'task-receipt-unavailable');
+      await assert.rejects(invokeWaitCli(f, ['--timeout', '0', '--conv', 'foreign',
+        '--task-keys', member.key, '--barrier', 'any', '--raw'], { extra: foreign }),
+        error => /task-receipt-unavailable/.test(error.stderr + error.stdout));
+
+      const receipt = await service.send({ name: member.record.name, message: 'Continue the same member' }, f.extra);
+      assert.ok(receipt.wakeCmd, JSON.stringify(receipt));
+      const next = f.peer.get(member.record.agentId);
+      assert.notEqual(next.task.taskId, failed.task.taskId);
+      assert.notEqual(receipt.taskKey, member.key);
+      assertFailure(await poll(undefined, true), member.key);
+      assert.deepEqual((await poll()).events, []);
+      next.state = next.task.state = 'failed';
+      next.task.failure = next.error = failure;
+      stageTaskFailureNotice(next, failure, 'CLI');
+      assert.equal(f.peer.save(next), true);
+      assertFailure(await poll(), receipt.taskKey);
+      const [command, ...wakeArgs] = receipt.wakeCmd.split(' ');
+      assert.equal(command, 'fac-wait');
+      const implicitArgs = [...wakeArgs, '--barrier', 'any', '--raw'];
+      const wake = await cliWait(f, ...implicitArgs);
+      assert.deepEqual(wake.events, []);
+      assert.deepEqual((await cliWait(f, ...implicitArgs, '--after', wake.nextCursor)).events, []);
+
+      const explicitArgs = ['--task-keys', receipt.taskKey, '--barrier', 'any', '--raw'];
+      const reread = await cliWait(f, ...explicitArgs);
+      assertFailure(reread, receipt.taskKey);
+      assert.deepEqual((await cliWait(f, ...explicitArgs, '--after', reread.nextCursor)).events, []);
+    } finally { reopened.close(); }
+  }
+});
+
+test('CLI wait without --timeout survives the admission clock and returns the worker failure', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  await writeFile(f.config.configFile, JSON.stringify(f.config));
+  const { record, key } = f.seed('finite-turn');
+  Object.assign(record.task.dispatches[0], {
+    admittedAt: new Date(Date.now() - 60_000).toISOString(), timeoutMs: 1000, state: 'running',
+  });
+  assert.equal(f.peer.save(record), true);
+  const args = ['--task-keys', key, '--barrier', 'any', '--raw'];
+  const wait = startCliWait(f, record.agentId, args);
+  await wait.entered();
+  const explicit = await invokeWaitCli(f, [...args, '--timeout', '1']);
+  assert.equal(explicit.timedOut, true);
+  assert.deepEqual(explicit.events, []);
+  const failed = f.peer.get(record.agentId);
+  failed.state = failed.task.state = 'failed';
+  failed.task.failure = { code: 'turn-timeout', message: 'Worker reported inactivity.' };
+  assert.equal(f.peer.save(failed), true);
+  const result = await wait.result;
+  assert.equal(result.timedOut, false, JSON.stringify(result));
+  assert.equal(result.events.find(event => event.type === 'failed')?.error.code, 'turn-timeout');
+});
+
+test('public MCP wait resolves name arrays through the SQLite diagnostic scope', async t => {
+  const f = await fixture(t);
+  const wait = await mcpWait(t, f.service, f.extra);
+  assert.deepEqual((await wait({})).result.events, []);
+  const members = finishTeam(f, 50);
+  const names = members.map(member => member.record.name);
+  for (const [count, barrier, timeout_seconds] of [
+    [2, 'all', undefined], [3, 'any', 45], [7, 'all', undefined],
+    [1, 'all', 0], [50, 'all', 0],
+  ]) {
+    await t.test(`name array with ${count} strings, barrier ${barrier}`, async () => {
+      const response = await wait({ name: names.slice(0, count), barrier, timeout_seconds });
+      assert.equal(response.error, false, JSON.stringify(response.result.error));
+      assert.equal(response.result.timedOut, false);
+      assert.deepEqual(response.result.events.map(event => event.taskKey).sort(),
+        members.slice(0, count).map(member => member.key).sort());
+    });
+  }
+  const scalar = await wait({ name: names[0] });
+  assert.equal(scalar.error, false, JSON.stringify(scalar.result.error));
+  assert.equal(scalar.result.events[0]?.taskKey, members[0].key);
+  for (const args of [
+    { name: [names[0], names[0]] }, { name: [] }, { name: [[names[0]]] },
+    { name: [names[0]], taskKeys: [members[0].key] },
+  ]) {
+    const invalid = await wait(args);
+    assert.equal(invalid.error, true, JSON.stringify(args));
+    assert.equal(invalid.result.error?.code, 'invalid-arguments');
+  }
+  await writeFile(f.config.configFile, JSON.stringify(f.config));
+  const selected = members.slice(0, 3);
+  for (const args of [['--names', JSON.stringify(names.slice(0, 3))], ['--task-keys', selected.map(member => member.key).join(',')]]) {
+    const result = await cliWait(f, ...args, '--raw', '--barrier', 'all');
+    assert.deepEqual(result.events.filter(event => event.final).map(event => event.taskKey).sort(),
+      selected.map(member => member.key).sort());
+  }
 });
 
 test('a legacy final with a truncated SQLite TEXT value publishes its full saved report', async t => {
@@ -343,22 +697,47 @@ test('a stale running child in the parent tree does not delay or repeat its fail
 });
 
 test('naked parallel waits claim a ready result once and preserve their original selection', async t => {
-  const f = await fixture(t);
-  const a = f.seed('once-claim');
-  const b = f.seed('remaining');
-  f.complete(a.record, 'Final A');
-  const waits = [f.wait({ timeoutSeconds: 2 }, f.extra), f.wait({ timeoutSeconds: 2 }, f.extra)];
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const c = f.seed('new-after-start');
-  const question = f.peer.submitParentMessage(b.record.agentId, { kind: 'ask', message: 'Question B?' });
-  const results = await Promise.all(waits);
-  assert.equal(results.flatMap(result => result.events).filter(event => event.message === 'Final A').length, 1);
-  for (const result of results) {
-    assert.ok(result.events.some(event => event.questionId === submissionRef(question.submissionId)));
-    assert.ok(!result.items.some(item => item.name === c.record.name));
+  for (const raw of [true, false]) {
+    await t.test(raw ? 'raw readers can both see the question' : 'compact delivers the question once', async t => {
+      const f = await fixture(t);
+      const a = f.seed('once-claim');
+      const b = f.seed('remaining');
+      f.complete(a.record, 'Final A');
+      const taskChainKey = f.store.taskChainKey.bind(f.store);
+      let selected = 0;
+      const frozen = Promise.withResolvers();
+      t.mock.method(f.store, 'taskChainKey', (agentId, taskId) => {
+        const key = taskChainKey(agentId, taskId);
+        if (agentId === b.record.agentId && ++selected === 2) frozen.resolve();
+        return key;
+      });
+      const args = { timeoutSeconds: 2, raw };
+      const waits = [f.wait(args, f.extra), f.wait(args, f.extra)];
+      await Promise.race([frozen.promise, Promise.race(waits).then(() => assert.fail('Both waits must select the active round'))]);
+      const c = f.seed('new-after-start');
+      f.complete(c.record, 'Final outside the selection');
+      const question = f.peer.submitParentMessage(b.record.agentId, { kind: 'ask', message: 'Question B?' });
+      const results = await Promise.all(waits);
+      assert.equal(results.flatMap(result => result.events).filter(event => event.message === 'Final A').length, 1);
+      const receivedQuestion = result => result.events.some(event => event.questionId === submissionRef(question.submissionId));
+      for (const result of results) {
+        if (raw) assert.ok(receivedQuestion(result));
+        assert.ok(!result.items.some(item => item.name === c.record.name));
+        assert.ok(!result.events.some(event => event.taskKey === c.key));
+      }
+      if (!raw) {
+        assert.equal(results.filter(receivedQuestion).length, 1);
+        const remaining = results.find(result => !receivedQuestion(result));
+        assert.equal(remaining.timedOut, true);
+        assert.deepEqual(remaining.events, []);
+        assert.equal(f.store.submissionForDelivery(question.submissionId).delivery.state, 'delivered');
+      }
+      const delivered = results.find(receivedQuestion);
+      const resumed = await f.wait({ timeoutSeconds: 0, raw, after: delivered.nextCursor }, f.extra);
+      assert.deepEqual(resumed.events, []);
+      assert.ok(!resumed.items.some(item => item.name === c.record.name));
+    });
   }
-  const resumed = await f.wait({ timeoutSeconds: 0, after: results[0].nextCursor }, f.extra);
-  assert.deepEqual(resumed.events, []);
 });
 
 test('raw wait retains legacy ask pagination and signs the visible page only', async t => {
@@ -488,8 +867,8 @@ test('native sending and transaction rollback preserve exclusive ownership of pa
 
 test('the monitor settles the original turn after a managed wait receives an inline answer', async t => {
   const lookedUp = [];
-  const f = await fixture(t, { 'agy-cli': record => {
-    const native = createAgyCliBackend(record, { readNativeState: () => ({ requests: {
+  const f = await fixture(t, { 'agy-cli': (record, deps) => {
+    const native = createAgyCliBackend(record, { ...deps, readNativeState: () => ({ requests: {
       [record.task.requestId]: { status: 'accepted', terminal: { completionReason: 'completed' } },
     } }) });
     return {
@@ -517,11 +896,17 @@ test('the monitor settles the original turn after a managed wait receives an inl
     requestId: record.task.requestId, target: record.target, workspace: record.workspace, ownerId: record.ownerId, role: record.role });
   const wait = await f.wait({ timeoutSeconds: 0 }, { ...f.extra, [TRUSTED_CALLER]: caller });
   assert.equal(wait.parentAnswers[0]?.answerId, answerId);
+  const continuing = f.store.get(record.agentId);
+  assert.equal(continuing.state, 'running');
+  assert.equal(continuing.task.dispatches.at(-1).requestId, record.task.requestId);
+  assert.equal(continuing.task.dispatches.at(-1).state, 'running');
   await f.service.poll(record.agentId);
   await f.service.poll(record.agentId);
   const settled = f.store.get(record.agentId);
   assert.deepEqual(lookedUp, [record.task.requestId]);
-  assert.equal(settled.state, 'awaiting_report');
+  assert.equal(settled.state, 'failed');
+  assert.equal(settled.task.failure?.code, 'headless-callback-missing');
+  assert.equal(settled.task.failure?.requestId, record.task.requestId);
   const [answer, task] = settled.task.dispatches;
   assert.equal(task.requestId, record.task.requestId);
   assert.equal(task.state, 'completed');

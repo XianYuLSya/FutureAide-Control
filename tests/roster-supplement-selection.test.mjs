@@ -1,10 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { createAgyCliBackend } from '../src/agy-cli-backend.mjs';
+import { ownerIdFor } from '../src/calling-context.mjs';
+import { createClaudeCliBackend } from '../src/claude-cli-backend.mjs';
+import { createCodexCliBackend } from '../src/codex-cli-backend.mjs';
+import { checkWorkerCapacity, withWorkerAdmission } from '../src/process-cage.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
+import { createScopedAgents } from '../src/scoped-agents.mjs';
+import { createWakeQueue, planMonitorRound, waitForCommit } from '../src/shared-monitor.mjs';
+import { CALLBACK_EXIT_GRACE_MS } from '../src/worker-exit-grace.mjs';
 
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const agent = (id, name) => ({
@@ -343,4 +354,607 @@ test('a supplement and a final on two connections settle in the order they commi
       { code: 'final-already-submitted' });
     assert.equal(first.supplement('request-after'), undefined);
   } finally { first.close(); second.close(); }
+});
+
+const parentThread = '11111111-1111-4111-8111-111111111111';
+const parent = { _meta: { threadId: parentThread } };
+const initial = 'initial-request';
+const next = 'next-request';
+const last = 'last-request';
+
+async function cliHandoff(t, target = 'claude-cli') {
+  const root = await mkdtemp(path.join(tmpdir(), 'fa-cli-handoff-'));
+  const file = path.join(root, 'roster.sqlite');
+  const callbacks = new RosterStore(file);
+  const record = { ...agent('p', 'persistent-fixture'), ownerId: ownerIdFor(parentThread), workspace: root,
+    target };
+  Object.assign(record.task, { requestId: initial, startedAt: record.createdAt, reports: [], questions: [],
+    treeProtocol: 1, reportProtocol: 1, dispatches: [{ requestId: initial, kind: 'task', state: 'running', accepted: true }] });
+  const { agentId, sessionId, task: { taskId } } = record;
+  callbacks.insert(record);
+  callbacks.saveBackendState(agentId, { active: initial, taskId, sessionId, threadId: sessionId, started: true,
+    requests: { [initial]: { taskId, status: 'accepted' } } });
+  const running = requestId => ({ requestId, sessionId, threadId: sessionId, conversationId: sessionId,
+    state: 'running', sessionStarted: true, businessAccepted: true });
+  const native = new Map([[initial, running(initial)]]);
+  const reads = [], starts = [];
+  let service, store;
+  const box = {
+    onNativeRead: undefined,
+    onNativeStart: undefined,
+    acceptOnStart: true,
+    get store() { return store; },
+    get service() { return service; },
+    callbacks, record, reads, starts,
+    poll: () => service.poll(agentId),
+    current: () => callbacks.get(agentId),
+    enqueue: (requestId, source = box.current()) => callbacks.enqueueSupplement(source, requestId, `input ${requestId}`, undefined, { mode: 'queue' }),
+    final: (requestId, message = 'persistent final') => callbacks.submitParentMessage(agentId,
+      { kind: 'report', final: true, message }, { target, taskId, requestId }),
+    ask: (requestId, message) => callbacks.submitParentMessage(agentId,
+      { kind: 'ask', message }, { target, taskId, requestId }),
+    acceptance: (requestId, businessAccepted, evidence) => native.set(requestId, { ...running(requestId), businessAccepted, ...evidence }),
+    exit: (requestId, error) => native.set(requestId, { ...running(requestId), state: error ? 'failed' : 'ended',
+      exitCode: error ? 7 : 0, ...(error ? { error } : {}) }),
+    async restart() {
+      if (service) { await service.drainPolls(); service.close(); }
+      service = box.openService();
+      store = service.store;
+    },
+    openService(config = {}, dependencies = {}) {
+      return createScopedAgents({ stateDirectory: root, workspace: root, configFile: path.join(root, 'config.json'), idleSessionCleanup: false,
+        agentAutoCleanup: false, ...config }, { store: new RosterStore(file), startSharedMonitor: async () => true,
+        callCodex: async (threadId, tool) => {
+          if (tool === 'read_thread') return { thread: { id: threadId, kind: 'codex', hostId: 'local', cwd: root } };
+          return { accepted: true };
+        },
+        backendAdapters: {
+          'claude-cli': (record, deps) => createClaudeCliBackend(record, { ...deps, runner: {
+            probeClaudeCli: async () => ({ cli: 'fixture-claude', ready: true, loggedIn: true }),
+            readClaudeTurn: readNative, startClaudeTurn: startNative, cancelClaudeTurn: cancelNative,
+          } }),
+          'codex-cli': (record, deps) => createCodexCliBackend(record, { ...deps, runner: {
+            probeCodexCli: async () => ({ cli: 'fixture-codex', ok: true, codexHome: path.join(root, 'codex-home') }),
+            readCodexCliModels: () => ({ default: { provider: 'openai', model: 'fixture-model' },
+              groups: [{ id: 'openai', models: [{ id: 'fixture-model', reasoningEfforts: ['medium'] }] }] }),
+            readCodexTurn: readNative, startCodexTurn: startNative, cancelCodexTurn: cancelNative,
+          } }),
+          'agy-cli': (record, deps) => createAgyCliBackend(record, { ...deps, runner: {
+            probeAgyCli: async () => ({ cli: 'fixture-agy', ok: true }),
+            readAgyCliModels: () => ({ default: { provider: 'antigravity', model: 'fixture-model' },
+              groups: [{ id: 'antigravity', models: [{ id: 'fixture-model' }] }] }),
+            readAgyTurn: readNative, startAgyTurn: startNative, cancelAgyTurn: cancelNative,
+          } }),
+        },
+        ...dependencies,
+      });
+    },
+  };
+  async function readNative(directory) {
+    const id = path.basename(directory);
+    reads.push(id);
+    box.onNativeRead?.(id);
+    if (!native.has(id)) throw Object.assign(new Error('No native request'), { code: `${target.slice(0, -4)}-turn-not-found` });
+    return native.get(id);
+  }
+  async function startNative(input) {
+    const launch = () => {
+      starts.push({ requestId: input.requestId, sessionId: input.sessionId, resume: input.resume, message: input.message });
+      assert.equal(native.has(input.requestId), false, 'the same native request was started twice');
+      box.acceptance(input.requestId, box.acceptOnStart);
+      return { accepted: true };
+    };
+    return box.onNativeStart ? box.onNativeStart(input, launch) : launch();
+  }
+  async function cancelNative(directory) {
+    const id = path.basename(directory);
+    native.set(id, { ...running(id), state: 'cancelled' });
+    return { stopped: true };
+  }
+  t.after(async () => {
+    await service.drainPolls();
+    service.close();
+    callbacks.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await box.restart();
+  return box;
+}
+
+test('a Claude zero exit rechecks the queue and the persistent parent reads the resumed final', async t => {
+  const box = await cliHandoff(t);
+  box.exit(initial);
+  box.onNativeRead = id => {
+    if (id !== initial) return;
+    box.onNativeRead = undefined;
+    assert.equal(box.enqueue(next), true, 'the other connection commits after the first queue read');
+    assert.throws(() => box.final(initial), { code: 'supplement-undelivered' });
+  };
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.deepEqual(box.starts.map(item => item.requestId), [next]);
+  await box.restart();
+  await box.poll();
+  assert.equal(box.callbacks.supplement(next).status, 'accepted');
+  assert.equal(box.final(next).accepted, true);
+  box.exit(next);
+  await box.poll();
+  const taskKey = box.callbacks.taskKeyForRequest(box.record.ownerId, next, box.record.agentId);
+  const result = await box.service.wait({ taskKeys: [taskKey], timeoutSeconds: 2, raw: true }, parent, box.record.ownerId);
+  assert.equal(result.events.filter(event => event.message === 'persistent final').length, 1, JSON.stringify(result));
+  await box.service.flushSettlements();
+  assert.equal(box.current().task.reports.find(report => report.final).delivery.state, 'delivered');
+  assert.equal(box.current().task.result.state, 'completed');
+  assert.deepEqual(box.starts, [{ requestId: next, sessionId: box.record.sessionId, resume: true, message: `input ${next}` }]);
+  assert.equal(box.callbacks.submissionsInOrder(box.record.agentId, box.record.task.taskId).filter(row => row.final).length, 1);
+});
+
+test('the other connection can enqueue after the second drain returns empty and before the missing failure transaction', async t => {
+  const box = await cliHandoff(t);
+  const enqueue = () => {
+    assert.equal(box.enqueue(next), true);
+    assert.throws(() => box.final(initial), { code: 'supplement-undelivered' });
+  };
+  let insertedAfterDrain = false;
+  const supplements = box.store.supplements.bind(box.store);
+  box.store.supplements = agentId => {
+    const items = supplements(agentId);
+    if (!insertedAfterDrain && items.length === 0 && new Error().stack.includes('at drainSupplements')) {
+      insertedAfterDrain = true;
+      enqueue();
+    }
+    return items;
+  };
+  const exec = box.store.db.exec.bind(box.store.db);
+  box.store.db.exec = sql => {
+    // The old monitor has no second drain. Exercise the same pre-lock gap there.
+    if (sql === 'BEGIN IMMEDIATE' && new Error().stack.includes('at persistRoundFailure') && !insertedAfterDrain) enqueue();
+    return exec(sql);
+  };
+  box.exit(initial);
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(insertedAfterDrain, true, 'the candidate drained an empty queue before the competing commit');
+  await box.restart();
+  await box.poll();
+  await box.poll();
+  assert.equal(box.callbacks.supplement(next).status, 'accepted');
+  assert.deepEqual(box.starts.map(item => item.requestId), [next]);
+});
+
+test('a committed missing callback failure closes stale intake on the other connection', async t => {
+  const box = await cliHandoff(t);
+  const old = box.current();
+  box.exit(initial);
+  await box.poll();
+  assert.equal(box.current().task.failure.code, 'headless-callback-missing');
+  assert.equal(box.enqueue(next, old), false);
+  assert.equal(box.callbacks.supplement(next), undefined);
+  assert.equal(box.callbacks.taskKeyForRequest(box.record.ownerId, next, box.record.agentId), undefined);
+  assert.deepEqual(box.starts, []);
+});
+
+test('restart recovers a sending row before intent, handles an unknown receipt read-only, and preserves FIFO', async t => {
+  const box = await cliHandoff(t);
+  assert.equal(box.enqueue(next), true);
+  assert.equal(box.enqueue(last), true);
+  box.callbacks.setSupplement(next, 'sending');
+  assert.throws(() => box.final(initial), { code: 'supplement-undelivered' });
+  box.exit(initial);
+  box.acceptOnStart = false;
+  await box.restart();
+  await box.poll();
+  assert.deepEqual(box.starts.map(item => item.requestId), [next]);
+  await box.restart();
+  await box.poll();
+  await box.poll();
+  assert.ok(box.reads.includes(next));
+  assert.equal(box.callbacks.supplement(next).status, 'unknown');
+  assert.equal(box.callbacks.supplement(last).status, 'queued');
+  assert.deepEqual(box.starts.map(item => item.requestId), [next]);
+
+  box.acceptance(next, true);
+  await box.poll();
+  assert.equal(box.callbacks.supplement(next).status, 'accepted');
+  assert.throws(() => box.final(initial), { code: 'submission-not-owned' });
+  assert.throws(() => box.final(next), { code: 'supplement-undelivered' });
+  box.acceptOnStart = true;
+  box.exit(next);
+  await box.poll();
+  await box.poll();
+  assert.deepEqual(box.starts.map(item => item.requestId), [next, last]);
+  assert.equal(box.final(last).accepted, true);
+  box.exit(last);
+  await box.poll();
+  assert.equal(box.current().task.result.state, 'completed');
+});
+
+test('restart retries the original unknown key after the CLI runner proves no native attempt exists', async t => {
+  const box = await cliHandoff(t);
+  assert.equal(box.enqueue(next), true);
+  assert.throws(() => box.final(initial), { code: 'supplement-undelivered' });
+  const current = box.current();
+  const [prior] = current.task.dispatches;
+  prior.state = 'completed';
+  current.task.dispatches.push({ requestId: next, kind: 'supplement', state: 'unknown', afterSeq: 1,
+    delivery: 'unknown', message: `input ${next}`, mode: 'queue' });
+  assert.equal(box.callbacks.save(current), true);
+  box.callbacks.setSupplement(next, 'unknown');
+  const native = box.callbacks.backendState(current.agentId);
+  native.active = next;
+  native.requests[initial].terminal = { completionReason: { kind: 'completed' }, endSeq: 1 };
+  native.requests[next] = { requestId: next, taskId: current.task.taskId, status: 'unknown', afterSeq: 1 };
+  // The adapter's idempotent key includes the message content.
+  native.requests[next].messageHash = createHash('sha256').update(`input ${next}`).digest('hex');
+  box.callbacks.saveBackendState(current.agentId, native);
+  await box.restart();
+  await box.poll();
+  await box.poll();
+  assert.equal(box.callbacks.supplement(next).status, 'accepted');
+  assert.deepEqual(box.starts.map(item => item.requestId), [next]);
+});
+
+test('an unknown CLI input without proof of no write expires with its body and is never replayed', async t => {
+  const box = await cliHandoff(t);
+  assert.equal(box.enqueue(next), true);
+  box.callbacks.setSupplement(next, 'unknown');
+  box.exit(initial);
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(box.callbacks.supplement(next).status, 'unknown');
+  assert.deepEqual(box.starts, []);
+  const expired = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+  box.callbacks.db.prepare('UPDATE supplements SET created=? WHERE requestId=?').run(expired, next);
+  await box.restart();
+  await box.poll();
+  assert.equal(box.callbacks.supplement(next).reason, 'dispatch-expired');
+  assert.equal(box.callbacks.supplement(next).message, `input ${next}`);
+  assert.equal(box.current().expired.latest.unconfirmed, true);
+  assert.deepEqual(box.starts, []);
+});
+
+test('a queued supplement does not replace a nonzero CLI exit', async t => {
+  const box = await cliHandoff(t);
+  assert.equal(box.enqueue(next), true);
+  box.exit(initial, { code: 'fixture-cli-nonzero', message: 'CLI exited with status 7.' });
+  await box.poll();
+  assert.equal(box.current().task.failure.code, 'fixture-cli-nonzero');
+  assert.equal(box.callbacks.supplement(next).reason, 'task-failed');
+  assert.deepEqual(box.starts, []);
+});
+
+test('cancelling between CLI turns closes the queue without synthetic failure', async t => {
+  const box = await cliHandoff(t);
+  assert.equal(box.enqueue(next), true);
+  box.exit(initial);
+  const cancelled = await box.service.cancel({ name: box.record.name }, parent);
+  assert.equal(cancelled.queued, true);
+  await box.poll();
+  assert.equal(box.current().task.state, 'cancelled');
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(box.callbacks.supplement(next).reason, 'task-cancelled');
+  assert.deepEqual(box.starts, []);
+});
+
+const badTerminal = { code: 'codex-turn-worker-lost', message: 'The complete saved turn cannot be read.', callbackImpossible: true };
+
+test('a proven unrecoverable Codex turn persists its original failure before the callback grace and wakes the parent once', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  const { agentId, ownerId, task: { taskId } } = box.record;
+  box.callbacks.saveTaskKey(ownerId, agentId, initial, taskId);
+  const taskKey = box.callbacks.taskKeyForRequest(ownerId, initial, agentId);
+  let observedAt, lockAt;
+  box.onNativeRead = () => { observedAt ??= performance.now(); };
+  const exec = box.store.db.exec.bind(box.store.db);
+  box.store.db.exec = sql => {
+    if (sql === 'BEGIN IMMEDIATE' && new Error().stack.includes('at persistRoundFailure')) lockAt ??= performance.now();
+    return exec(sql);
+  };
+  box.exit(initial, badTerminal);
+  await box.poll();
+  const elapsed = lockAt - observedAt;
+  t.diagnostic(`observed terminal to failure transaction: ${elapsed.toFixed(1)} ms`);
+  assert.ok(elapsed < CALLBACK_EXIT_GRACE_MS, `${elapsed}ms includes the callback grace`);
+  assert.equal(box.current().task.failure.code, badTerminal.code);
+  assert.equal(box.current().task.failure.requestId, initial);
+  assert.equal(box.current().task.failure.callbackImpossible, undefined);
+  const receipt = await box.service.wait({ taskKeys: [taskKey], barrier: 'any', raw: true, timeoutSeconds: 2 }, parent, ownerId);
+  const failed = receipt.events.filter(event => event.type === 'failed');
+  assert.equal(failed.length, 1, JSON.stringify(receipt));
+  assert.equal(failed[0].taskKey, taskKey);
+  assert.match(JSON.stringify(failed[0]), /codex-turn-worker-lost/);
+  await box.service.flushSettlements();
+  await box.poll();
+  assert.equal(box.current().task.reports.filter(report => report.failure).length, 1);
+});
+
+test('a committed Codex ask wins over an unrecoverable native readback', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  box.exit(initial, badTerminal);
+  box.onNativeRead = () => {
+    box.onNativeRead = undefined;
+    assert.equal(box.ask(initial, 'Which output should I use?').accepted, true);
+  };
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(box.callbacks.openQuestions(box.current()).unanswered, 1);
+});
+
+test('a committed Codex final survives unrecoverable native readback', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  box.exit(initial, badTerminal);
+  box.onNativeRead = () => {
+    box.onNativeRead = undefined;
+    assert.equal(box.final(initial, 'final already committed').accepted, true);
+  };
+  await box.poll();
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(box.current().task.result.reply, 'final already committed');
+});
+
+test('a temporary Codex read error reconnects and leaves the same dispatch running', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  box.onNativeRead = () => { throw new SyntaxError('temporary partial state'); };
+  await box.poll();
+  assert.equal(box.current().state, 'reconnecting');
+  assert.equal(box.current().task.failure, undefined);
+  box.onNativeRead = undefined;
+  const current = box.current();
+  delete current.nextAttemptAt;
+  assert.equal(box.callbacks.save(current), true);
+  await box.poll();
+  assert.equal(box.current().state, 'running');
+  assert.equal(box.current().task.dispatches[0].requestId, initial);
+  assert.deepEqual(box.starts, []);
+});
+
+test('cancellation committed during a Codex failure readback keeps its original terminal outcome', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  box.exit(initial, badTerminal);
+  box.onNativeRead = () => {
+    box.onNativeRead = undefined;
+    assert.equal(box.callbacks.requestCancel(box.current()), true);
+  };
+  await box.poll();
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(box.current().task.state, 'cancelled');
+});
+
+test('the corrupt result for an expired Codex answer cannot fail the task', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  const current = box.current();
+  Object.assign(current.task.dispatches[0], { kind: 'answer', state: 'unknown', accepted: false, expired: 'dispatch-expired' });
+  assert.equal(box.callbacks.save(current), true);
+  box.exit(initial, badTerminal);
+  await box.poll();
+  assert.equal(box.current().task.failure, undefined);
+  assert.equal(box.current().task.dispatches[0].expired, 'dispatch-expired');
+  assert.deepEqual(box.starts, []);
+});
+
+test('the old Codex failure cannot take over a newer active request', async t => {
+  const box = await cliHandoff(t, 'codex-cli');
+  box.exit(initial, badTerminal);
+  box.onNativeRead = () => {
+    box.onNativeRead = undefined;
+    const current = box.current();
+    current.task.dispatches.push({ requestId: next, state: 'running', accepted: true });
+    assert.equal(box.callbacks.save(current), true);
+  };
+  await box.poll();
+  assert.equal(box.current().task.dispatches.at(-1).requestId, next);
+  assert.equal(box.current().task.failure, undefined);
+});
+
+async function answerSchedule(t, { oldTurn = false, occupied = false } = {}) {
+  const epoch = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: epoch });
+  const advance = ms => t.mock.timers.setTime(epoch + ms);
+  const at = () => Date.now() - epoch;
+  const box = await cliHandoff(t, 'codex-cli');
+  const answerId = 'answer-queued';
+  const { agentId, workspace } = box.record;
+  const config = { maxGlobalRunning: 1, minFreePhysicalMemoryMB: 0 };
+  const admission = { root: path.join(workspace, 'admission') };
+  const hints = createWakeQueue();
+  const capacityChecks = [];
+  const worker = box.openService(config, { onWorkQueued: id => hints.queued(id),
+    checkWorkerCapacity(workerConfig, options) {
+      capacityChecks.push(at());
+      return checkWorkerCapacity(workerConfig, { ...options, ...admission });
+    } });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const held = occupied && withWorkerAdmission({ config, managedResources: true, directory: path.join(workspace, 'other-worker') },
+    { workerAdmission: admission }, async () => { entered.resolve(); await release.promise; });
+  const trace = {};
+  const poll = worker.poll;
+  const firstAttempts = [];
+  let pendingPoll, lastSweepAt = -Infinity, version = worker.store.dataVersion();
+  worker.poll = id => {
+    if (worker.store.get(id)?.task?.answers?.some(answer => answer.answerId === answerId)) trace.t2 ??= at();
+    return pendingPoll = poll(id);
+  };
+  const round = async ms => {
+    advance(ms);
+    const current = worker.store.dataVersion();
+    if (current !== version) { version = current; hints.commit(); }
+    const { only, taken, sweepDue } = planMonitorRound(hints, worker, lastSweepAt);
+    const deferred = [];
+    pendingPoll = undefined;
+    await worker.monitorScan({ only, fresh: taken.names, sweep: sweepDue, force: taken.force, deferred });
+    hints.defer(deferred);
+    await pendingPoll;
+    await yieldToIO();
+    if (sweepDue) lastSweepAt = Date.now();
+  };
+  const exec = box.store.db.exec.bind(box.store.db);
+  box.store.db.exec = sql => {
+    const isAnswerCommit = sql === 'COMMIT' && new Error().stack.includes('saveAnswerWithTaskKey');
+    const result = exec(sql);
+    if (isAnswerCommit) trace.t1 = at();
+    return result;
+  };
+  box.onNativeStart = (input, launch) => {
+    firstAttempts.push(at());
+    trace.t3Attempt ??= at();
+    return withWorkerAdmission({ ...input, managedResources: true, config }, { workerAdmission: admission }, async () => {
+      trace.t3Grant = at();
+      if (oldTurn) advance(210000); // Simulated startup, the field trace has no confirmed start instant.
+      trace.t4 = at();
+      const started = launch();
+      if (oldTurn) advance(212506);
+      trace.t5 = at();
+      box.acceptance(input.requestId, true, { executionStartedAt: new Date(epoch + trace.t4).toISOString(),
+        messages: [{ type: 'assistant', text: 'fixture first frame', at: new Date().toISOString() }] });
+      return started;
+    });
+  };
+  try {
+    if (held) {
+      await Promise.race([entered.promise, held]);
+      await assert.rejects(checkWorkerCapacity(config, admission), { code: 'worker-capacity', reason: 'slots' });
+    }
+    const asked = box.ask(initial, 'Which result should I use?');
+    if (!oldTurn) box.exit(initial);
+    version = worker.store.dataVersion();
+    trace.t0 = at();
+    const accepted = await box.service.answer({ name: box.record.name, message: 'Use the expected result.',
+      questionId: `submission:${asked.submissionId}`, answerId }, parent);
+    assert.equal(accepted.answerId, answerId, JSON.stringify(accepted));
+    assert.equal(accepted.answered, true);
+    assert.equal(trace.t1, 0);
+    assert.deepEqual(box.starts, [], 'answer intake only commits the continuation');
+
+    const wake = await waitForCommit({ timeoutMs: 1000, sliceMs: 1000, sleep: ms => advance(at() + ms),
+      signalled: () => false, readVersion: () => worker.store.dataVersion(), version });
+    assert.equal(wake.reason, 'commit', 'the different SQLite connection wakes the worker');
+    await round(at());
+
+    if (oldTurn) {
+      await round(202000);
+      assert.deepEqual(firstAttempts, [], 'the running CLI is neither restarted nor asked for a second slot');
+      advance(202326);
+      trace.oldExit = at();
+      box.exit(initial);
+      // Replay the observed report interval. It gives the first later admission
+      // sample but no timestamps for the monitor rounds between exit and admission.
+      await round(207127);
+      assert.equal(trace.t3Attempt - trace.oldExit, 4801);
+      assert.equal(trace.t5 - trace.t1, 212506);
+    } else if (held) {
+      for (let ms = 1500; ms <= 3000; ms += 500) await round(ms);
+      assert.ok(capacityChecks.length, 'the worker rechecked the occupied slot');
+      assert.equal(box.current().task.dispatches.at(-1).error.reason, 'slots');
+      assert.deepEqual(box.starts, [], 'the answer did not displace the running worker');
+      advance(3100);
+      release.resolve();
+      await held;
+      trace.slotReleased = at();
+      await checkWorkerCapacity(config, admission);
+      for (let ms = 3500; ms <= 9000 && !box.starts.length; ms += 500) await round(ms);
+      t.diagnostic(JSON.stringify({ trace, capacityChecks, attempts: firstAttempts }));
+      assert.ok(trace.t4 - trace.slotReleased <= 2000, 'the answer must dispatch within two seconds of a free slot');
+    } else {
+      t.diagnostic(JSON.stringify(trace));
+      assert.ok(trace.t4 - trace.t1 <= 2000, 'the answer must dispatch within two seconds with an empty slot');
+    }
+    await round(at() + 1000);
+    assert.deepEqual(box.starts.map(({ requestId, resume }) => ({ requestId, resume })), [{ requestId: answerId, resume: true }]);
+    assert.equal(box.current().task.dispatches.filter(dispatch => dispatch.requestId === answerId).length, 1);
+    assert.equal(box.current().task.dispatches.at(-1).admittedAt, new Date(epoch + trace.t4).toISOString());
+    if (oldTurn) t.diagnostic(JSON.stringify(trace));
+  } finally {
+    if (held) { release.resolve(); await held; }
+    await worker.drainPolls();
+    worker.close();
+  }
+}
+
+test('the answer wait reproduces the 212.506s timeline without writing while the prior CLI runs', async t => {
+  await answerSchedule(t, { oldTurn: true });
+});
+
+for (let repeat = 1; repeat <= 3; repeat++) {
+  test(`an idle Codex answer dispatches once within two seconds (${repeat}/3)`, async t => {
+    await answerSchedule(t);
+  });
+  test(`a waiting Codex answer dispatches once within two seconds after slot release (${repeat}/3)`, async t => {
+    await answerSchedule(t, { occupied: true });
+  });
+}
+
+const usage = (inputTokens, outputTokens, cachedTokens, totalTokens, durationSec) =>
+  ({ inputTokens, outputTokens, cachedTokens, totalTokens, durationSec });
+
+test('the Agy monitor uses recomputed usage across tasks without readding the legacy roster cache', async t => {
+  const box = await cliHandoff(t, 'agy-cli');
+  const { agentId, ownerId, sessionId, task: { taskId } } = box.record;
+  const legacy = box.current();
+  legacy.usage = legacy.historicalUsage = legacy.task.usage = usage(700, 300, 100, 1000, 500);
+  assert.equal(box.callbacks.save(legacy), true);
+  box.callbacks.saveTaskKey(ownerId, agentId, initial, taskId);
+
+  const sample = (newConversation, counters, executionStartedAt, executionEndedAt) => ({
+    conversationId: sessionId, newConversation, counters, executionStartedAt, executionEndedAt, durationSource: 'result',
+  });
+  box.acceptance(initial, true, { usageSample: sample(true, usage(70, 30, 5, 100),
+    '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:12.000Z') });
+  await box.poll();
+  const first = box.current();
+  assert.deepEqual(first.task.usage, usage(70, 30, 5, 100, 12));
+  assert.deepEqual(first.usage, first.task.usage);
+  assert.deepEqual(first.task.usageDetails.unknownRequests, {});
+
+  assert.equal(box.final(initial, 'first task completed').accepted, true);
+  box.exit(initial);
+  await box.poll();
+  const key = box.callbacks.taskKeyForRequest(ownerId, initial, agentId);
+  await box.service.wait({ taskKeys: [key], raw: true, timeoutSeconds: 2 }, parent, ownerId);
+  await box.service.flushSettlements();
+  assert.equal(box.current().state, 'idle');
+  const second = await box.service.send({ name: box.record.name, message: 'second task' }, parent);
+  assert.equal(second.queued, true);
+  assert.equal(box.current().historicalUsage, undefined, 'new task intake does not rebuild the cumulative cache');
+  await box.poll();
+  const empty = box.current();
+  assert.equal(empty.task.usage, undefined, 'the new task has no usage evidence yet');
+  assert.deepEqual(empty.usage, first.usage, 'known member usage still includes the previous task');
+  assert.equal(empty.task.usageDetails.unknownRequests.totalTokens, 1);
+
+  box.acceptance(second.requestId, true, { usageSample: sample(false, { inputTokens: 110, totalTokens: 160 },
+    '2026-01-01T00:05:12.000Z', '2026-01-01T00:05:21.000Z') });
+  await box.poll();
+  const settled = box.current();
+  assert.deepEqual(settled.task.usage, usage(40, 0, 0, 60, 9));
+  assert.deepEqual(settled.usage, usage(110, 30, 5, 160, 21));
+  assert.deepEqual(settled.task.usageDetails, { source: 'agy-cli', tokenUnit: 'tokens', durationUnit: 'seconds',
+    durationSources: ['result'], unknownRequests: { outputTokens: 1, cachedTokens: 1 } });
+  await box.restart();
+  await box.poll();
+  await box.poll();
+  assert.deepEqual(box.current().usage, settled.usage);
+  assert.deepEqual(box.current().task.usage, settled.task.usage);
+  assert.deepEqual(box.current().task.usageDetails, settled.task.usageDetails);
+});
+
+test('the Agy monitor clears legacy numbers when a request has no verifiable usage', async t => {
+  const box = await cliHandoff(t, 'agy-cli');
+  const legacy = box.current();
+  legacy.historicalUsage = legacy.usage = legacy.task.usage = usage(70, 30, 5, 100, 12);
+  legacy.task.usageDetails = { source: 'legacy', unknownRequests: {} };
+  assert.equal(box.callbacks.save(legacy), true);
+  box.acceptance(initial, true, { usageSample: { conversationId: legacy.sessionId, newConversation: false,
+    counters: { inputTokens: 700, totalTokens: 1000 } } });
+  await box.poll();
+  const observed = box.current();
+  assert.equal(observed.usage, undefined);
+  assert.equal(observed.task.usage, undefined);
+  assert.deepEqual(observed.task.usageDetails, { source: 'agy-cli', tokenUnit: 'tokens', durationUnit: 'seconds',
+    durationSources: [], unknownRequests: { inputTokens: 1, outputTokens: 1, cachedTokens: 1, totalTokens: 1, durationSec: 1 } });
+  await box.restart();
+  await box.poll();
+  assert.equal(box.current().usage, undefined);
+  assert.deepEqual(box.current().task.usageDetails, observed.task.usageDetails);
 });

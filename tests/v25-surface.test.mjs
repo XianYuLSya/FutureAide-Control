@@ -33,7 +33,9 @@ const ORPHAN_BASELINE_SKIP = 'Historical v2.4 baseline commit is omitted from st
 const sessionId = '853adcf6-0864-4cad-a235-54fbd71341b1';
 const conversationId = 'v25-offline-owner';
 const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
-const publicNames = ['run', 'wait', 'answer', 'list', 'board', 'team', 'status', 'inspect'].map(name => 'futureaide_' + name);
+const operations = ['run', 'wait', 'answer', 'list', 'board', 'team', 'status', 'inspect'];
+const publicNames = operations.map(name => 'fac_' + name);
+const v25Names = operations.map(name => 'futureaide_' + name);
 const callbacks = ['ask_parent', 'report_parent', 'feedback'];
 const frozenBase = [...callbacks, 'futureaide_board_post', 'futureaide_board_read'];
 const frozenReview = [...frozenBase, ...['run_agent', 'answer_agent', 'list_agents', 'wait_agents', 'read_report', 'cancel_agent'].map(name => 'futureaide_' + name)];
@@ -45,7 +47,7 @@ const frozenOwner = ['feedback', 'status', 'cli_proxy', 'run_agent', 'create_age
 const managedNames = [...callbacks, ...publicNames];
 
 const isolatedEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-  !/^(?:FUTUREAIDE_|DSH_|WORK_WORKFLOW_|ANTIGRAVITY_|AGY_|CLAUDE_|CODEX_|GIT_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|FASWITCH_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_OPTIONS)/i.test(name)));
+  !/^(?:FUTUREAIDE_|DSH_|WORK_WORKFLOW_|ANTIGRAVITY_|AGY_|CLAUDE_|CODEX_|GIT_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_OPTIONS)/i.test(name)));
 function sandboxEnv(home) {
   return { ...isolatedEnv, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
     XDG_CONFIG_HOME: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
@@ -284,7 +286,7 @@ test('T01 installed stdio and verified desktop transports expose eight strict to
   assert.equal(unwrap(legacy).latestSeq, 0);
   const server = await box.listener();
   for (const desktopSource of ['agy', 'claude']) {
-    const found = await rpc(box, server, 'tools/list', {}, { desktopSource });
+    const found = await rpc(box, server, 'tools/list', {}, { desktopSource, surface: 'fac-v3' });
     assert.deepEqual((await found.json()).result.tools.map(tool => tool.name), publicNames);
   }
   if (older) {
@@ -349,32 +351,33 @@ test('T02 genuine frozen and current bridges negotiate four generations and Clau
         return call(client, tool, args);
       };
       const [run, wait] = await runOfflineClaudeArgv(box, lead, legacyBridge ? older.folder : root, runner, [
-        { name: legacyBridge ? 'futureaide_run_agent' : 'futureaide_run',
+        { name: legacyBridge ? 'futureaide_run_agent' : 'fac_run',
           arguments: { name: legacyBridge ? 'frozen-dispatch' : 'current-dispatch', message: 'offline dispatch' } },
-        { name: legacyBridge ? 'futureaide_wait_agents' : 'futureaide_wait', arguments: { taskKeys: [waiting.taskKey], timeout_seconds: 0 } },
+        { name: legacyBridge ? 'futureaide_wait_agents' : 'fac_wait', arguments: { taskKeys: [waiting.taskKey], timeout_seconds: 0 } },
       ]);
-      assert.ok(run.taskKey, JSON.stringify(run));
+      if (!legacyBridge && legacyService) assert.equal(run.error?.code, 'surface-upgrade-required');
+      else assert.ok(run.taskKey, JSON.stringify(run));
       assert.equal(wait.error, undefined, JSON.stringify(wait));
       const review = await bridge(box, reviewer, { folder: legacyBridge ? older.folder : root });
       if (!legacyBridge || legacyService) assert.deepEqual(await list(review.client), legacyBridge ? frozenReview : managedNames);
       if (!legacyBridge && legacyService) {
-        assert.equal((await authorized('futureaide_wait', { taskKeys: [waiting.taskKey], followChain: true })).error.code, 'surface-upgrade-required');
-        assert.equal((await authorized('futureaide_board', { message: '@waiting', urgent: true })).error.code, 'surface-upgrade-required');
-        assert.equal((await authorized('futureaide_team', { action: 'merge', target: waiting.name, taskKey: waiting.taskKey })).error.code, 'surface-upgrade-required');
+        assert.equal((await authorized('fac_wait', { taskKeys: [waiting.taskKey], followChain: true })).error.code, 'surface-upgrade-required');
+        assert.equal((await authorized('fac_board', { message: '@waiting', urgent: true })).error.code, 'surface-upgrade-required');
+        assert.equal((await authorized('fac_team', { action: 'merge', target: waiting.name, taskKey: waiting.taskKey })).error.code, 'surface-upgrade-required');
         const before = counts(box.store);
         const runArgs = { name: 'old-timeout', message: 'dispatch', timeout: 'max' };
         for (const args of [runArgs, { tasks: [runArgs] }, { timeout: 'max', tasks: [{ name: 'inherited-timeout', message: 'dispatch' }] }]) {
-          assert.equal((await authorized('futureaide_run', args)).error.code, 'surface-upgrade-required');
+          assert.equal((await authorized('fac_run', args)).error.code, 'surface-upgrade-required');
         }
         assert.deepEqual(counts(box.store), before);
       }
     }
     if (!legacyService) {
-      const oldList = await rpc(box, report, 'tools/list', {}, { surface: null });
+      const oldList = await rpc(box, report, 'tools/list', {}, { surface: 'v2.4' });
       assert.deepEqual((await oldList.json()).result.tools.map(tool => tool.name), frozenOwner);
-      const oldTeam = await rpc(box, report, 'tools/list', {}, { surface: null, record: lead });
+      const oldTeam = await rpc(box, report, 'tools/list', {}, { surface: 'v2.5', record: lead });
       const tools = (await oldTeam.json()).result.tools;
-      assert.deepEqual(tools.map(tool => tool.name), managedNames);
+      assert.deepEqual(tools.map(tool => tool.name), [...callbacks, ...v25Names]);
       const team = tools.find(tool => tool.name === 'futureaide_team');
       assert.ok(team.inputSchema.properties.action.enum.includes('merge'));
       assert.equal(team.inputSchema.properties.taskKey, undefined);
@@ -625,9 +628,9 @@ test('T05 status read-only DML across every table, and proxy, feedback and inspe
   const sequenceBefore = sequence();
   assert.ok(Object.hasOwn(before, 'owners'));
   const configBytes = await readFile(box.configFile);
-  for (const options of [{}, { surface: null }, { desktopSource: 'claude' }]) {
+  for (const options of [{}, { surface: 'v2.4' }, { desktopSource: 'claude' }]) {
     const status = await httpCall(box, server, 'futureaide_status', { detail: true }, options);
-    if (options.surface === null) assert.equal(status.toolsLoaded, true, JSON.stringify(status));
+    if (options.surface === 'v2.4') assert.equal(status.toolsLoaded, true, JSON.stringify(status));
     else assert.deepEqual(Object.keys(status).sort(), ['backends', 'capacity', 'ready']);
   }
   for (const field of ['proxy', 'feedback', 'target', 'action', 'unknown']) {
@@ -705,8 +708,8 @@ test('T06 three managed transports deny scope escalation, proxy writes and forge
         ? await stdio(box, 'antigravity-caller-bootstrap', { env: managedEnv(box, record) })
         : await bridge(box, record);
       assert.deepEqual(await list(transport.client), managedNames);
-      const old = await rpc(box, server, 'tools/list', {}, { record, surface: null });
-      assert.deepEqual((await old.json()).result.tools.map(tool => tool.name), managedNames);
+      const old = await rpc(box, server, 'tools/list', {}, { record, surface: 'v2.5' });
+      assert.deepEqual((await old.json()).result.tools.map(tool => tool.name), [...callbacks, ...v25Names]);
       for (const [tool, args] of [
         ['futureaide_team', { action: 'proxy', target, proxy: 'direct' }],
         ['futureaide_cli_proxy', { action: 'bind', target, proxy: 'direct' }],
@@ -787,7 +790,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
   const eofBridge = await bridge(box, lead, { cleanup: false });
   let release;
   const active = new Promise(resolve => { release = resolve; });
-  const outstanding = call(eofBridge.client, 'futureaide_wait', { taskKeys: [waiting.taskKey] }, { onprogress: release }).catch(() => undefined);
+  const outstanding = call(eofBridge.client, 'fac_wait', { taskKeys: [waiting.taskKey] }, { onprogress: release }).catch(() => undefined);
   await Promise.race([active, outstanding.then(() => assert.fail('Wait ended before EOF')), once(AbortSignal.timeout(10000), 'abort').then(() => assert.fail('Wait never started'))]);
   const eofStart = performance.now();
   await eofBridge.transport.close();
@@ -813,7 +816,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
     await responseCutoff(cutBox, upstream, body => {
       if (body?.method !== 'tools/call') return;
       const { name, arguments: args = {} } = body.params;
-      if (name === 'futureaide_status') {
+      if (name === 'futureaide_status' || name === 'fac_status') {
         statusAttempts += 1;
         if (cutNextStatus) { cutNextStatus = false; return 'after'; }
         return;
@@ -843,7 +846,7 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
     }
     for (const folder of candidates) {
       const { client: managed } = await bridge(cutBox, source, { folder });
-      const variants = older && folder === older.folder ? ['futureaide_board_post'] : ['futureaide_board', 'futureaide_board_post'];
+      const variants = older && folder === older.folder ? ['futureaide_board_post'] : ['fac_board', 'futureaide_board_post'];
       for (const name of variants) {
         const before = counts(cutBox.store).team_board_messages;
         const message = 'commit managed ' + name;
@@ -859,8 +862,8 @@ test('T07 real SSE cancellation and write response loss never resend a durable w
         ['futureaide_cli_proxy', { action: 'bind', proxy: 'direct', target: 'codex-cli' }],
         ['futureaide_feedback', { kind: 'friction', message: 'commit legacy feedback' }],
         ...(folder === root ? [
-          ['futureaide_team', { action: 'proxy', proxy: 'direct', target: 'agy-cli' }],
-          ['futureaide_team', { action: 'feedback', kind: 'friction', message: 'commit current feedback' }],
+          ['fac_team', { action: 'proxy', proxy: 'direct', target: 'agy-cli' }],
+          ['fac_team', { action: 'feedback', kind: 'friction', message: 'commit current feedback' }],
         ] : []),
       ];
       for (const [name, args] of writes) {
@@ -961,10 +964,10 @@ test('A07 a replacement loopback listener uses the same scoped bearer tokens and
   const replacement = await startHttpService(options);
   box.cleanup(() => replacement.close());
   for (const [token, record] of [[desktop, undefined], [managed, parent]]) {
-    const response = await rpc(box, replacement, 'tools/list', {}, { record, surface: null,
+    const response = await rpc(box, replacement, 'tools/list', {}, { record, surface: record ? 'v2.5' : 'fac-v3',
       headers: { authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200);
-    assert.ok((await response.json()).result.tools.some(tool => tool.name === (record ? 'futureaide_run' : 'futureaide_run_agent')));
+    assert.ok((await response.json()).result.tools.some(tool => tool.name === (record ? 'futureaide_run' : 'fac_run')));
   }
   const bytes = await Promise.all([readFile(box.desktop), readFile(box.managed)]);
   await assert.rejects(startHttpService({ ...options, rosterId: 'foreign-roster' }), { code: 'handover-caller-tokens-unverified' });
@@ -992,7 +995,7 @@ test('A09 each tool generation returns accepted batch keys and individual failur
     assert.equal(failed.taskKey, undefined);
     assert.equal(accepted.name, acceptedName);
     assert.ok(accepted.taskKey);
-    assert.match(result.wakeCmd, /^futureaide-wait\b/);
+    assert.match(result.wakeCmd, /^fac-wait\b/);
     if (index) {
       assert.ok(result.wakeCmd.includes(accepted.taskKey));
       assert.deepEqual(result.errors, [{ name: failedName, error: failed.error }]);
@@ -1109,7 +1112,7 @@ test('A12 unsafe conversation identifiers never reach either generation of wake 
     assert.deepEqual(counts(box.store), before);
     const safe = await httpCall(box, listener, tool, { name: 'safe-wake-' + index, target: 'codex-cli', message: 'safe' }, { surface });
     assert.ok(safe.taskKey);
-    if (!index) assert.equal(safe.wakeCmd, 'futureaide-wait');
+    if (!index) assert.equal(safe.wakeCmd, 'fac-wait');
     else {
       assert.ok(safe.wakeCmd.includes(safe.taskKey));
       assert.ok(safe.wakeCmd.includes('--keys'));
@@ -1263,7 +1266,7 @@ async function wakeCli(box) {
 }
 
 function wakeArgs(command) {
-  assert.match(command, /^futureaide-wait /);
+  assert.match(command, /^fac-wait /);
   const args = Array.from(command.matchAll(/"([^"]*)"|(\S+)/g), match => match[1] ?? match[2]);
   return ['wait', ...args.slice(1), '--timeout', '0'];
 }
@@ -1996,12 +1999,12 @@ test('8c77 CLI wait shows a lead with running helpers or a blocking wait as wait
   const finished = box.store.get(helper.agentId);
   finished.state = finished.task.state = 'completed';
   assert.equal(box.store.save(finished), true);
-  observe({ ...silence('shell: futureaide-wait --task-keys "k1" --follow-chain'), waitingInFlight: true });
+  observe({ ...silence('shell: fac-wait --task-keys "k1" --follow-chain'), waitingInFlight: true });
   const blocked = await compact();
   assert.equal(blocked.stalled, undefined);
   assert.equal(blocked.activity, '等待下属收工');
   assert.doesNotMatch(JSON.stringify(await raw()), /"stalled":true/);
 
-  observe({ ...silence('shell: futureaide-wait --task-keys "k1" --follow-chain'), waitingInFlight: false });
+  observe({ ...silence('shell: fac-wait --task-keys "k1" --follow-chain'), waitingInFlight: false });
   assert.equal((await compact()).stalled, true);
 });

@@ -1,15 +1,14 @@
 import {
-  wait, targetOf, isHeadlessCli, requireWritableTarget, TREE_PROTOCOL,
+  targetOf, isHeadlessCli, requireWritableTarget, TREE_PROTOCOL,
   treeProtocolError, REPORT_PROTOCOL, reportProtocolError, effectiveTrustedCaller, assertMemberPath,
   assertName, stableHost, STATUS_RETRY_DEADLINE_MS, safeError, now, CODEX_READ_REPLY_BUDGET_MS,
   HEADLESS_CLI_TARGETS,
 } from './scoped-projections.mjs';
 import path from 'node:path';
 import {
-  defaultFaswitchRoot, resolveCliRoute, buildCliProxyEnv, normalizeProxySpec, redactProxyCredentials, checkProxyReachable,
+  resolveCliRoute, redactProxyCredentials,
 } from './cli-proxy.mjs';
 import { lstat } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
 import { worktreeError, plainDirectoryPath } from './worktree-guard.mjs';
 import { activeReportPort } from './report-endpoint.mjs';
 import {
@@ -21,130 +20,58 @@ import { resolveBackend, hostLabel, diagnoseTarget, isCodexTransientTimeout } fr
 import { TEAM_RESTORE_CREATION, ownerIdForSource, resolveCallingContext, ownerIdFor, callingThread } from './calling-context.mjs';
 import { isDescendant } from './board-routing.mjs';
 import { resolveNativeSession } from './claude-sessions.mjs';
-import { updateCliRoutes } from './config.mjs';
+import { loadConfig, resolveCodexFallbackHomes, updateCliRoutes } from './config.mjs';
 
 export const memberWriteSelector = Symbol('futureaide.member-write-selector');
 export const expectedMemberTurn = Symbol('futureaide.expected-member-turn');
 
-function statusProxyCheck(probe) {
-  const endpoints = new Map();
-  return (url, retry) => {
-    const parsed = URL.parse(url);
-    if (!parsed) return probe(url);
-    const port = parsed.port || { 'https:': 443, 'http:': 80 }[parsed.protocol];
-    const key = `${parsed.hostname}:${port}`;
-    const previous = endpoints.get(key);
-    if (previous && (!retry || !previous.failed)) return previous.result;
-    const current = { failed: false };
-    current.result = Promise.resolve().then(() => probe(url)).then(result => {
-      current.failed = !result.ok;
-      return result;
-    });
-    endpoints.set(key, current);
-    return current.result;
-  };
-}
-
 export function createScopedContext({
-  findFaswitchExe, spawnFaswitch, config, checkCliProxy, faswitchWakeTimeoutMs,
+  config, checkCliProxy,
   removeTree, store, beginCodexReports, readParentSubmissions, readCodexReportStatus, backendAdapters,
   backendAdapterLoader, codexOwnerCall, nativeRequest, claudeBind, returnChannel, codexToolsDiagnostics,
   readCodexToolsStatus,
 }) {
-  let lastFaswitchWakeAt = 0;
-
-  async function defaultFindFaswitchExe(effectiveConfig) {
-    const candidates = [
-      effectiveConfig?.faswitchExecutable,
-      'C:\\Program Files\\FAswitch\\FAswitch.exe',
-      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'FAswitch', 'FAswitch.exe') : undefined,
-      (() => { const root = defaultFaswitchRoot(); return root ? path.join(root, 'FAswitch.exe') : undefined; })(),
-      effectiveConfig?.faswitchHome ? path.join(effectiveConfig.faswitchHome, 'FAswitch.exe') : undefined,
-    ].filter(item => typeof item === 'string' && item.trim());
-    for (const candidate of candidates) {
-      try {
-        const meta = await lstat(candidate);
-        if (meta.isFile()) return candidate;
-      } catch {}
-    }
-    return null;
-  }
-
-  async function tryAutoWakeFaswitch(effectiveConfig) {
-    if (effectiveConfig?.autoWakeFaswitch !== true) return false;
-    const nowMs = Date.now();
-    if (nowMs - lastFaswitchWakeAt < 3000) return true;
-    const finder = findFaswitchExe ?? defaultFindFaswitchExe;
-    const exe = await finder(effectiveConfig);
-    if (!exe) return false;
-    lastFaswitchWakeAt = nowMs;
-    if (typeof spawnFaswitch === 'function') {
-      await spawnFaswitch(exe, ['--autostart']);
-      return true;
-    }
-    try {
-      const child = spawn(exe, ['--autostart'], { detached: true, stdio: 'ignore', windowsHide: true });
-      child.unref();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async function resolveManagedCliRoute(target, effectiveConfig = config, extraOpts = {}, statusCheck) {
+  function resolveManagedCliRoute(target, effectiveConfig = config, extraOpts = {}) {
     const check = extraOpts.checkProxy ?? checkCliProxy;
-    const probeOnce = retry => {
-      const checkProxy = statusCheck ? url => statusCheck(url, retry) : check;
-      return resolveCliRoute({
-        ...extraOpts, target, config: effectiveConfig,
-        requireProxy: effectiveConfig?.requireProxy === true || extraOpts.requireProxy === true,
-        ...(checkProxy ? { checkProxy } : {}),
-      });
-    };
-    let route = await probeOnce();
-    if (!route.ok && effectiveConfig?.autoWakeFaswitch === true
-        && ['proxy-unavailable', 'faswitch-proxy-inactive'].includes(route.code)) {
-      const woken = await tryAutoWakeFaswitch(effectiveConfig);
-      if (woken) {
-        const deadline = Date.now() + faswitchWakeTimeoutMs;
-        while (Date.now() < deadline) {
-          await wait(200);
-          route = await probeOnce(true);
-          if (route.ok) break;
-        }
-      }
-    }
-    return route;
+    return resolveCliRoute({
+      ...extraOpts, target, config: effectiveConfig, ...(check ? { checkProxy: check } : {}),
+    });
   }
 
-  function cliConfigForRecord(current) {
-    const { antigravityCallerTokenFile: _desktopToken, ...childConfig } = config;
+  function cliConfigForRecord(current, base = config) {
+    const { antigravityCallerTokenFile: _desktopToken, ...childConfig } = base;
     if (!current || current.proxyOverride === undefined) return childConfig;
     return {
       ...childConfig,
       cliRoutes: {
-        ...(config.cliRoutes ?? {}),
+        ...(base.cliRoutes ?? {}),
         [targetOf(current)]: current.proxyOverride,
       },
     };
   }
 
-  function hasExplicitClaudeProxyPolicy(current) {
+  async function currentRouteConfig() {
+    if (!config.configFile) return config;
+    await lstat(config.configFile);
+    return loadConfig(config.configFile, config.profile ?? undefined);
+  }
+
+  function hasExplicitClaudeProxyPolicy(current, base) {
     return Boolean(
       current?.proxyOverride !== undefined
-      || config?.requireProxy === true
-      || config?.cliRoutes?.['claude-cli'] !== undefined
-      || config?.claudeCliProxy !== undefined
-      || config?.claudeCliProxyPort !== undefined
+      || base.cliRoutes?.['claude-cli'] !== undefined
+      || base.claudeCliProxy !== undefined
+      || base.claudeCliProxyPort !== undefined
       || process.env.FUTUREAIDE_CLAUDE_CLI_PROXY
-      || process.env.FUTUREAIDE_CLAUDE_CLI_PROXY_PORT
-      || process.env.FUTUREAIDE_CLI_PROXY,
+      || process.env.FUTUREAIDE_CLAUDE_CLI_PROXY_PORT,
     );
   }
 
   async function verifyClaudeCliProxyIfConfigured(current) {
-    if (targetOf(current) !== 'claude-cli' || !hasExplicitClaudeProxyPolicy(current)) return undefined;
-    const route = await resolveManagedCliRoute('claude-cli', cliConfigForRecord(current));
+    if (targetOf(current) !== 'claude-cli') return undefined;
+    const base = await currentRouteConfig();
+    if (!hasExplicitClaudeProxyPolicy(current, base)) return undefined;
+    const route = await resolveManagedCliRoute('claude-cli', cliConfigForRecord(current, base));
     if (!route.ok) {
       throw Object.assign(new Error(route.error ?? 'Claude CLI proxy is unreachable; refusing direct fallback.'), {
         code: route.code ?? 'proxy-unavailable',
@@ -166,9 +93,39 @@ export function createScopedContext({
     if (await plainDirectoryPath(scopedRoot, directory)) await removeTree(directory, { recursive: true, force: true });
   };
 
-  const adapterDeps = (record, statusCheck) => {
+  const adapterDeps = record => {
     const load = () => store.get(record.agentId) ?? record;
     const target = targetOf(record);
+    const memberConfig = () => Object.defineProperty(cliConfigForRecord(load()), 'readMemberProxyOverride', {
+      value: () => load().proxyOverride,
+    });
+    const memberRoute = async (opts = {}) => {
+      if (!config.configFile) return resolveManagedCliRoute(target, { ...cliConfigForRecord(load()), ...opts.config }, opts);
+      let disk;
+      try {
+        disk = await currentRouteConfig();
+      } catch {
+        return { ok: false, code: 'proxy-unavailable', error: 'Cannot read the current CLI route configuration.' };
+      }
+      const effective = cliConfigForRecord(load(), disk);
+      if (target === 'codex-cli' && opts.codexHome) {
+        const account = resolveCodexFallbackHomes(disk, opts.env, path.dirname(config.configFile))
+          ?.find(entry => entry.enabled !== false && entry.codexHome === opts.codexHome);
+        const override = account?.proxy ?? account?.proxyPort;
+        if (override !== undefined) effective.cliRoutes = { ...effective.cliRoutes, [target]: override };
+      }
+      return resolveManagedCliRoute(target, effective, opts);
+    };
+    memberRoute.prepareTurn = async () => {
+      let disk;
+      try { disk = await currentRouteConfig(); }
+      catch (cause) {
+        throw Object.assign(new Error('Cannot read the current CLI route configuration.', { cause }),
+          { code: 'proxy-unavailable', terminal: true, notSent: true });
+      }
+      const snapshot = cliConfigForRecord(load(), disk);
+      return { config: snapshot, resolveRoute: opts => resolveManagedCliRoute(target, snapshot, opts) };
+    };
     const buildCallerEnv = (current = load(), requestId = undefined) => {
       const base = {
         FUTUREAIDE_MANAGED_CLI: '1',
@@ -184,9 +141,6 @@ export function createScopedContext({
         FUTUREAIDE_MANAGED_CLI_TOKEN_FILE: process.env.FUTUREAIDE_MANAGED_CLI_TOKEN_FILE
           || managedTokenFile(config.antigravityCallerTokenFile) || path.join(config.stateDirectory, MANAGED_TOKEN_FILENAME),
       };
-      if (current._resolvedProxyRoute && (current._resolvedProxyRoute.mode === 'proxy' || current._resolvedProxyRoute.mode === 'direct')) {
-        return buildCliProxyEnv(base, current._resolvedProxyRoute);
-      }
       return base;
     };
     const bridgeScript = fileURLToPath(new URL('./cli-callback-bridge.mjs', import.meta.url));
@@ -213,8 +167,8 @@ export function createScopedContext({
         get callerEnv() { return buildCallerEnv(load()); },
       } : {}),
       ...(target === 'claude-cli' ? {
-        get config() { return cliConfigForRecord(load()); },
-        resolveRoute: opts => resolveManagedCliRoute('claude-cli', cliConfigForRecord(load()), opts, statusCheck),
+        get config() { return memberConfig(); },
+        resolveRoute: memberRoute,
         readParentSubmissions: () => readParentSubmissions(load()),
         claudeReportConfig: requestId => {
           const current = load();
@@ -235,8 +189,8 @@ export function createScopedContext({
         },
       } : {}),
       ...(target === 'codex-cli' ? {
-        get config() { return cliConfigForRecord(load()); },
-        resolveRoute: opts => resolveManagedCliRoute('codex-cli', cliConfigForRecord(load()), opts, statusCheck),
+        get config() { return memberConfig(); },
+        resolveRoute: memberRoute,
         readParentSubmissions: () => readParentSubmissions(load()),
         codexCliReportConfig: requestId => {
           const current = load();
@@ -253,8 +207,8 @@ export function createScopedContext({
         },
       } : {}),
       ...(target === 'agy-cli' ? {
-        get config() { return cliConfigForRecord(load()); },
-        resolveRoute: opts => resolveManagedCliRoute('agy-cli', cliConfigForRecord(load()), opts),
+        get config() { return memberConfig(); },
+        resolveRoute: memberRoute,
         readParentSubmissions: () => readParentSubmissions(load()),
         agyCliReportConfig: requestId => {
           const current = load();
@@ -630,10 +584,9 @@ export function createScopedContext({
       lifetime: 'once', target: 'codex-desktop', workspace: owner?.workspace ?? config.workspace,
       state: 'probing', createdAt: now(), updatedAt: now(), history: [] };
     const emptyCatalog = { models: [], defaultModel: null };
-    const checkProxy = statusProxyCheck(checkCliProxy ?? checkProxyReachable);
     const probeAdapter = (record, probeOptions) => diagnoseTarget(record.target, { adapters: backendAdapters,
       ...(backendAdapterLoader ? { adapterLoader: backendAdapterLoader } : {}),
-      record, deps: adapterDeps(record, checkProxy), config, probeOptions });
+      record, deps: adapterDeps(record), config, probeOptions });
     const readCodexStatus = async () => {
       const first = await probeAdapter(codexProbe);
       const remaining = retryDeadline - Date.now();
@@ -676,23 +629,17 @@ export function createScopedContext({
         throw Object.assign(new Error('proxy value is required for action="bind".'), { code: 'invalid-proxy-config' });
       }
       const trimmed = typeof proxy === 'string' ? proxy.trim() : '';
-      const resetToFaswitch = typeof proxy === 'string' && ['faswitch', 'auto'].includes(trimmed.toLowerCase());
-      const normalizedValue = resetToFaswitch
-        ? undefined
-        : (typeof proxy === 'string' && /^\d{1,5}$/.test(trimmed) ? Number.parseInt(trimmed, 10) : proxy);
-      if (!resetToFaswitch) normalizeProxySpec(normalizedValue);
-      await updateCliRoutes(config, { targets, value: normalizedValue, resetToFaswitch });
+      const value = /^\d{1,5}$/.test(trimmed) ? Number(trimmed) : proxy;
+      await updateCliRoutes(config, { targets, value });
     }
     const routes = await Promise.all(targets.map(async t => {
       const route = await resolveManagedCliRoute(t, config);
-      const effectiveMode = route.source === 'manual'
-        ? (route.mode === 'direct' ? 'direct' : 'manual')
-        : (route.source === 'faswitch' ? 'faswitch' : route.mode === 'direct' ? 'direct' : 'inherit');
+      const effectiveMode = route.mode === 'proxy' ? 'manual' : route.mode ?? 'none';
       return {
         target: t,
         ok: route.ok === true,
         effectiveMode,
-        source: route.source ?? 'inherit',
+        source: route.source ?? 'none',
         mode: route.mode ?? null,
         port: route.port ?? null,
         proxyUrl: route.proxyUrl ? redactProxyCredentials(route.proxyUrl) : null,

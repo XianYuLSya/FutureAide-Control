@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createScopedMonitor } from '../src/scoped-monitor.mjs';
-import { createScopedWait, cliWaitDeadline } from '../src/scoped-wait.mjs';
+import { createScopedWait } from '../src/scoped-wait.mjs';
 import { createScopedDispatch } from '../src/scoped-dispatch.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { runAgyTurn } from '../src/agy-cli-worker.mjs';
@@ -14,6 +16,7 @@ import { runCodexTurn } from '../src/codex-cli-worker.mjs';
 import { createCodexCliBackend } from '../src/codex-cli-backend.mjs';
 import { createClaudeCliBackend } from '../src/claude-cli-backend.mjs';
 import { createAgyCliBackend } from '../src/agy-cli-backend.mjs';
+import { ownerIdForSource } from '../src/calling-context.mjs';
 
 async function fixture(t, target, { running = false, crash, ready = true } = {}) {
   const workspace = await mkdtemp(path.join(tmpdir(), 'fa-v270-wait-'));
@@ -44,9 +47,10 @@ async function fixture(t, target, { running = false, crash, ready = true } = {})
     tree: { settled: !running, running, nodes: [{ sessionId: record.sessionId }] },
   }), turn: async () => running ? { state: 'running' }
     : { state: 'ended', correlation: 'request-id', completionReason: { kind: 'completed' } } };
+  const { drainSupplements } = createScopedDispatch({ store, config: {}, backendFor: async () => backend });
   const monitor = createScopedMonitor({
     store, runtime, config: { idleSessionCleanup: false }, onPollComplete: () => {},
-    wakeWaiters: wait.wakeWaiters, onWorkQueued: () => {}, drainSubmissions: async () => {},
+    wakeWaiters: wait.wakeWaiters, onWorkQueued: () => {}, drainSubmissions: async () => {}, drainSupplements,
     expireStaleWork: async () => false, firstDispatchDeferred: () => false, negotiateTree: async () => {},
     backendFor: async () => backend, checkHost: async () => backend, finishReports: async member => { store.save(member); },
     prepare: async () => { throw Object.assign(new Error('CLI could not start.'), { code: 'fixture-start-failed' }); },
@@ -163,17 +167,22 @@ for (const followChain of [false, true]) {
     assert.equal(Date.now(), start + 2802);
     const late = watchCliWait(t, f, { followChain });
     await flushWait();
-    t.mock.timers.tick(1349);
+    t.mock.timers.tick(60_000);
     await flushWait();
     assert.equal(waiting.result, undefined);
     assert.equal(late.result, undefined);
-    t.mock.timers.tick(1);
-    await flushWait();
-    assert.equal(waiting.result?.timedOut, true);
-    assert.equal(late.result?.timedOut, true, 'late waiter shares the recovered deadline');
+    const failed = f.writer.get(f.record.agentId);
+    failed.state = failed.task.state = 'failed';
+    failed.task.failure = { code: 'turn-timeout', message: 'Worker reported inactivity.' };
+    assert.equal(f.writer.save(failed), true);
+    f.wake();
+    for (const result of await Promise.all([waiting.pending, late.pending])) {
+      assert.equal(result.timedOut, false);
+      assert.equal(result.events.find(event => event.type === 'failed')?.error.code, 'turn-timeout');
+    }
   });
 
-  test(`CLI ${followChain ? 'chain' : 'raw'} wait gives a queued first turn its full execution budget`, async t => {
+  test(`CLI ${followChain ? 'chain' : 'raw'} wait keeps a queued first turn live past its old task deadline`, async t => {
     const start = Date.parse('2026-11-01T00:00:00Z');
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
     const f = await fixture(t, 'codex-cli', { ready: false });
@@ -191,7 +200,7 @@ for (const followChain of [false, true]) {
     const admitted = f.store.get(f.record.agentId);
     await dispatch.recoverDispatch(admitted, admitted.task.dispatches[0]);
     await dispatch.saveDispatch(admitted);
-    assert.deepEqual(starts, [{ requestId: f.record.task.requestId, at: start + 1802, timeoutMs: 1000 }]);
+    assert.deepEqual(starts, [{ requestId: f.record.task.requestId, at: start + 1802, timeoutMs: undefined }]);
     f.wake();
     await flushWait();
 
@@ -203,7 +212,8 @@ for (const followChain of [false, true]) {
     const finished = f.writer.get(f.record.agentId);
     finished.state = finished.task.state = 'failed';
     finished.error = finished.task.failure = { code: 'fixture-turn-timeout', message: 'Worker turn expired.' };
-    assert.equal(Date.now(), starts[0].at + starts[0].timeoutMs);
+    assert.equal(Date.now(), starts[0].at + 1000);
+    assert.equal(waiting.result, undefined);
     f.writer.save(finished);
     f.wake();
     const result = await waiting.pending;
@@ -245,30 +255,50 @@ for (const followChain of [false, true]) {
     const admitted = f.store.get(f.record.agentId);
     await dispatch.recoverDispatch(admitted, admitted.task.dispatches.at(-1));
     await dispatch.saveDispatch(admitted);
-    assert.deepEqual(starts, [{ requestId, at: start + 3000, timeoutMs: 1000 }]);
+    assert.deepEqual(starts, [{ requestId, at: start + 3000, timeoutMs: undefined }]);
     f.wake();
     await flushWait();
 
     t.mock.timers.tick(1500);
     const late = watchCliWait(t, f, options);
     await flushWait();
-    t.mock.timers.tick(849);
+    t.mock.timers.tick(60_000);
     await flushWait();
-    assert.equal(waiting.result, undefined);
-    assert.equal(late.result, undefined);
-    t.mock.timers.tick(1);
-    await flushWait();
-    assert.equal(waiting.result?.timedOut, true);
-    assert.equal(late.result?.timedOut, true, 'a late waiter uses the same finite deadline');
-    if (byName) assert.equal(byName.result?.timedOut, true);
-    assert.equal(mixed.result, undefined, 'max keeps the mixed wait open');
+    for (const watch of [waiting, late, mixed, ...(byName ? [byName] : [])]) assert.equal(watch.result, undefined);
 
     unlimited.state = unlimited.task.state = 'completed';
     unlimited.task.dispatches[0].state = 'completed';
     f.writer.save(unlimited);
     f.wake();
     await flushWait();
-    assert.equal(mixed.result?.timedOut, true, 'settling max exposes the original finite deadline');
+    assert.equal(mixed.result, undefined, 'the finite supplement is still active after max finishes');
+    const failed = f.writer.get(f.record.agentId);
+    failed.state = failed.task.state = 'failed';
+    failed.task.failure = { code: 'turn-timeout', message: 'Worker reported inactivity.' };
+    assert.equal(f.writer.save(failed), true);
+    f.wake();
+    for (const { pending } of [waiting, late, mixed, ...(byName ? [byName] : [])]) {
+      const result = await pending;
+      assert.equal(result.timedOut, false);
+      assert.equal(result.events.find(event => event.type === 'failed')?.error.code, 'turn-timeout');
+    }
+  });
+
+  test(`CLI ${followChain ? 'chain' : 'raw'} wait honors an explicit deadline independent of the turn tier`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-01T00:00:00Z') });
+    const f = await fixture(t, 'codex-cli', { running: true });
+    f.record.task.turnTimeoutMs = 0;
+    assert.equal(f.store.save(f.record), true);
+    const waiting = watchCliWait(t, f, { followChain, timeoutSeconds: 0.5 });
+    await flushWait();
+    t.mock.timers.tick(499);
+    await flushWait();
+    assert.equal(waiting.result, undefined);
+    t.mock.timers.tick(1);
+    const result = await waiting.pending;
+    assert.equal(result.timedOut, true);
+    assert.deepEqual(result.events, []);
+    assert.equal(f.store.get(f.record.agentId).state, 'running');
   });
 }
 
@@ -373,15 +403,142 @@ test('a task-key wait reads the failure of its original round after the member r
   }
 });
 
-test('CLI default deadline uses the maximum active turn and honors zero without timer overflow', () => {
-  const startedAt = Date.now();
-  const make = timeoutMs => ({ state: 'running', task: { turnTimeoutMs: timeoutMs } });
-  const veryLong = (2 ** 31) * 3;
-  assert.ok(cliWaitDeadline([make(1000), make(veryLong)], startedAt) >= startedAt + veryLong);
-  assert.equal(cliWaitDeadline([make(1000), make(0)], startedAt), Infinity);
-  assert.ok(Number.isFinite(cliWaitDeadline([make(1000), { ...make(0), state: 'failed' }], startedAt)));
-  assert.ok(cliWaitDeadline([{ ...make(1), task: { turnTimeoutMs: 1, dispatches: [{ timeoutMs: 0 }] } }],
-    startedAt) === Infinity);
+test('CLI wait has no implicit deadline and honors zero and explicit deadlines beyond the timer range', { timeout: 15000 }, async t => {
+  const workspace = await mkdtemp(path.join(tmpdir(), 'fa-cli-clock-'));
+  const roster = path.join(workspace, 'state', 'roster.sqlite');
+  const configFile = path.join(workspace, 'config.json');
+  const store = new RosterStore(roster);
+  const children = [];
+  t.after(async () => {
+    for (const { child, closed } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+    }
+    store.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await writeFile(configFile, JSON.stringify({ workspace,
+    antigravityColdStartMonitor: false, idleSessionCleanup: false }));
+  const conversationId = 'cli-clock-fixture';
+  const ownerId = ownerIdForSource('antigravity', conversationId);
+  store.saveOwner({ ownerId, source: 'antigravity', conversationId, workspace });
+  const start = Date.parse('2026-11-01T00:00:00Z');
+  const startedAt = new Date(start).toISOString();
+  const [finite, unlimited] = [['finite', 'low', 1000], ['unlimited', 'max', 0]].map(([name, timeout, timeoutMs]) => {
+    const agentId = 'agent-' + name, taskId = 'task-' + name, requestId = 'request-' + name;
+    store.insert({ agentId, ownerId, name, sessionId: 'session-' + name, workspace, target: 'agy-cli',
+      created: true, lifetime: 'persistent', state: 'running',
+      task: { taskId, requestId, state: 'running', startedAt, timeout, turnTimeoutMs: timeoutMs,
+        dispatches: [{ requestId, kind: 'task', state: 'running', accepted: true, admittedAt: startedAt, timeoutMs }],
+        reports: [], answers: [] } });
+    return { agentId, taskId, requestId, key: store.saveTaskKey(ownerId, agentId, requestId, taskId) };
+  });
+
+  // Drive only the CLI process clock. The wait and its WAL notifications use the real roster.
+  const source = `
+    import { mock } from 'node:test';
+    import { RosterStore } from ${JSON.stringify(new URL('../src/roster-store.mjs', import.meta.url).href)};
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: ${start} });
+    const schedule = globalThis.setTimeout;
+    const dataVersion = RosterStore.prototype.dataVersion;
+    const delays = [];
+    const report = () => process.send(delays.splice(0));
+    RosterStore.prototype.dataVersion = function () {
+      RosterStore.prototype.dataVersion = dataVersion;
+      globalThis.setTimeout = (callback, delay, ...args) => {
+        delays.push(delay);
+        return schedule(callback, delay, ...args);
+      };
+      setImmediate(report);
+      return dataVersion.call(this);
+    };
+    process.on('message', elapsed => {
+      mock.timers.tick(elapsed);
+      setImmediate(report);
+    });
+    process.channel.unref();
+  `;
+  const preload = 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC)$/i.test(key)));
+  function startWait(barrier, ...timeout) {
+    const child = fork(fileURLToPath(new URL('../src/cli.mjs', import.meta.url)), [
+      'wait', '--config', configFile, '--conv', conversationId, '--task-keys', [finite.key, unlimited.key].join(','),
+      '--barrier', barrier, '--raw', ...timeout,
+    ], { execArgv: ['--import', preload], silent: true, windowsHide: true,
+      env: { ...env, HOME: workspace, USERPROFILE: workspace, APPDATA: workspace, LOCALAPPDATA: workspace,
+        TEMP: workspace, TMP: workspace, TMPDIR: workspace, CODEX_HOME: path.join(workspace, '.codex'),
+        FUTUREAIDE_ROSTER_PATH: roster, FUTUREAIDE_TEST_ADMISSION_BASE: path.join(workspace, 'admission') } });
+    const closed = once(child, 'close');
+    children.push({ child, closed });
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', text => { stdout += text; });
+    child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
+    const result = closed.then(([code, signal]) => {
+      assert.equal(signal, null, stderr);
+      assert.equal(code, 0, stderr);
+      assert.doesNotMatch(stderr, /TimeoutOverflowWarning/);
+      return JSON.parse(stdout);
+    });
+    result.catch(() => {});
+    const scheduled = () => Promise.race([
+      once(child, 'message').then(([delays]) => delays),
+      result.then(() => assert.fail('CLI exited before it acknowledged the clock')),
+    ]);
+    return { child, scheduled, result, advance(elapsed) {
+      const next = scheduled();
+      child.send(elapsed);
+      return next;
+    } };
+  }
+
+  const zero = startWait('all', '--timeout', '0');
+  assert.deepEqual(await zero.scheduled(), []);
+  const snapshot = await zero.result;
+  assert.equal(snapshot.timedOut, true);
+  assert.deepEqual(snapshot.events, []);
+  assert.deepEqual(snapshot.items.map(item => item.name).sort(), ['finite', 'unlimited']);
+
+  const maximumTimer = 2 ** 31 - 1;
+  const seconds = Math.ceil((maximumTimer + 5000) / 1000);
+  const remainder = seconds * 1000 - maximumTimer;
+  const explicit = startWait('all', '--timeout', String(seconds));
+  assert.deepEqual(await explicit.scheduled(), [maximumTimer]);
+  assert.deepEqual(await explicit.advance(60_000), []);
+  assert.deepEqual(await explicit.advance(maximumTimer - 60_000), [remainder]);
+  assert.deepEqual(await explicit.advance(remainder - 1), []);
+  explicit.child.send(1);
+  const expired = await explicit.result;
+  assert.equal(expired.timedOut, true);
+  assert.deepEqual(expired.events, []);
+
+  const mixed = startWait('any');
+  assert.deepEqual(await mixed.scheduled(), []);
+  assert.deepEqual(await mixed.advance(60_000), []);
+  const idle = store.get(unlimited.agentId);
+  idle.state = idle.task.state = idle.task.dispatches[0].state = 'completed';
+  assert.equal(store.save(idle), true);
+  const mixedResult = await mixed.result;
+  assert.equal(mixedResult.timedOut, false);
+  assert.ok(mixedResult.events.some(event => event.type === 'completed' && event.taskKey === unlimited.key));
+  const open = startWait('all');
+  assert.deepEqual(await open.scheduled(), []);
+  assert.deepEqual(await open.advance(60_000), []);
+  const message = 'Final from the original request.';
+  const { submissionId } = store.submitParentMessage(finite.agentId, { kind: 'report', final: true, message });
+  const completed = store.get(finite.agentId);
+  completed.state = 'delivery_pending';
+  completed.task.state = completed.task.dispatches[0].state = 'completed';
+  assert.equal(store.save(completed), true);
+  const delivered = await open.result;
+  assert.equal(delivered.timedOut, false);
+  const final = delivered.events.find(event => event.type === 'final');
+  assert.equal(final?.taskKey, finite.key);
+  assert.equal(final?.submissionId, submissionId);
+  assert.equal(final?.message, message);
+  assert.equal(store.resolveTaskKey(ownerId, finite.key).requestId, finite.requestId);
+  assert.equal(store.storedReportBody(ownerId, finite.key, submissionId, { readOnly: true }).body, message);
+  t.diagnostic(`Explicit ${seconds * 1000} ms armed ${maximumTimer} + ${remainder} ms; zero and default armed no deadline.`);
 });
 
 for (const [target, run] of [['codex', runCodexTurn], ['claude', runClaudeTurn], ['agy', runAgyTurn]]) {
@@ -393,7 +550,7 @@ for (const [target, run] of [['codex', runCodexTurn], ['claude', runClaudeTurn],
       await mkdir(directory);
       await writeFile(path.join(directory, 'turn.json'), JSON.stringify({
         requestId: 'req', sessionId: 'session', workspace: directory, command: 'fixture', args: ['fixture'],
-        timeoutMs, prompt: 'fixture',
+        timeoutMs, prompt: 'fixture', routeConfig: { cliRoutes: { [`${target}-cli`]: 'direct' } },
       }));
       await writeFile(path.join(directory, 'prompt.txt'), 'fixture');
       let processKills = 0;

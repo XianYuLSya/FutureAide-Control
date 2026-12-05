@@ -168,7 +168,7 @@ async function team(t, { source = 'claude-desktop', beforeSend, withLead = true 
     const record = named(name);
     return store.submissionsInOrder(record.agentId, taskId ?? record.task.taskId).find(item => item.id === submissionId);
   };
-  /** How the root's `futureaide-wait -c <session>` waits: its own pull owner, no member selected. */
+  /** How the root's `fac-wait -c <session>` waits: its own pull owner, no member selected. */
   const rootWait = (options = {}) => service.wait({ timeoutSeconds: 0, allowExtendedTimeout: true, barrier: 'all', ...options },
     root, rootOwnerId);
   const noticesAbout = name => session.sent.filter(item => item.text.includes(`「${name}」`));
@@ -184,7 +184,7 @@ async function team(t, { source = 'claude-desktop', beforeSend, withLead = true 
     row, rootWait, noticesAbout, submit };
 }
 
-async function builder(f, name = '后端1', caller = f.managed('组长')) {
+async function builder(f, name = '\u540e\u7aef1', caller = f.managed('组长')) {
   const result = await f.service.run({ name, target: 'codex-cli', lifetime: 'persistent', message: '实现接口' }, caller);
   await f.service.poll(f.named(name).agentId);
   return result;
@@ -226,7 +226,7 @@ function beforeWrite(t, f, edit, ready = () => true) {
 }
 
 function reparentAtWrite(t, f) {
-  const childId = f.named('后端1').agentId;
+  const childId = f.named('\u540e\u7aef1').agentId;
   const leadId = f.named('组长').agentId;
   return beforeWrite(t, f, peer => {
     const child = peer.get(childId);
@@ -237,10 +237,10 @@ function reparentAtWrite(t, f) {
 
 test('reserving a notice preserves a reparent committed by the other roster connection', async t => {
   const f = await team(t);
-  await builder(f, '后端1', f.root);
-  const child = f.named('后端1');
+  await builder(f, '\u540e\u7aef1', f.root);
+  const child = f.named('\u540e\u7aef1');
   const parent = f.named('组长');
-  const question = f.submit('后端1', { kind: 'ask', message: '由新上级确认。' });
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '由新上级确认。' });
   let checkedRoute = false;
   const waitHeld = f.store.waitHeld.bind(f.store);
   t.mock.method(f.store, 'waitHeld', (agentId, ...args) => {
@@ -252,20 +252,20 @@ test('reserving a notice preserves a reparent committed by the other roster conn
   }, () => checkedRoute);
   await f.service.handleCliSubmission({ agentId: child.agentId });
   changed();
-  const parentAfterReservation = f.named('后端1').parentAgentId;
-  await f.settle('后端1');
+  const parentAfterReservation = f.named('\u540e\u7aef1').parentAgentId;
+  await f.settle('\u540e\u7aef1');
   const picked = await f.service.wait({ timeoutSeconds: 0 }, f.managed('组长'));
   assert.equal(parentAfterReservation, parent.agentId);
-  assert.equal(f.named('后端1').parentAgentId, parent.agentId);
-  assert.equal(f.noticesAbout('后端1').length, 0);
+  assert.equal(f.named('\u540e\u7aef1').parentAgentId, parent.agentId);
+  assert.equal(f.noticesAbout('\u540e\u7aef1').length, 0);
   assert.equal(picked.events.find(event => event.type === 'question')?.message, '由新上级确认。');
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');
 });
 
 test('a naked wait keeps an active original round pending after it changes readers', async t => {
   const f = await team(t, { withLead: false });
-  await builder(f, '后端1', f.root);
-  const child = f.named('后端1');
+  await builder(f, '\u540e\u7aef1', f.root);
+  const child = f.named('\u540e\u7aef1');
   const waiting = f.rootWait({ timeoutSeconds: 2 });
   await until(() => f.store.waitHeld(child.agentId, child.task.taskId));
   await f.addLead();
@@ -276,7 +276,7 @@ test('a naked wait keeps an active original round pending after it changes reade
   } finally { peer.close(); }
   f.service.notifyWait();
   const view = await waiting;
-  assert.equal(f.named('后端1').task.state, 'running');
+  assert.equal(f.named('\u540e\u7aef1').task.state, 'running');
   assert.deepEqual(view.events, []);
   assert.deepEqual(view.items, []);
   assert.equal(view.timedOut, true);
@@ -321,8 +321,8 @@ test('a managed wait leaves failed and cancelled questions for one session push'
   for (const [state, raw, changesAtClaim] of [['failed', true, false], ['cancelled', true, false], ['failed', false, true]]) {
     const f = await team(t);
     const member = await builder(f);
-    const childId = f.named('后端1').agentId;
-    const question = f.submit('后端1', { kind: 'ask', message: '轮次终结后送给会话。' });
+    const childId = f.named('\u540e\u7aef1').agentId;
+    const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '轮次终结后送给会话。' });
     const endRound = store => {
       const record = store.get(childId);
       record.state = record.task.state = state;
@@ -334,11 +334,11 @@ test('a managed wait leaves failed and cancelled questions for one session push'
     if (!changed) endRound(f.store);
     const view = await f.service.wait({ taskKeys: [member.taskKey], timeoutSeconds: 0, raw }, f.managed('组长'));
     changed?.();
-    const beforePush = f.row('后端1', question.submissionId).delivery.state;
-    await f.settle('后端1', 4);
+    const beforePush = f.row('\u540e\u7aef1', question.submissionId).delivery.state;
+    await f.settle('\u540e\u7aef1', 4);
     outcomes.push({ beforePush, questions: view.events.filter(event => event.type === 'question').length,
-      pushes: f.noticesAbout('后端1').filter(notice => notice.text.includes('旧轮次提问')).length,
-      afterPush: f.row('后端1', question.submissionId).delivery.state });
+      pushes: f.noticesAbout('\u540e\u7aef1').filter(notice => notice.text.includes('旧轮次提问')).length,
+      afterPush: f.row('\u540e\u7aef1', question.submissionId).delivery.state });
   }
   assert.deepEqual(outcomes, Array.from({ length: 3 }, () => ({
     beforePush: 'pending', questions: 0, pushes: 1, afterPush: 'delivered',
@@ -347,23 +347,23 @@ test('a managed wait leaves failed and cancelled questions for one session push'
 
 test('an Antigravity session claims a question left by its failed direct member', async t => {
   const f = await team(t, { source: 'antigravity', withLead: false });
-  const member = await builder(f, '后端1', f.root);
+  const member = await builder(f, '\u540e\u7aef1', f.root);
   const message = '轮次失败前留下的问题。';
-  const ask = await f.callback('后端1', { kind: 'ask', message });
-  failMember(f, '后端1');
-  await f.settle('后端1');
-  assert.equal(f.row('后端1', ask.submissionId).delivery.state, 'pull_ready');
+  const ask = await f.callback('\u540e\u7aef1', { kind: 'ask', message });
+  failMember(f, '\u540e\u7aef1');
+  await f.settle('\u540e\u7aef1');
+  assert.equal(f.row('\u540e\u7aef1', ask.submissionId).delivery.state, 'pull_ready');
 
   const view = await f.rootWait({ taskKeys: [member.taskKey], raw: true });
   assert.deepEqual(view.events.filter(event => event.type === 'question').map(event => event.message), [message]);
-  assert.equal(f.row('后端1', ask.submissionId).delivery.state, 'delivered');
-  assert.deepEqual(f.noticesAbout('后端1'), []);
+  assert.equal(f.row('\u540e\u7aef1', ask.submissionId).delivery.state, 'delivered');
+  assert.deepEqual(f.noticesAbout('\u540e\u7aef1'), []);
 });
 
 test('a raw input-boundary key leaves its new final available for a session push', async t => {
   const f = await team(t);
-  const otherKey = await builder(f, '后端1', f.root);
-  const other = f.named('后端1');
+  const otherKey = await builder(f, '\u540e\u7aef1', f.root);
+  const other = f.named('\u540e\u7aef1');
   const lead = f.named('组长');
   const older = await f.callback('组长', { kind: 'report', message: '输入边界之前的报告。' });
   await f.settle('组长');
@@ -386,23 +386,23 @@ test('a raw input-boundary key leaves its new final available for a session push
 
 test('a naked wait recomputes its barrier when a question changes readers at claim time', async t => {
   const f = await team(t, { source: 'antigravity' });
-  await builder(f, '后端1', f.root);
-  f.submit('后端1', { kind: 'ask', message: '现在由直属上级确认。' });
+  await builder(f, '\u540e\u7aef1', f.root);
+  f.submit('\u540e\u7aef1', { kind: 'ask', message: '现在由直属上级确认。' });
   const changed = reparentAtWrite(t, f);
   const waited = await f.rootWait({ timeoutSeconds: 0.35 });
   changed();
   assert.deepEqual(waited.events, []);
-  assert.equal(waited.items.some(item => item.name === '后端1'), false);
+  assert.equal(waited.items.some(item => item.name === '\u540e\u7aef1'), false);
   assert.equal(waited.timedOut, true);
   assert.equal(waited.reason, 'timeout');
 });
 
 test('a claim-time reader change removes all aliases of the same task snapshot', async t => {
   const f = await team(t, { source: 'antigravity' });
-  const child = await builder(f, '后端1', f.root);
+  const child = await builder(f, '\u540e\u7aef1', f.root);
   const message = '两个任务键对应同一个问题。';
-  const question = f.submit('后端1', { kind: 'ask', message });
-  const record = changeMember(f, '后端1', record => {
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message });
+  const record = changeMember(f, '\u540e\u7aef1', record => {
     record.observation = { ...record.observation, questions: [
       { id: submissionRef(question.submissionId), state: 'pending', message },
     ] };
@@ -413,7 +413,7 @@ test('a claim-time reader change removes all aliases of the same task snapshot',
   changed();
   assert.deepEqual(waited.events, []);
   assert.deepEqual(waited.items, []);
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pending');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pending');
 });
 
 test('a task-key wait does not echo a final read back during that wait', async t => {
@@ -446,8 +446,8 @@ test('a restored managed reader does not echo a question pushed during its wait'
   const f = await team(t, { beforeSend: () => { entered.resolve(); return release.promise; } });
   await builder(f);
   changeMember(f, '组长', record => { record.task.dispatches.at(-1).state = 'completed'; });
-  const question = f.submit('后端1', { kind: 'ask', message: '根会话已收到的问题。' });
-  const sending = f.service.handleCliSubmission({ agentId: f.named('后端1').agentId });
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '根会话已收到的问题。' });
+  const sending = f.service.handleCliSubmission({ agentId: f.named('\u540e\u7aef1').agentId });
   try {
     await Promise.race([entered.promise, sending.then(() => assert.fail('Question push did not start.'))]);
     changeMember(f, '组长', record => { record.task.dispatches.at(-1).state = 'running'; });
@@ -455,9 +455,9 @@ test('a restored managed reader does not echo a question pushed during its wait'
     await new Promise(resolve => setTimeout(resolve, 30));
     release.resolve();
     await sending;
-    await f.settle('后端1');
-    assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered');
-    assert.equal(f.noticesAbout('后端1').length, 1);
+    await f.settle('\u540e\u7aef1');
+    assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');
+    assert.equal(f.noticesAbout('\u540e\u7aef1').length, 1);
     const view = await waiting;
     assert.deepEqual(view.events, []);
     assert.deepEqual(view.items.flatMap(item => item.questions), []);
@@ -503,9 +503,9 @@ test('the claim lock excludes a current push timestamp before its receipt is vis
 test('the monitor reserves sending only after checking the parent dispatch under its write lock', async t => {
   const f = await team(t);
   await builder(f);
-  const child = f.named('后端1');
+  const child = f.named('\u540e\u7aef1');
   const lead = changeMember(f, '组长', record => { record.task.dispatches.at(-1).state = 'completed'; });
-  const question = f.submit('后端1', { kind: 'ask', message: '派发恢复后由直属上级读取。' });
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '派发恢复后由直属上级读取。' });
   let routing = false;
   const waitHeld = f.store.waitHeld.bind(f.store);
   t.mock.method(f.store, 'waitHeld', (agentId, ...args) => {
@@ -518,22 +518,22 @@ test('the monitor reserves sending only after checking the parent dispatch under
     assert.ok(peer.save(record));
   }, () => routing);
   await f.service.handleCliSubmission({ agentId: child.agentId });
-  await f.settle('后端1');
+  await f.settle('\u540e\u7aef1');
   changed();
-  assert.deepEqual(f.noticesAbout('后端1'), []);
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pull_ready');
+  assert.deepEqual(f.noticesAbout('\u540e\u7aef1'), []);
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pull_ready');
 });
 
 test('a legacy ENOENT notice is rerouted after its unwritten status is recovered', async t => {
   const f = await team(t);
   await builder(f);
-  const question = f.submit('后端1', { kind: 'ask', message: '旧发送在写入前失败。' });
-  const row = f.row('后端1', question.submissionId);
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '旧发送在写入前失败。' });
+  const row = f.row('\u540e\u7aef1', question.submissionId);
   assert.ok(f.store.saveSubmissionDelivery(row.id, { ...row.delivery, state: 'unknown',
     attemptedAt: new Date(Date.now() - 1000).toISOString(), error: { code: 'ENOENT' } }, { expected: row.deliveryVersion }));
-  await f.settle('后端1');
-  assert.deepEqual(f.noticesAbout('后端1'), []);
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pull_ready');
+  await f.settle('\u540e\u7aef1');
+  assert.deepEqual(f.noticesAbout('\u540e\u7aef1'), []);
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pull_ready');
 });
 
 test('a cross-owner child remains visible to its team and claimable by its actual owner', async t => {
@@ -543,15 +543,15 @@ test('a cross-owner child remains visible to its team and claimable by its actua
   const ownerId = ownerIdForSource('antigravity', conversationId);
   const caller = { source: 'antigravity', conversationId, workspace: f.dir };
   f.store.saveOwner({ ...caller, ownerId });
-  f.store.transferAgentsToOwner([f.named('后端1').agentId], ownerId);
-  const question = f.submit('后端1', { kind: 'ask', message: '实际所属会话签收。' });
+  f.store.transferAgentsToOwner([f.named('\u540e\u7aef1').agentId], ownerId);
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '实际所属会话签收。' });
   const projected = await f.rootWait({ taskKeys: [child.taskKey] });
   assert.ok(projected.events.some(event => event.type === 'question' && event.message === '实际所属会话签收。'));
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pending');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pending');
   const claimed = await f.service.wait({ taskKeys: [child.taskKey], timeoutSeconds: 0 },
     { contract: '2.6', [TRUSTED_CALLER]: caller }, ownerId);
   assert.ok(claimed.events.some(event => event.type === 'question'));
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');
 });
 
 for (const moved of ['owner', 'task']) {
@@ -579,12 +579,12 @@ for (const moved of ['owner', 'task']) {
 test('a queued question escalates to the session when its own round fails', async t => {
   const f = await team(t);
   await builder(f);
-  const question = await f.callback('后端1', { kind: 'ask', message: '旧轮次也保留原问题。' });
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pull_ready');
-  failMember(f, '后端1');
-  await f.settle('后端1');
-  assert.ok(f.noticesAbout('后端1').some(item => item.text.includes('旧轮次提问')));
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered');
+  const question = await f.callback('\u540e\u7aef1', { kind: 'ask', message: '旧轮次也保留原问题。' });
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pull_ready');
+  failMember(f, '\u540e\u7aef1');
+  await f.settle('\u540e\u7aef1');
+  assert.ok(f.noticesAbout('\u540e\u7aef1').some(item => item.text.includes('旧轮次提问')));
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');
 });
 
 test('a session wait leaves in-flight pushes to read-back and a fresh wait sees the unanswered question', async t => {
@@ -631,10 +631,10 @@ test('an ended native dispatch stops reading while its member still runs', async
     record.task.dispatches.push({ kind: 'reminder', reminder: true, state: 'running', requestId: randomUUID() });
     record.observation = { ...record.observation, running: false };
   });
-  const question = await f.callback('后端1', { kind: 'ask', message: '原生回合已结束，下一步？' });
-  await f.settle('后端1');
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered');
-  assert.equal(f.noticesAbout('后端1').length, 1);
+  const question = await f.callback('\u540e\u7aef1', { kind: 'ask', message: '原生回合已结束，下一步？' });
+  await f.settle('\u540e\u7aef1');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');
+  assert.equal(f.noticesAbout('\u540e\u7aef1').length, 1);
 });
 
 test('a settled final submission without a task mirror ends the parent readership', async t => {
@@ -645,10 +645,10 @@ test('a settled final submission without a task mirror ends the parent readershi
   const lead = f.named('组长');
   assert.equal(f.store.hasFinalNotice(lead.agentId, lead.task.taskId), false);
   assert.equal(lead.task.reports.some(report => report.final), false);
-  const question = await f.callback('后端1', { kind: 'ask', message: '直属上级已交付。' });
-  await f.settle('后端1');
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered');
-  assert.equal(f.noticesAbout('后端1').length, 1);
+  const question = await f.callback('\u540e\u7aef1', { kind: 'ask', message: '直属上级已交付。' });
+  await f.settle('\u540e\u7aef1');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');
+  assert.equal(f.noticesAbout('\u540e\u7aef1').length, 1);
 });
 
 test('a managed wait started before its own final cannot claim a later member question', async t => {
@@ -657,22 +657,22 @@ test('a managed wait started before its own final cannot claim a later member qu
   const waiting = f.service.wait({ timeoutSeconds: 2 }, f.managed('组长'));
   await new Promise(resolve => setTimeout(resolve, 30));
   f.submit('组长', { kind: 'report', final: true, message: '已交付。' });
-  const question = f.submit('后端1', { kind: 'ask', message: '接下来由谁确认？' });
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '接下来由谁确认？' });
   f.service.notifyWait();
   const view = await waiting;
   assert.deepEqual(view.events, []);
   assert.deepEqual(view.items, []);
-  assert.equal(f.row('后端1', question.submissionId).delivery?.state ?? 'pending', 'pending');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery?.state ?? 'pending', 'pending');
   assert.deepEqual((await f.rootWait()).events.filter(event => event.type === 'question').map(event => event.message), ['接下来由谁确认？']);
 });
 
 for (const raw of [false, true]) {
   test('a session wait rechecks reparenting under its claim lock ' + (raw ? '(raw 2.6 keys)' : '(compact 2.6)'), async t => {
     const f = await team(t, { source: 'antigravity' });
-    const child = await builder(f, '后端1', f.root);
+    const child = await builder(f, '\u540e\u7aef1', f.root);
     const message = '改挂期间的问题。';
-    const question = f.submit('后端1', { kind: 'ask', message });
-    changeMember(f, '后端1', record => {
+    const question = f.submit('\u540e\u7aef1', { kind: 'ask', message });
+    changeMember(f, '\u540e\u7aef1', record => {
       record.observation = { ...record.observation, questions: [
         { id: submissionRef(question.submissionId), state: 'pending', message },
       ] };
@@ -682,7 +682,7 @@ for (const raw of [false, true]) {
     t.mock.method(f.store.db, 'exec', sql => {
       if (sql === 'BEGIN IMMEDIATE' && !reparented) {
         reparented = true;
-        changeMember(f, '后端1', record => { record.parentAgentId = f.named('组长').agentId; });
+        changeMember(f, '\u540e\u7aef1', record => { record.parentAgentId = f.named('组长').agentId; });
       }
       return exec(sql);
     });
@@ -690,8 +690,8 @@ for (const raw of [false, true]) {
     assert.ok(reparented);
     assert.deepEqual(view.events, []);
     assert.deepEqual(view.items, []);
-    assert.equal(f.row('后端1', question.submissionId).delivery?.state ?? 'pending', 'pending');
-    changeMember(f, '后端1', record => { delete record.parentAgentId; });
+    assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery?.state ?? 'pending', 'pending');
+    changeMember(f, '\u540e\u7aef1', record => { delete record.parentAgentId; });
     const resumed = await f.rootWait({ taskKeys: [child.taskKey], raw, after: view.nextCursor });
     assert.ok(resumed.events.some(event => event.type === 'question' && event.message === message));
   });
@@ -700,18 +700,18 @@ for (const raw of [false, true]) {
 test('only the live parent claims a descendant failure', async t => {
   const f = await team(t, { source: 'antigravity' });
   await builder(f);
-  const failed = failMember(f, '后端1');
+  const failed = failMember(f, '\u540e\u7aef1');
   const rootView = await f.service.wait({ timeoutSeconds: 0 }, f.root);
   assert.deepEqual(rootView.events, []);
   assert.equal(f.store.waitFailureClaimed(failed), false);
   const leadView = await f.service.wait({ timeoutSeconds: 0 }, f.managed('组长'));
-  assert.deepEqual(leadView.events.map(event => [event.name, event.type]), [['后端1', 'failed']]);
+  assert.deepEqual(leadView.events.map(event => [event.name, event.type]), [['\u540e\u7aef1', 'failed']]);
   assert.ok(f.store.waitFailureClaimed(failed));
 
-  await builder(f, '后端2');
-  const second = failMember(f, '后端2');
+  await builder(f, '\u540e\u7aef2');
+  const second = failMember(f, '\u540e\u7aef2');
   const leadFirst = await f.service.wait({ timeoutSeconds: 0 }, f.managed('组长'));
-  assert.deepEqual(leadFirst.events.map(event => [event.name, event.type]), [['后端2', 'failed']]);
+  assert.deepEqual(leadFirst.events.map(event => [event.name, event.type]), [['\u540e\u7aef2', 'failed']]);
   assert.ok(f.store.waitFailureClaimed(second));
   assert.deepEqual((await f.service.wait({ timeoutSeconds: 0 }, f.root)).events, []);
 });
@@ -744,7 +744,7 @@ test('a progress-only exit wakes only the direct parent and settles its failure 
 test('an explicit parent wait settles a timeout notice for the next persistent turn', async t => {
   const f = await team(t, { source: 'antigravity' });
   const member = await builder(f);
-  const record = f.named('后端1');
+  const record = f.named('\u540e\u7aef1');
   f.cli.running.set(record.agentId, false);
   const failed = f.store.get(record.agentId);
   const dispatch = failed.task.dispatches.at(-1);
@@ -755,7 +755,7 @@ test('an explicit parent wait settles a timeout notice for the next persistent t
   const result = await f.service.wait({ taskKeys: [member.taskKey], raw: true, timeoutSeconds: 0 }, f.managed('组长'));
   const event = result.events.find(event => event.type === 'failed');
   assert.equal(event.error.code, 'turn-timeout');
-  assert.match(event.error.action, /Increase the timeout.*Resume/);
+  assert.equal(event.error.action, 'Resume the member to retry.');
   assert.equal(f.named(record.name).task.reports.find(report => report.failure).delivery.state, 'delivered');
 });
 
@@ -766,38 +766,38 @@ test('a naked wait retains its original members and wakes after a live reader fa
   const lead = f.named('组长');
   await until(() => f.store.waitHeld(lead.agentId, lead.task.taskId));
   failMember(f, '组长');
-  f.submit('后端1', { kind: 'ask', message: '组长失败后的问题。' });
+  f.submit('\u540e\u7aef1', { kind: 'ask', message: '组长失败后的问题。' });
   f.service.notifyWait();
   const view = await waiting;
   assert.deepEqual(new Set(view.events.map(event => event.name + ':' + event.type)),
-    new Set(['组长:failed', '后端1:question']));
+    new Set(['组长:failed', '\u540e\u7aef1:question']));
 });
 
 test('a resumed naked cursor hides events and snapshot questions after reparenting', async t => {
   const f = await team(t);
-  await builder(f, '后端1', f.root);
+  await builder(f, '\u540e\u7aef1', f.root);
   const first = await f.rootWait({ raw: true });
-  changeMember(f, '后端1', record => { record.parentAgentId = f.named('组长').agentId; });
-  await f.callback('后端1', { kind: 'ask', message: '现在只给直属上级看。' });
-  await f.settle('后端1');
+  changeMember(f, '\u540e\u7aef1', record => { record.parentAgentId = f.named('组长').agentId; });
+  await f.callback('\u540e\u7aef1', { kind: 'ask', message: '现在只给直属上级看。' });
+  await f.settle('\u540e\u7aef1');
   const resumed = await f.rootWait({ raw: true, after: first.nextCursor });
   assert.deepEqual(resumed.events, []);
-  assert.equal(resumed.items.some(item => item.name === '后端1'), false);
+  assert.equal(resumed.items.some(item => item.name === '\u540e\u7aef1'), false);
 });
 
 test('an old-round question bypasses both the current parent and an old hold', async t => {
   const f = await team(t);
   await builder(f);
-  const old = f.named('后端1');
+  const old = f.named('\u540e\u7aef1');
   f.store.holdWaitRounds('old-round', [{ agentId: old.agentId, taskId: old.task.taskId }], 2000);
-  const question = f.submit('后端1', { kind: 'ask', message: '上一轮的问题。' });
-  changeMember(f, '后端1', record => {
+  const question = f.submit('\u540e\u7aef1', { kind: 'ask', message: '上一轮的问题。' });
+  changeMember(f, '\u540e\u7aef1', record => {
     const requestId = randomUUID();
     record.task = { ...record.task, taskId: randomUUID(), requestId, dispatches: [{ requestId, kind: 'task', state: 'running', accepted: true }] };
   });
-  await f.settle('后端1');
-  assert.equal(f.row('后端1', question.submissionId, old.task.taskId).delivery.state, 'delivered');
-  assert.match(f.noticesAbout('后端1')[0].text, /旧轮次提问/);
+  await f.settle('\u540e\u7aef1');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId, old.task.taskId).delivery.state, 'delivered');
+  assert.match(f.noticesAbout('\u540e\u7aef1')[0].text, /旧轮次提问/);
 });
 
 test('a confirmed unwritten attempt can move to the direct parent or an active hold', async t => {
@@ -806,7 +806,7 @@ test('a confirmed unwritten attempt can move to the direct parent or an active h
   const wait = 'session-wait';
   const lead = f.named('组长');
   f.store.holdWaitRounds(wait, [{ agentId: lead.agentId, taskId: lead.task.taskId }], 2000);
-  for (const name of ['后端1', '组长']) {
+  for (const name of ['\u540e\u7aef1', '组长']) {
     const question = f.submit(name, { kind: 'ask', message: '上次写入被拒。' });
     const row = f.row(name, question.submissionId);
     assert.ok(f.store.saveSubmissionDelivery(row.id, { state: 'pending', createdAt: row.created,
@@ -854,39 +854,39 @@ test('hold renewal restores a swept row with its original registration time', as
 
 test('a builder’s question and final reach only its lead, never the root session', async t => {
   const f = await team(t);
-  const asks = await f.service.run({ name: '后端1', target: 'codex-cli', lifetime: 'once', message: '查接口' }, f.managed('组长'));
-  const done = await f.service.run({ name: '后端2', target: 'codex-cli', lifetime: 'once', message: '写实现' }, f.managed('组长'));
-  for (const name of ['后端1', '后端2']) {
+  const asks = await f.service.run({ name: '\u540e\u7aef1', target: 'codex-cli', lifetime: 'once', message: '查接口' }, f.managed('组长'));
+  const done = await f.service.run({ name: '\u540e\u7aef2', target: 'codex-cli', lifetime: 'once', message: '写实现' }, f.managed('组长'));
+  for (const name of ['\u540e\u7aef1', '\u540e\u7aef2']) {
     assert.equal(f.named(name).parentAgentId, f.named('组长').agentId, 'the lead is each builder’s direct parent');
     assert.equal(f.named(name).ownerId, f.rootOwnerId, 'and the builder still belongs to the root team');
     await f.service.poll(f.named(name).agentId);
   }
 
-  const question = await f.callback('后端1', { kind: 'ask', message: '接口超时用 3s 还是 10s？' });
-  f.cli.running.set(f.named('后端2').agentId, false);
-  const final = await f.callback('后端2', { kind: 'report', final: true, message: '实现完成，自测通过。' });
-  await f.settle('后端1');
-  await f.settle('后端2');
+  const question = await f.callback('\u540e\u7aef1', { kind: 'ask', message: '接口超时用 3s 还是 10s？' });
+  f.cli.running.set(f.named('\u540e\u7aef2').agentId, false);
+  const final = await f.callback('\u540e\u7aef2', { kind: 'report', final: true, message: '实现完成，自测通过。' });
+  await f.settle('\u540e\u7aef1');
+  await f.settle('\u540e\u7aef2');
 
-  assert.deepEqual(f.noticesAbout('后端1'), [], 'the root session never receives the builder’s question');
-  assert.deepEqual(f.noticesAbout('后端2'), [], 'the root session never receives the builder’s final report');
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pull_ready', 'the question waits for the lead');
-  assert.equal(f.row('后端2', final.submissionId).delivery.state, 'pull_ready', 'the final waits for the lead');
+  assert.deepEqual(f.noticesAbout('\u540e\u7aef1'), [], 'the root session never receives the builder’s question');
+  assert.deepEqual(f.noticesAbout('\u540e\u7aef2'), [], 'the root session never receives the builder’s final report');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pull_ready', 'the question waits for the lead');
+  assert.equal(f.row('\u540e\u7aef2', final.submissionId).delivery.state, 'pull_ready', 'the final waits for the lead');
 
   const rootView = await f.rootWait();
   const rootNames = new Set([...rootView.events, ...rootView.items].map(item => item.name));
-  assert.equal(rootNames.has('后端1') || rootNames.has('后端2'), false, 'the root wait is not woken by grandchildren');
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'pull_ready', 'and claims nothing of theirs');
+  assert.equal(rootNames.has('\u540e\u7aef1') || rootNames.has('\u540e\u7aef2'), false, 'the root wait is not woken by grandchildren');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'pull_ready', 'and claims nothing of theirs');
 
   const leadView = await f.service.wait({ timeoutSeconds: 0, barrier: 'all' }, f.managed('组长'));
   assert.ok(leadView.events.some(event => event.type === 'question' && event.message === '接口超时用 3s 还是 10s？'),
     'the lead’s own wait returns the builder’s question');
   assert.ok(leadView.events.some(event => event.type === 'final' && event.message === '实现完成，自测通过。'),
     'and the builder’s final report');
-  assert.equal(f.row('后端1', question.submissionId).delivery.state, 'delivered', 'the lead’s wait claims the question');
+  assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered', 'the lead’s wait claims the question');
   await f.service.flushSettlements();
-  await f.settle('后端1');
-  await f.settle('后端2');
+  await f.settle('\u540e\u7aef1');
+  await f.settle('\u540e\u7aef2');
   assert.deepEqual(f.session.sent.filter(item => /后端/.test(item.text)), [], 'nothing about a builder is pushed later');
   assert.ok(asks.taskKey && done.taskKey);
 });
@@ -957,7 +957,7 @@ test('a wait that stops listening lets go of its hold, and a hold left by a kill
   assert.equal(f.noticesAbout('组长').length, 1, 'exactly once');
 });
 
-test('the root’s own futureaide-wait process receives its lead’s question with no cross-session copy', async t => {
+test('the root’s own fac-wait process receives its lead’s question with no cross-session copy', async t => {
   const f = await team(t);
   await writeFile(f.config.configFile, JSON.stringify(f.config));
   const lead = f.named('组长');
@@ -982,27 +982,27 @@ test('the root’s own futureaide-wait process receives its lead’s question wi
 
 test('a builder escalates to the root when its lead can no longer read, and failures still escalate', async t => {
   const f = await team(t);
-  await f.service.run({ name: '后端3', target: 'codex-cli', lifetime: 'persistent', message: '长任务' }, f.managed('组长'));
-  await f.service.run({ name: '后端4', target: 'codex-cli', lifetime: 'persistent', message: '会失败' }, f.managed('组长'));
-  await f.service.poll(f.named('后端3').agentId);
-  await f.service.poll(f.named('后端4').agentId);
+  await f.service.run({ name: '\u540e\u7aef3', target: 'codex-cli', lifetime: 'persistent', message: '长任务' }, f.managed('组长'));
+  await f.service.run({ name: '\u540e\u7aef4', target: 'codex-cli', lifetime: 'persistent', message: '会失败' }, f.managed('组长'));
+  await f.service.poll(f.named('\u540e\u7aef3').agentId);
+  await f.service.poll(f.named('\u540e\u7aef4').agentId);
 
   // The lead submits its final while a builder is still running: nobody below the root
   // will read that builder any more, so its later question goes up to the root.
   f.cli.running.set(f.named('组长').agentId, false);
   await f.callback('组长', { kind: 'report', final: true, message: '组长先交付了。' });
-  const late = await f.callback('后端3', { kind: 'ask', message: '组长已交付，我还要继续吗？' });
-  await f.settle('后端3');
-  assert.equal(f.noticesAbout('后端3').length, 1, 'an orphaned builder’s question escalates to the root');
-  assert.equal(f.row('后端3', late.submissionId).delivery.state, 'delivered');
+  const late = await f.callback('\u540e\u7aef3', { kind: 'ask', message: '组长已交付，我还要继续吗？' });
+  await f.settle('\u540e\u7aef3');
+  assert.equal(f.noticesAbout('\u540e\u7aef3').length, 1, 'an orphaned builder’s question escalates to the root');
+  assert.equal(f.row('\u540e\u7aef3', late.submissionId).delivery.state, 'delivered');
 
   // A builder whose turn fails is reported to the root as before.
-  const failing = f.store.get(f.named('后端4').agentId);
+  const failing = f.store.get(f.named('\u540e\u7aef4').agentId);
   failing.task.dispatches.at(-1).state = 'failed';
   failing.task.dispatches.at(-1).failure = { code: 'QUOTA', message: 'quota exhausted' };
   f.store.save(failing);
   f.cli.running.set(failing.agentId, false);
-  await f.settle('后端4');
-  assert.equal(f.noticesAbout('后端4').filter(item => /执行失败/.test(item.text)).length, 1,
+  await f.settle('\u540e\u7aef4');
+  assert.equal(f.noticesAbout('\u540e\u7aef4').filter(item => /执行失败/.test(item.text)).length, 1,
     'a builder failure notice still reaches the root session once');
 });

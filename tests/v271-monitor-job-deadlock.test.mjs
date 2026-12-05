@@ -206,7 +206,7 @@ for (const scenario of ['ready', 'benign', 'unavailable', 'expired lease', 'stil
     const proxy = Object.fromEntries([FALLBACK_PROXY_ENV_KEY, ...new Set(Object.values(TARGET_ENV_KEYS).flat())]
       .map((key, i) => [key, key.endsWith('_PORT') ? String(21000 + i) : 'direct']));
     const applicationEnv = {
-      ...proxy, FASWITCH_HOME: path.join(root, 'FAswitch \u914d\u7f6e'),
+      ...proxy,
       AGY_CLI: cli, CLAUDE_CLI: path.join(root, 'claude-fixture'), CODEX_CLI: path.join(root, 'codex-fixture'),
       OPENAI_API_KEY: 'offline-fixture-key',
       FUTUREAIDE_CODEX_SERVICE_TIER: 'priority',
@@ -504,7 +504,7 @@ for (const scenario of ['ready', 'benign', 'unavailable', 'expired lease', 'stil
             'x-futureaide-caller': 'antigravity', authorization: 'Bearer ' + token,
             'x-antigravity-conversation-id': 'monitor-admission-fixture',
             'x-antigravity-workspace-b64': Buffer.from(workspace).toString('base64'),
-          }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'futureaide_run',
+          }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'fac_run',
             arguments: { name: 'monitor-admission', target: 'agy-cli', lifetime: 'once', message: 'Offline fixture' },
           } }) });
           assert.equal(run.status, 200);
@@ -796,7 +796,7 @@ test('exclusive expiry fences each CLI and reopens capacity under busy locks', {
       'publish-error': startAgyTurn, codex: startCodexTurn })) {
       const directory = path.join(root, name);
       const result = await start({
-        directory, config: ${JSON.stringify(config)}, workspace: root, route: { mode: 'direct' },
+        directory, config: { ...${JSON.stringify(config)}, cliRoutes: { [name === 'publish-error' ? 'agy-cli' : name + '-cli']: 'direct' } }, workspace: root,
         sessionId: ${JSON.stringify(randomUUID())}, requestId: name, message: 'Offline fixture', managedResources: true,
         cli: { command: process.execPath, prefixArgs: [${JSON.stringify(cli)}] }, timeoutMs: 2000,
       }, { workerAdmission: { root: ${JSON.stringify(options.root)}, freeMemory: () => 8 * 1024 ** 3 },

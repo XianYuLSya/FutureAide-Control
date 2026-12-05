@@ -250,7 +250,7 @@ export async function installManagedCompactSwitch({
   return { entry, configFile, agyConfig: files[1]?.filename, backupRoot, updated: updates.map(item => item.filename) };
 }
 
-/** Bind both shell entry points to the installed runtime. */
+/** Bind the primary commands and compatibility aliases to the installed runtime. */
 export async function installCliShims({
   sourceRoot = packageRoot,
   configFile = path.join(sourceRoot, '.runtime', 'config.json'),
@@ -278,7 +278,8 @@ export async function installCliShims({
   const shellConfig = Object.entries(registered).map(([key, value]) => '  export ' + key + '=' + shellQuote(value));
   const batchConfig = Object.entries(registered).map(([key, value]) => '  set "' + key + '=' + batchPath(value) + '"');
   const files = [];
-  for (const [name, prefix] of [['futureaide-wait', 'wait '], ['futureaide', '']]) {
+  for (const name of ['fac', 'fac-wait', 'futureaide', 'futureaide-wait']) {
+    const prefix = name.endsWith('-wait') ? 'wait ' : '';
     const sh = [
       '#!/usr/bin/env sh',
       'if [ -z "${FUTUREAIDE_CONFIG:-}" ]; then',
@@ -443,7 +444,7 @@ export async function installPlugin({
     installed: true, pluginId, packageRoot: sourceRoot, configFile,
     codex: { registered: true, cacheRoot, currentChatLoaded: false }, claude, antigravity, shims,
     ...(compactSwitch ? { compactSwitch } : {}),
-    next: 'Reload plugins or start a new Codex/Antigravity chat, then call the status or agent list tool. Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
+    next: 'Reload plugins or start a new Codex/Antigravity chat, then call fac_status or fac_list. Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
   };
 }
 

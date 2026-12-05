@@ -49,7 +49,7 @@ const suites = [
     tests: ['tests/v270-wait-runtime.test.mjs', 'tests/v270-stall-waiting.test.mjs'],
   },
   {
-    files: ['src/codex-cli-worker.mjs', 'src/worker-exit-grace.mjs', 'src/turn-timeout.mjs'],
+    files: ['src/codex-cli-worker.mjs', 'src/worker-exit-grace.mjs', 'src/turn-final-receipt.mjs'],
     tests: ['tests/v270-wait-runtime.test.mjs', 'tests/v270-members.test.mjs'],
   },
   {
@@ -151,7 +151,7 @@ function main(args) {
   }
 
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !/^(?:FUTUREAIDE|CODEX|ANTIGRAVITY|AGY|CLAUDE|FASWITCH)_/i.test(key)));
+    !/^(?:FUTUREAIDE|CODEX|ANTIGRAVITY|AGY|CLAUDE)_/i.test(key)));
   const result = spawnSync(process.execPath, nodeArgs, {
     cwd: pluginDir, env, stdio: 'inherit', windowsHide: true,
   });

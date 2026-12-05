@@ -38,7 +38,7 @@ export function claudeCallbackReminderMs(value, fallback = DEFAULT_CLAUDE_CALLBA
  */
 export const REMINDER_BODY_LIMIT = 255;
 const SUMMARY_LIMIT = 240;
-const READ_FULL_TEXT = '按助手名调用 futureaide_inspect(view="messages") 打开原会话读全文。';
+const READ_FULL_TEXT = '按助手名调用 fac_inspect(view="messages") 打开原会话读全文。';
 const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim();
 /** Never longer than `limit`, the ellipsis included. */
 const clip = (value, limit) => value.length > limit ? `${value.slice(0, Math.max(0, limit - 1))}…` : value;

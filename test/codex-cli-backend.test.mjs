@@ -1,3 +1,4 @@
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import fs, { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -20,7 +21,20 @@ const FRESH_REPLY = 'Fresh reply: ok [--proxy-pass="fixture secret"] [-U"fixture
 const SAFE_FRESH_REPLY = 'Fresh reply: ok [--proxy-pass=[redacted]] [-U[redacted]] [12:30] Build finished.';
 
 async function startTcpServer() {
-  const server = net.createServer(socket => socket.end());
+  const server = http.createServer();
+  server.on('connect', (request, socket, head) => {
+    const port = /^127\.0\.0\.1:(\d+)$/.exec(request.url)?.[1];
+    if (!port) { socket.destroy(); return; }
+    const upstream = net.connect(Number(port), '127.0.0.1');
+    socket.once('close', () => upstream.destroy());
+    upstream.once('error', () => socket.destroy());
+    upstream.once('close', () => socket.destroy());
+    upstream.once('connect', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      upstream.pipe(socket).pipe(upstream);
+    });
+  });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -270,7 +284,7 @@ async function assertBackendModelHomes(dir) {
       workspace,
       cli: process.execPath,
       env: { CODEX_HOME: rawHome },
-      resolveRoute: async () => ({ ok: true, mode: 'direct' }),
+      resolveRoute: async () => ({ ok: true, source: 'manual', mode: 'direct' }),
       exec: async (_command, args, { env }) => {
         if (args[0] === '--version') return { stdout: 'codex-cli 0.171.0-fake' };
         const cache = JSON.parse(await readFile(path.join(env.CODEX_HOME, 'models_cache.json'), 'utf8'));
@@ -281,7 +295,7 @@ async function assertBackendModelHomes(dir) {
 
     const legacyProbe = { ok: probe.ok, route: probe.route };
     const resolvedProbe = { ...probe, codexHome: probe.codexHome ?? memberHome };
-    const memberRoute = { ok: true, codexHome: memberHome };
+    const memberRoute = { ok: true, mode: 'direct', codexHome: memberHome };
     const brokenRoute = () => { throw new Error('route failed'); };
     for (const [message, record, info, fallbackHome, expected, boundHome, resolveRoute] of [
       ['uses the probed home before the fallback', { workspace }, resolvedProbe, hostHome, 'member', hostHome, brokenRoute],
@@ -326,14 +340,16 @@ async function assertBackendModelHomes(dir) {
     await writeFile(path.join(memberHome, 'auth.json'), '{}');
     const selectedHome = await realpath(memberHome);
     const record = { workspace };
-    const config = { codexHomes: [memberHome] };
+    const config = { codexHomes: [memberHome], cliRoutes: { 'codex-cli': 'direct' } };
     await writeFile(path.join(hostHome, 'auth.json'), '{}');
     const homesState = path.join(dir, 'codex-homes-state.json');
-    const poolConfig = { configFile: path.join(dir, 'config.json'), codexHomes: [hostHome, memberHome] };
+    const poolConfig = { configFile: path.join(dir, 'config.json'), codexHomes: [hostHome, memberHome],
+      cliRoutes: { 'codex-cli': 'direct' } };
+    await writeFile(poolConfig.configFile, JSON.stringify(poolConfig));
     await writeFile(homesState, JSON.stringify({ activeHome: selectedHome }));
     const pooledBackend = createCodexCliBackend(record, {
       config: poolConfig,
-      resolveRoute: async () => ({ ok: true, codexHome: hostHome }),
+      resolveRoute: async () => ({ ok: true, mode: 'direct', codexHome: hostHome }),
       runner: {
         probeCodexCli: async () => null,
         resolveCodexHome: options => resolveCodexHome({ ...options, env: { CODEX_HOME: hostHome } }),
@@ -351,7 +367,6 @@ async function assertBackendModelHomes(dir) {
           ...opts,
           cli: process.execPath,
           env: { CODEX_HOME: hostHome },
-          resolveRoute: async () => ({ ok: true, mode: 'direct' }),
           exec: async (_command, args, { env }) => {
             versionCalls.push([args, env.CODEX_HOME]);
             throw Object.assign(new Error('version unavailable'), { code: 1 });
@@ -365,7 +380,7 @@ async function assertBackendModelHomes(dir) {
     };
     for (const [modelConfig, boundHome, probedHome] of [
       [config, undefined, selectedHome],
-      [{}, memberHome, hostHome],
+      [{ cliRoutes: { 'codex-cli': 'direct' } }, memberHome, hostHome],
     ]) {
       const backend = createCodexCliBackend(record, {
         config: modelConfig,
@@ -390,8 +405,9 @@ async function assertBackendModelHomes(dir) {
     });
     const catalogs = await Promise.all([threadBackend.models(), threadBackend.models()]);
     for (const catalog of catalogs) assert.deepEqual(catalog.groups[0].models.map(model => model.id), ['member']);
-    assert.deepEqual(versionCalls.splice(0), [[['--version'], activeHome], [['--version'], selectedHome]]);
-    assert.deepEqual(versionResults.splice(0).map(result => result.code), ['codex-cli-probe-failed']);
+    assert.deepEqual(versionCalls.splice(0).map(([args, home]) => [args.join(' '), home]).sort(),
+      [activeHome, activeHome, selectedHome, selectedHome].sort().map(home => ['--version', home]));
+    assert.deepEqual(versionResults.splice(0).map(result => result.code), ['codex-cli-probe-failed', 'codex-cli-probe-failed']);
 
     for (const codexHomes of [[], [{ home: memberHome, enabled: false }], [path.join(dir, 'missing-home')]]) {
       const unavailable = {
@@ -400,6 +416,7 @@ async function assertBackendModelHomes(dir) {
         readCodexCliModels: () => assert.fail('read a catalog for an unavailable pool'),
       };
       const config = { ...poolConfig, codexHomes };
+      await writeFile(config.configFile, JSON.stringify(config));
       const backend = createCodexCliBackend(record, { config, runner: unavailable });
       await assert.rejects(backend.models(), { code: 'codex-cli-no-enabled-home' });
       const configured = createCodexCliBackend(record, {
@@ -430,6 +447,7 @@ async function assertBackendModelHomes(dir) {
         },
       };
       const brokenConfig = { ...poolConfig, codexHomes: [inaccessible] };
+      await writeFile(brokenConfig.configFile, JSON.stringify(brokenConfig));
       const backend = createCodexCliBackend(record, { config: brokenConfig, runner: deniedRunner });
       await assert.rejects(backend.models(), error => {
         assert.equal(error.code, 'EACCES');
@@ -444,8 +462,10 @@ async function assertBackendModelHomes(dir) {
       assert.deepEqual(configuredCatalog.groups[0].models.map(model => model.id), ['configured-model']);
       assert.deepEqual(catalogHomes, []);
 
+      const boundConfig = { ...poolConfig, codexHomes: [inaccessible, memberHome] };
+      await writeFile(boundConfig.configFile, JSON.stringify(boundConfig));
       const bound = createCodexCliBackend(record, {
-        config: { ...poolConfig, codexHomes: [inaccessible, memberHome] },
+        config: boundConfig,
         readNativeState: () => ({ threadId }), runner: deniedRunner,
       });
       assert.deepEqual((await bound.models()).groups[0].models.map(model => model.id), ['member']);
@@ -463,7 +483,6 @@ async function assertBackendModelHomes(dir) {
           ...opts,
           cli: process.execPath,
           env: { CODEX_HOME: hostHome },
-          resolveRoute: async () => ({ ok: true, mode: 'direct' }),
           exec: async (_command, args, { env }) => {
             if (args[0] === '--version') return { stdout: 'codex-cli 0.171.0-fake' };
             assert.deepEqual(args, ['login', 'status']);
@@ -478,7 +497,7 @@ async function assertBackendModelHomes(dir) {
       resolveCodexHome: options => resolveCodexHome({ ...options, env: { CODEX_HOME: hostHome } }),
       readCodexCliModels,
     };
-    const route = { source: 'inherit', mode: 'direct' };
+    const route = { source: 'manual', mode: 'direct', configuredVia: 'config:cliRoutes.codex-cli' };
     const backend = createCodexCliBackend(record, { config, runner });
     await assert.rejects(backend.probe(), error => {
       assert.equal(error.code, 'codex-cli-auth-required');
@@ -489,7 +508,7 @@ async function assertBackendModelHomes(dir) {
     });
     const catalog = await backend.models();
     assert.deepEqual(catalog.groups[0].models.map(model => model.id), ['member']);
-    assert.deepEqual(loginHomes, [selectedHome]);
+    assert.deepEqual(loginHomes, [selectedHome, selectedHome]);
 
     const diagnosed = await diagnoseTarget('codex-cli', { record, config, deps: { runner } });
     assert.equal(diagnosed.ready, false);
@@ -498,7 +517,7 @@ async function assertBackendModelHomes(dir) {
     assert.equal('codexHome' in diagnosed, false);
     assert.deepEqual(diagnosed.route, route);
     assert.deepEqual(diagnosed.models, ['member']);
-    assert.deepEqual(loginHomes, [selectedHome, selectedHome]);
+    assert.deepEqual(loginHomes, Array(4).fill(selectedHome));
   } finally {
     process.chdir(previousCwd);
   }
@@ -511,9 +530,11 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
   const recordFile = path.join(dir, 'last-invocation.json');
   const codexHome = path.join(dir, 'codex-home');
   const stateDir = path.join(dir, 'state');
+  const prevCodexHome = process.env.CODEX_HOME;
   const prevRecordFile = process.env.FAKE_CODEX_RECORD_FILE;
   process.env.FAKE_CODEX_RECORD_FILE = recordFile;
   try {
+    process.env.CODEX_HOME = codexHome;
     await mkdir(codexHome, { recursive: true });
     await writeFile(path.join(codexHome, 'config.toml'), 'model = "gpt-6.2-sol"\n');
     await writeFile(path.join(codexHome, 'models_cache.json'), JSON.stringify({
@@ -536,7 +557,7 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
     const cliSpec = { command: process.execPath, prefixArgs: [fakeScript] };
     const route = {
       ok: true,
-      source: 'faswitch',
+      source: 'manual',
       mode: 'proxy',
       proxyUrl: `http://127.0.0.1:${proxy.port}`,
       port: proxy.port,
@@ -567,6 +588,7 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
         command: process.execPath,
         args: ['fake-mcp.mjs', '--codex-cli-reports', reqId],
       }),
+      config: { cliRoutes: { 'codex-cli': proxy.port } },
       runner: wrappedRunner,
     });
 
@@ -656,6 +678,8 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
 
     await assertCachedFailureProjections(path.join(dir, 'legacy-state'));
   } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
     if (prevRecordFile === undefined) delete process.env.FAKE_CODEX_RECORD_FILE;
     else process.env.FAKE_CODEX_RECORD_FILE = prevRecordFile;
     await proxy.close();

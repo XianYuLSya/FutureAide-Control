@@ -100,7 +100,7 @@ async function mcpFixture(t, options) {
   await client.connect(clientSide);
   return { ...f, actAs: member => { caller = f.managed(member); },
     call: async (tool, args) => {
-      const result = await client.callTool({ name: 'futureaide_' + tool, arguments: args });
+      const result = await client.callTool({ name: 'fac_' + tool, arguments: args });
       return { ...JSON.parse(result.content[0].text), wireError: result.isError === true };
     } };
 }
@@ -162,16 +162,16 @@ test('A1 managed current wait may omit a selector after binding verification', a
   const scout = add('scout', { parentAgentId: review.row.agentId, roleTier: 'scout', readOnlyScout: true });
   const peer = add('peer', { parentAgentId: review.row.agentId });
   const outside = add('outside', { parentAgentId: lead.row.agentId });
-  const authorize = (caller, tool = 'futureaide_wait', args = {}) =>
+  const authorize = (caller, tool = 'fac_wait', args = {}) =>
     authorizeManagedTool(store, caller, tool, args, contract);
   assert.equal(authorize(managed(lead)).callerAgentId, lead.row.agentId);
   assert.equal(authorize(managed(review)).callerAgentId, review.row.agentId);
-  assert.equal(authorize(managed(review), 'futureaide_wait', { taskKeys: [scout.key] }).callerAgentId, review.row.agentId);
-  assert.equal(authorize(managed(review), 'futureaide_wait', { taskKeys: [peer.key] }).callerAgentId, review.row.agentId);
-  assert.throws(() => authorize(managed(review), 'futureaide_wait', { taskKeys: [outside.key] }), { code: 'permission-denied' });
+  assert.equal(authorize(managed(review), 'fac_wait', { taskKeys: [scout.key] }).callerAgentId, review.row.agentId);
+  assert.equal(authorize(managed(review), 'fac_wait', { taskKeys: [peer.key] }).callerAgentId, review.row.agentId);
+  assert.throws(() => authorize(managed(review), 'fac_wait', { taskKeys: [outside.key] }), { code: 'permission-denied' });
   assert.equal(authorize(managed(lead), 'futureaide_wait_agents').callerAgentId, lead.row.agentId);
-  assert.equal(authorize(managed(lead), 'futureaide_wait', { raw: true }).callerAgentId, lead.row.agentId);
-  assert.equal(authorizeManagedTool(store, managed(lead), 'futureaide_wait', {}).callerAgentId, lead.row.agentId);
+  assert.equal(authorize(managed(lead), 'fac_wait', { raw: true }).callerAgentId, lead.row.agentId);
+  assert.equal(authorizeManagedTool(store, managed(lead), 'fac_wait', {}).callerAgentId, lead.row.agentId);
   assert.throws(() => authorize({ ...managed(lead), callerRequestId: 'other' }), { code: 'permission-denied' });
   assert.throws(() => authorize({ ...managed(lead), workspace: undefined }), { code: 'permission-denied' });
 });
@@ -418,7 +418,7 @@ test('A2 archived paths require the saved parent chain for managed readers', asy
   store.remove(current, { deliveredReceipt: true });
   const leftExtra = { ...contract, [TRUSTED_CALLER]: managed(left) };
   const rightExtra = { ...contract, [TRUSTED_CALLER]: managed(right) };
-  assert.equal(authorizeManagedTool(store, managed(left), 'futureaide_inspect', { name: 'left/worker' }, contract).callerAgentId,
+  assert.equal(authorizeManagedTool(store, managed(left), 'fac_inspect', { name: 'left/worker' }, contract).callerAgentId,
     left.row.agentId);
   assert.equal((await service.inspect({ target: 'left/worker' }, leftExtra)).text, 'archived report');
   await assert.rejects(service.readReport({ taskKey: child.key }, rightExtra), { code: 'permission-denied' });

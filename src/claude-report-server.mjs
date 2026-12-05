@@ -1,10 +1,10 @@
 import { activeManagedRequestId } from './roster-store.mjs';
 import { managedTokenFile, verifyManagedCaller, callableNames } from './managed-cli-policy.mjs';
-import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, SERVER_INSTRUCTIONS, SERVER_VERSION, SURFACE_HEADER,
-  isWaitTool, isWakeConversationId } from './tool-contract.mjs';
+import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, FAC_SURFACE, LEGACY_SURFACE, SERVER_INSTRUCTIONS, SERVER_VERSION, SURFACE_HEADER,
+  isWaitTool, isWakeConversationId, V25_SERVER_INSTRUCTIONS } from './tool-contract.mjs';
 // Loopback management tool surface for Claude Desktop sessions.
 //
-// One narrow job: serve the shared name-addressed management tools (`futureaide_*`)
+// One narrow job: serve the shared name-addressed management tools (`fac_*`)
 // to a Claude Desktop session that calls back through this plugin, and make nothing
 // else leave the session. This surface holds no task, roster or notification state
 // of its own: the tools are registered by the shared registrar (mcp-server.mjs), so
@@ -164,7 +164,7 @@ export function trustedContextOf(caller) {
  */
 export function createClaudeReportServer({ resolveCaller, management,
   instructions = INSTRUCTIONS, version = SERVER_VERSION, waitSignal, managedCaller,
-  surface = CURRENT_SURFACE, contract = CURRENT_CONTRACT } = {}) {
+  surface = FAC_SURFACE, contract = CURRENT_CONTRACT } = {}) {
   if (typeof resolveCaller !== 'function') throw new TypeError('createClaudeReportServer requires resolveCaller');
   const server = new McpServer({ name: SERVER_NAME, version }, { instructions });
   if (typeof management === 'function') {
@@ -441,7 +441,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
           sendJson(res, 401, { ok: false });
           return;
         }
-        sendJson(res, 200, { ok: true, server: SERVER_NAME, version: SERVER_VERSION, surface: CURRENT_SURFACE,
+        sendJson(res, 200, { ok: true, server: SERVER_NAME, version: SERVER_VERSION, surface: FAC_SURFACE,
           contract: CURRENT_CONTRACT, startedAt, stats,
           management: typeof management === 'function',
           ...(capable ? { intakeSealing: true } : {}),
@@ -598,15 +598,19 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
         }) }] } });
       return;
     }
-    const surface = headerString(req.headers, SURFACE_HEADER) === CURRENT_SURFACE ? CURRENT_SURFACE : LEGACY_SURFACE;
-    const contract = surface === CURRENT_SURFACE && headerString(req.headers, CONTRACT_HEADER) === CURRENT_CONTRACT
+    const requestedSurface = headerString(req.headers, SURFACE_HEADER);
+    const surface = requestedSurface === CURRENT_SURFACE ? CURRENT_SURFACE
+      : requestedSurface === LEGACY_SURFACE || (!requestedSurface && isManagedCliRequest) ? LEGACY_SURFACE : FAC_SURFACE;
+    const contract = surface === FAC_SURFACE || headerString(req.headers, CONTRACT_HEADER) === CURRENT_CONTRACT
       ? CURRENT_CONTRACT : null;
     const isWait = body?.method === 'tools/call' && isWaitTool(body?.params?.name);
     const waitController = new AbortController();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !isWait });
     // Only a verified caller gets a surface; an unidentified peer gets nothing.
     const mcp = caller
-      ? createClaudeReportServer({ resolveCaller: async () => caller, instructions, management, surface, contract, waitSignal: waitController.signal,
+      ? createClaudeReportServer({ resolveCaller: async () => caller,
+        instructions: surface === FAC_SURFACE ? instructions : V25_SERVER_INSTRUCTIONS,
+        management, surface, contract, waitSignal: waitController.signal,
         ...(isManagedCliRequest ? { managedCaller: caller } : {}) })
       : createUnavailableReportServer();
     const close = () => { if (!res.writableFinished) waitController.abort(); void transport.close().catch(() => {}); void mcp.close().catch(() => {}); };

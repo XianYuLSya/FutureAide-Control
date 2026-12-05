@@ -705,7 +705,7 @@ test('status separates an unfinished adapter from a ready one without using it',
     assert.equal(status.backends['codex-desktop'].present, true);
     assert.equal(status.backends['codex-desktop'].reason.code, 'tree-protocol-required');
     assert.equal(status.backends['codex-desktop'].treeProtocol, null);
-    assert.equal(status.ready, true, 'the DSH path stays the default and unchanged');
+    assert.equal(status.ready, false, 'no managed CLI route or ready desktop adapter is available');
     assert.deepEqual(status.backends['codex-desktop'].models, ['desktop-model']);
     assert.deepEqual(unfinished, ['desktop:probe', 'desktop:models'], 'a reachable catalog is visible even before the adapter is ready');
   } finally { f.service.close(); }
@@ -716,6 +716,7 @@ test('status separates an unfinished adapter from a ready one without using it',
     const status = await g.service.status(extra(A));
     assert.equal(status.backends['codex-desktop'].ready, true);
     assert.equal(status.backends['codex-desktop'].registered, true, 'the entry is the registration evidence');
+    assert.equal(status.ready, true);
     assert.equal(status.backends['codex-desktop'].evidence, 'native-rpc', 'readiness came from the real thread/list RPC');
     assert.deepEqual(status.backends['codex-desktop'].models, ['desktop-model']);
     assert.equal(status.backends['codex-desktop'].defaultModel, 'desktop-model');

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import { channel } from 'node:diagnostics_channel';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { startLoopbackConnectProxy } from './helpers/loopback-connect-proxy.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -230,7 +233,7 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
   const workspace = path.join(dir, 'workspace');
   await mkdir(workspace, { recursive: true });
   const configFile = path.join(dir, 'config.json');
-  await writeFile(configFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), reportPort: 0 }), 'utf8');
+  await writeFile(configFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), reportPort: 0, cliRoutes: { 'codex-cli': 'direct' } }), 'utf8');
   const config = await loadConfig(configFile);
 
   const harness = createFakeCodexCliHarness();
@@ -259,13 +262,13 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
 
   const caller = agyExtra('conv-fast-1', workspace);
   const dispatched = await service.run({
-    name: '后端1',
+    name: 'sample-b1',
     target: 'codex-cli',
     lifetime: 'once',
     message: '实现极薄回调桥',
   }, caller);
   assert.equal(dispatched.created, true);
-  assert.equal(dispatched.name, '后端1');
+  assert.equal(dispatched.name, 'sample-b1');
 
   const agentRecord = service.store.list()[0];
   await service.poll(agentRecord.agentId);
@@ -319,7 +322,7 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
 
   // Answer the question and resume the turn.
   harness.runs.set(agentRecord.agentId, { running: false });
-  const answered = await service.answer({ name: '后端1', message: '选 3s' }, caller);
+  const answered = await service.answer({ name: 'sample-b1', message: '选 3s' }, caller);
   assert.equal(answered.answered, true);
   await service.poll(agentRecord.agentId);
   const resumedCapture = harness.capturedConfigs.get(agentRecord.agentId);
@@ -362,14 +365,14 @@ test('1. thin cli-callback-bridge stays zero-heavy-import, pushes HTTP <50ms to 
   assert.equal(service.store.get(agentRecord.agentId), undefined, 'once agent must be auto-removed from agents table after wait delivery');
   const agentScopedDir = path.join(config.stateDirectory, 'scoped', agentRecord.ownerId, agentRecord.agentId);
   await assert.rejects(lstat(agentScopedDir), { code: 'ENOENT' });
-  const stub = service.store.getAgentStub(agentRecord.ownerId, '后端1');
+  const stub = service.store.getAgentStub(agentRecord.ownerId, 'sample-b1');
   assert.ok(stub, 'compact resume stub must survive once cleanup for follow-up');
   assert.ok(stub.resumeSessionId?.startsWith('thread-'));
 
   // Close HTTP listener and verify seamless fallback to local RosterStore + stdio EOF exit.
   await closeReportService();
-  const offlineRun = await service.run({ name: '后端离线', target: 'codex-cli', lifetime: 'persistent', message: '离线降级测试' }, caller);
-  const offlineAgent = service.store.named(agentRecord.ownerId, '后端离线');
+  const offlineRun = await service.run({ name: 'sample-bz', target: 'codex-cli', lifetime: 'persistent', message: '离线降级测试' }, caller);
+  const offlineAgent = service.store.named(agentRecord.ownerId, 'sample-bz');
   await service.poll(offlineAgent.agentId);
   const offlineCap = harness.capturedConfigs.get(offlineAgent.agentId);
 
@@ -413,7 +416,7 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   const workspace = path.join(dir, 'ws');
   await mkdir(workspace, { recursive: true });
   const configFile = path.join(dir, 'config.json');
-  await writeFile(configFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), reportPort: 0 }), 'utf8');
+  await writeFile(configFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), reportPort: 0, cliRoutes: { 'codex-cli': 'direct' } }), 'utf8');
   const config = await loadConfig(configFile);
   const harness = createFakeCodexCliHarness();
   const service = createScopedAgents(config, {
@@ -423,13 +426,13 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   t.after(() => service.close());
 
   const caller = agyExtra('conv-barrier', workspace);
-  const r1 = await service.run({ name: '后端1', target: 'codex-cli', lifetime: 'persistent', message: '任务A' }, caller);
-  const r2 = await service.run({ name: '后端2', target: 'codex-cli', lifetime: 'persistent', message: '任务B' }, caller);
-  assert.equal(r1.name, '后端1');
-  assert.equal(r2.name, '后端2');
+  const r1 = await service.run({ name: 'sample-b1', target: 'codex-cli', lifetime: 'persistent', message: '任务A' }, caller);
+  const r2 = await service.run({ name: 'sample-b2', target: 'codex-cli', lifetime: 'persistent', message: '任务B' }, caller);
+  assert.equal(r1.name, 'sample-b1');
+  assert.equal(r2.name, 'sample-b2');
 
-  const a1 = service.store.list().find(a => a.name === '后端1');
-  const a2 = service.store.list().find(a => a.name === '后端2');
+  const a1 = service.store.list().find(a => a.name === 'sample-b1');
+  const a2 = service.store.list().find(a => a.name === 'sample-b2');
   await service.poll(a1.agentId);
   await service.poll(a2.agentId);
   const cap1 = harness.capturedConfigs.get(a1.agentId);
@@ -459,12 +462,12 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   service.notifyWait();
   const broken = await barrierWait;
   assert.equal(broken.reason, 'event');
-  assert.ok(broken.events.some(e => e.name === '后端1' && e.type === 'final' && e.message === 'A已完成'));
-  assert.ok(broken.events.some(e => e.name === '后端2' && e.type === 'question' && e.message.includes('B求定夺')));
+  assert.ok(broken.events.some(e => e.name === 'sample-b1' && e.type === 'final' && e.message === 'A已完成'));
+  assert.ok(broken.events.some(e => e.name === 'sample-b2' && e.type === 'question' && e.message.includes('B求定夺')));
 
   // Answer B, then wait with barrier='all' until B finishes too.
   harness.runs.set(a2.agentId, { running: false });
-  await service.answer({ name: '后端2', message: '选方案1' }, caller);
+  await service.answer({ name: 'sample-b2', message: '选方案1' }, caller);
   await service.poll(a2.agentId);
   const cap2Next = harness.capturedConfigs.get(a2.agentId);
 
@@ -481,7 +484,7 @@ test('2. barrier="all" aggregates parallel tasks and breaks immediately on quest
   });
   await service.poll(a2.agentId);
   const allDone = await secondWait;
-  assert.ok(allDone.events.some(e => e.name === '后端2' && e.type === 'final' && e.message === 'B也完成了'));
+  assert.ok(allDone.events.some(e => e.name === 'sample-b2' && e.type === 'final' && e.message === 'B也完成了'));
 });
 
 test('3. headless CLI parent-child chain, three-scope list (team/agent/all), board @mentions (Chinese + path + stub revival), and worktree isolation', async t => {
@@ -496,7 +499,8 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
   await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repoDir, windowsHide: true });
 
   const configFile = path.join(dir, 'config.json');
-  await writeFile(configFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), workspace: repoDir }), 'utf8');
+  await writeFile(configFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), workspace: repoDir,
+    cliRoutes: { 'codex-cli': 'direct' } }), 'utf8');
   const config = await loadConfig(configFile);
   const harness = createFakeCodexCliHarness();
   const service = createScopedAgents(config, {
@@ -507,37 +511,37 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
 
   // Verify Unicode @mention parser handles Chinese names and slash paths.
   assert.deepEqual(
-    extractBoardMentions('请 @后端1 和 @团队长1/前端2 核对接口，抄送 @worker-3'),
-    ['后端1', '团队长1/前端2', 'worker-3'],
+    extractBoardMentions('请 @白桦1 和 @青松1/云杉2 核对接口，抄送 @worker-3'),
+    ['白桦1', '青松1/云杉2', 'worker-3'],
   );
 
-  // Root Team A (Antigravity) spawns team lead `团队长1`
+  // Root Team A (Antigravity) spawns team lead `青松1`
   const bossA = agyExtra('conv-team-a', repoDir);
-  const leadRun = await service.run({ name: '团队长1', target: 'codex-cli', lifetime: 'persistent', message: '统筹模块改造' }, bossA);
-  assert.equal(leadRun.name, '团队长1');
-  const leadRec = service.store.list().find(r => r.name === '团队长1');
+  const leadRun = await service.run({ name: '青松1', target: 'codex-cli', lifetime: 'persistent', message: '统筹模块改造' }, bossA);
+  assert.equal(leadRun.name, '青松1');
+  const leadRec = service.store.list().find(r => r.name === '青松1');
   await service.poll(leadRec.agentId);
 
-  // Headless CLI `团队长1` spawns two children using `FUTUREAIDE_PARENT_AGENT_ID` and explicitly names each child.
+  // Headless CLI `青松1` spawns two children using `FUTUREAIDE_PARENT_AGENT_ID` and explicitly names each child.
   const leadCaller = managedCliExtra(service.store.get(leadRec.agentId));
   const worker1 = await service.run({
-    name: '后端1',
+    name: '白桦1',
     target: 'codex-cli',
     lifetime: 'once',
     worktree: true,
     message: '负责存储层',
   }, leadCaller);
   const worker2 = await service.run({
-    name: '后端2',
+    name: '白桦2',
     target: 'codex-cli',
     lifetime: 'persistent',
     message: '负责接口层',
   }, leadCaller);
-  assert.equal(worker1.name, '后端1');
-  assert.equal(worker2.name, '后端2');
+  assert.equal(worker1.name, '白桦1');
+  assert.equal(worker2.name, '白桦2');
 
-  const w1Rec = service.store.list().find(r => r.name === '后端1');
-  const w2Rec = service.store.list().find(r => r.name === '后端2');
+  const w1Rec = service.store.list().find(r => r.name === '白桦1');
+  const w2Rec = service.store.list().find(r => r.name === '白桦2');
   assert.equal(w1Rec.parentAgentId, leadRec.agentId, 'child must link parentAgentId to headless CLI lead');
   assert.equal(w2Rec.parentAgentId, leadRec.agentId);
   assert.equal(w1Rec.workspaceMode, 'worktree');
@@ -546,27 +550,27 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
 
   // Separate Root Team B (another conversation) for `scope: 'all'` grouping check.
   const bossB = agyExtra('conv-team-b', repoDir);
-  await service.run({ name: '前端1', target: 'codex-cli', lifetime: 'persistent', message: '独立页面微调' }, bossB);
+  await service.run({ name: 'sample-a1', target: 'codex-cli', lifetime: 'persistent', message: '独立页面微调' }, bossB);
 
   // Scope 1: 'team' (whole hierarchy of Team A, then the managed subtree)
   const teamList = await service.list(bossA, { scope: 'team' });
   assert.equal(teamList.scope, 'team');
   assert.equal(teamList.hasHierarchy, true);
-  assert.deepEqual(teamList.items.map(i => i.agentPath).sort(), ['团队长1', '团队长1/后端1', '团队长1/后端2'].sort());
+  assert.deepEqual(teamList.items.map(i => i.agentPath).sort(), ['青松1', '青松1/白桦1', '青松1/白桦2'].sort());
 
   const childList = await service.list(leadCaller, { scope: 'team' });
-  assert.deepEqual(childList.items.map(i => i.name).sort(), ['后端1', '后端2']);
+  assert.deepEqual(childList.items.map(i => i.name).sort(), ['白桦1', '白桦2']);
 
-  // Scope 2: 'agent' (locate grandchild/child by path `团队长1/后端2`)
+  // Scope 2: 'agent' (locate grandchild/child by path `青松1/白桦2`)
   await service.poll(w2Rec.agentId);
   const w2Cap = harness.capturedConfigs.get(w2Rec.agentId);
   service.store.submitParentMessage(w2Rec.agentId, { kind: 'ask', message: '分页默认 20 还是 50？' }, {
     taskId: w2Cap.taskId, requestId: w2Cap.requestId, target: 'codex-cli',
   });
-  const agentDetailRes = await service.list(bossA, { scope: 'agent', name: '团队长1/后端2' });
-  assert.equal(agentDetailRes.agent.name, '后端2');
+  const agentDetailRes = await service.list(bossA, { scope: 'agent', name: '青松1/白桦2' });
+  assert.equal(agentDetailRes.agent.name, '白桦2');
   assert.equal(agentDetailRes.agent.target, 'codex-cli');
-  assert.equal(agentDetailRes.agent.agentPath, '团队长1/后端2');
+  assert.equal(agentDetailRes.agent.agentPath, '青松1/白桦2');
   assert.equal(agentDetailRes.agent.questions[0].message, '分页默认 20 还是 50？');
 
   // Scope 3: 'all' (grouped by distinct root owners)
@@ -580,7 +584,7 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
   assert.equal(teamBGroup.hasHierarchy, false);
   assert.equal(teamBGroup.memberCount, 1);
 
-  // Finish `后端1` (once + worktree) so it auto-cleans its worktree & leaves a stub, then revive it via @后端1 on team board!
+  // Finish `白桦1` (once + worktree) so it auto-cleans its worktree & leaves a stub, then revive it via @白桦1 on team board!
   await service.poll(w1Rec.agentId);
   const w1Cap = harness.capturedConfigs.get(w1Rec.agentId);
   const w1Worktree = w1Rec.worktreePath;
@@ -595,23 +599,23 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
   await assert.rejects(lstat(w1Worktree), { code: 'ENOENT' }, 'worktree directory must be removed on once cleanup');
   assert.equal(service.store.get(w1Rec.agentId), undefined);
 
-  // Boss posts on team board mentioning `@后端1` (revive from stub!) and `@团队长1/后端2` (wake active member!)
+  // Boss posts on team board mentioning `@白桦1` (revive from stub!) and `@青松1/白桦2` (wake active member!)
   harness.runs.set(w2Rec.agentId, { running: false });
-  await service.answer({ name: '后端2', message: '默认 50' }, leadCaller);
+  await service.answer({ name: '白桦2', message: '默认 50' }, leadCaller);
   await service.poll(w2Rec.agentId);
   harness.runs.set(w2Rec.agentId, { running: false });
 
   const posted = await service.postBoard({
-    message: '@后端1 补充确认一下索引字段；@团队长1/后端2 请同步对齐该字段。',
+    message: '@白桦1 补充确认一下索引字段；@青松1/白桦2 请同步对齐该字段。',
   }, bossA);
   assert.equal(posted.posted, true);
-  const revivedRoute = posted.routed.find(r => r.mention === '后端1');
-  const wokenRoute = posted.routed.find(r => r.mention === '团队长1/后端2');
+  const revivedRoute = posted.routed.find(r => r.mention === '白桦1');
+  const wokenRoute = posted.routed.find(r => r.mention === '青松1/白桦2');
   assert.equal(revivedRoute?.action, 'revived');
   assert.equal(revivedRoute?.resumedSession, true);
   assert.equal(wokenRoute?.action, 'woken');
 
-  const revivedAgent = service.store.list().find(r => r.name === '后端1');
+  const revivedAgent = service.store.list().find(r => r.name === '白桦1');
   assert.ok(revivedAgent, 'revived agent must exist again under same team');
   assert.equal(revivedAgent.parentAgentId, leadRec.agentId, 'revived child preserves parentAgentId');
   await service.poll(revivedAgent.agentId);
@@ -620,7 +624,7 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
 
   const boardRead = await service.readBoard({ limit: 10 }, bossA);
   assert.equal(boardRead.messages.length, 1);
-  assert.match(boardRead.messages[0].text, /@后端1/);
+  assert.match(boardRead.messages[0].text, /@白桦1/);
 });
 
 test('4. default agentAutoCleanup=true (respecting explicit false), auto GC, CLI wait wakeup, and fail-closed CLI proxy management', async t => {
@@ -668,64 +672,49 @@ test('4. default agentAutoCleanup=true (respecting explicit false), auto GC, CLI
   assert.equal(swept.items.length, 1);
   assert.equal(swept.items[0].removed, true);
 
-  // 4c. Proxy binding + fail-closed probe + autoWakeFaswitch recovery + CLI `proxy` and `wait` subcommands.
-  const proxyServer = net.createServer(socket => socket.destroy());
-  await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
-  t.after(() => proxyServer.close());
-  const liveProxyPort = proxyServer.address().port;
+  // 4c. Proxy binding + fail-closed probe + CLI `proxy` and `wait` subcommands.
+  const proxyServer = await startLoopbackConnectProxy();
+  t.after(proxyServer.close);
+  const liveProxyPort = proxyServer.port;
 
-  let wokenCalls = 0;
-  let simulatedWakeServer = null;
-  t.after(() => simulatedWakeServer?.close());
-
-  // Reserve a dead port first.
   const tempSrv = net.createServer();
   await new Promise(resolve => tempSrv.listen(0, '127.0.0.1', resolve));
-  const wakePort = tempSrv.address().port;
+  const closedPort = tempSrv.address().port;
   await new Promise(resolve => tempSrv.close(resolve));
 
-  const fakeFaswitchExe = path.join(dir, 'FAswitch.exe');
-  await writeFile(fakeFaswitchExe, 'stub', 'utf8');
   const strictCfgFile = path.join(dir, 'strict-config.json');
   await writeFile(strictCfgFile, JSON.stringify({
     target: 'dsh',
     dataRoot: path.join(dir, 'dsh'),
     requireProxy: true,
-    autoWakeFaswitch: true,
   }), 'utf8');
   const strictConfig = await loadConfig(strictCfgFile);
-  strictConfig.faswitchExecutable = fakeFaswitchExe;
-
   const harness = createFakeCodexCliHarness();
+  const observed = new AsyncLocalStorage();
+  const observeLaunch = ({ process: child }) => observed.getStore()?.push(child);
+  const childStarts = channel('child_process');
   const service = createScopedAgents(strictConfig, {
     startSharedMonitor: async () => true,
     backendAdapters: { 'codex-cli': harness.adapter },
-    faswitchWakeTimeoutMs: 1500,
-    spawnFaswitch: async (_exe, args) => {
-      wokenCalls += 1;
-      assert.deepEqual(args, ['--autostart']);
-      // Simulate FAswitch bringing up the bound port within 150ms!
-      simulatedWakeServer = net.createServer(s => s.destroy());
-      await new Promise(resolve => simulatedWakeServer.listen(wakePort, '127.0.0.1', resolve));
-    },
   });
   t.after(() => service.close());
 
-  // Bind to `wakePort` (initially closed -> triggers autoWakeFaswitch -> becomes reachable!).
-  const boundWake = await service.manageCliProxy({ action: 'bind', target: 'codex-cli', proxy: wakePort });
-  assert.equal(wokenCalls, 1, 'autoWakeFaswitch must launch FAswitch --autostart when port is down');
-  assert.equal(boundWake.ok, true);
-  assert.equal(boundWake.routes[0].effectiveMode, 'manual');
-  assert.equal(boundWake.routes[0].port, wakePort);
-  assert.equal(boundWake.routes[0].proxyReachable, true);
-
-  // Close `simulatedWakeServer` and disable autoWake to verify strict fail-closed `proxy-unavailable`.
-  await new Promise(resolve => simulatedWakeServer.close(resolve));
-  simulatedWakeServer = null;
-  strictConfig.autoWakeFaswitch = false;
-  const deadCheck = await service.manageCliProxy({ action: 'status', target: 'codex-cli' });
-  assert.equal(deadCheck.ok, false);
-  assert.equal(deadCheck.error.code, 'proxy-unavailable');
+  for (const action of ['bind', 'status']) {
+    const started = performance.now();
+    const launches = [];
+    childStarts.subscribe(observeLaunch);
+    let result;
+    try {
+      result = await observed.run(launches, () => service.manageCliProxy({ action, target: 'codex-cli', proxy: closedPort }));
+    } finally { childStarts.unsubscribe(observeLaunch); }
+    assert.deepEqual(launches.map(child => path.basename(child.spawnfile).toLowerCase()).filter(file => file !== 'netstat.exe'), []);
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'proxy-unavailable');
+    assert.equal(result.routes[0].effectiveMode, 'manual');
+    assert.equal(result.routes[0].port, closedPort);
+    assert.equal(result.routes[0].proxyReachable, false);
+    assert.ok(performance.now() - started < 1500, 'closed port must fail without waiting for recovery');
+  }
 
   // Bind to live port via CLI `proxy bind` command.
   const { stdout: bindStdout } = await execFileAsync(process.execPath, [
@@ -742,8 +731,8 @@ test('4. default agentAutoCleanup=true (respecting explicit false), auto GC, CLI
   });
   t.after(() => cliSvc.close());
   const convId = 'conv-cli-wait-1';
-  const runReceipt = await cliSvc.run({ name: '观察员1', target: 'codex-cli', lifetime: 'persistent', message: '后台等待唤醒' }, agyExtra(convId, workspace));
-  const obsRec = cliSvc.store.list().find(r => r.name === '观察员1');
+  const runReceipt = await cliSvc.run({ name: 'sample-h1', target: 'codex-cli', lifetime: 'persistent', message: '后台等待唤醒' }, agyExtra(convId, workspace));
+  const obsRec = cliSvc.store.list().find(r => r.name === 'sample-h1');
   await cliSvc.poll(obsRec.agentId);
   const obsCap = harness.capturedConfigs.get(obsRec.agentId);
 

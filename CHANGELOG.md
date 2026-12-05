@@ -1,5 +1,12 @@
 # 更新记录
 
+## 3.0.0
+
+- Codex、Claude 和 Agy 三端直接运行 CLI，任务不设执行时限。统一使用 `fac`、`fac-wait` 和八项 `fac_*` 工具，支持跨版本能力协商。
+- 移除第三方代理软件耦合。每端单独绑定代理端口或 URL，或显式选择 `direct`。缺少绑定、协议探测失败或本机监听进程无法核验时拒绝启动。Claude 的登录、探测和任务共用 `claudeConfigDir` 指定的独立凭据目录。
+- 修复冷启动时的工具发现与重连。支持批量 `kick`，并为三端提供 `authReady` 摘要，区分已登录、未登录和暂时无法核验。
+- 完成十项调度修复，覆盖派发、等待、回报投递、恢复和成员清理。
+
 ## 2.7.1
 
 - `futureaide_run` 和 `futureaide team run` 为新成员按叶名匹配 `presets` 中最长的前缀，补齐未传的派单参数。显式参数优先，已有成员沿用原绑定。
@@ -74,13 +81,13 @@ F12 完成十一项底层加固，覆盖任务调度、工作树保护和角色�
 本版完成从早期桌面单点桥接到 **Antigravity / Codex / Claude 三端主对话 × `codex-cli` / `claude-cli` / `agy-cli` 三极无头 CLI 军团** 的完整架构升级（早期 DSH 目标正式退居底层历史兼容）：
 
 - **三足鼎立全无头互调（新增 `agy-cli`）**：在无头 `codex-cli`、`claude-cli` 基础上正式接入无头反重力后端 `agy-cli`（另保留按需附着 `codex-desktop` 原生 RPC），Antigravity、Codex、Claude 三端主对话均可按同一套工具跨模型家族自由混编调度。
-- **2 参数极简派单、批量并发与 `timeout_minutes` 护栏**：`futureaide_run_agent` 与 `futureaide_create_agent` 支持只传 `role` + `message` 按角色自动排号（如 `后端1`、`后端2`）；支持 `tasks: [...]` 单次并发派发最多 20 名成员，并新增可选 `timeout_minutes`（1–240 分钟）单次执行限时保护。
+- **2 参数极简派单、批量并发与 `timeout_minutes` 护栏**：`futureaide_run_agent` 与 `futureaide_create_agent` 支持只传 `role` + `message` 按角色自动排号（如 `member-1`、`member-2`）；支持 `tasks: [...]` 单次并发派发最多 20 名成员，并新增可选 `timeout_minutes`（1–240 分钟）单次执行限时保护。
 - **Git `worktree` 独立分支与 `merge` 一键合入拆树**：并行派单支持 `worktree: true` 自动分配独立 Git 工作树防文件踩踏；`futureaide_team` 新增 `action: "merge"`，验收后一键将成员 `worktree` 改动合回主工作区并清理临时工作树，精简视图直接回显 `mergedFiles` 与 `summary`。
 - **`<50ms` 极薄回调桥 + `futureaide-wait` 零打扰唤醒**：无头 CLI 提问（`ask_parent`）与终报（`report_parent`）经本地极薄回调桥 `<50ms` 入库，派单回执返回合并 `wakeCmd`（`futureaide-wait`），支持 `barrier: "all" | "any"` 零轮询阻塞等待与内联正文直读。
 - **Win32 Job Object 内核进程笼 + 自动 GC**：无头 CLI 子进程树统一纳入 Windows Job Object 内核级进程笼，取消、超时或宿主退出时连根终止后台孙进程，实现 **0 孤儿进程残留**；一次性成员交付终报后自动清场。
-- **团队会议室黑板 `@` 跨级直问与记忆复活**：新增 `futureaide_board_post` / `futureaide_board_read`，支持 `@后端1`、`@团队长1/后端2` 跨层级点名唤醒或按原会话记忆原地复活对表；`send` / `answer` / `cancel` / `delete` 全面支持最长 160 字符跨级路径直控。
-- **`futureaide_team` 全生命周期统管**：集中提供整队接班收编（`adopt`）、撤将留兵或整树强停（`kick`）、跨级调岗（`reparent`）、FAswitch 切号/中断免报错断点续跑（`resume`）、无主散人巡检与清扫（`strays` / `sweep`）及隔离分支合入（`merge`）。
-- **三极 CLI 端口代理硬锁 + 实时 Token 账单与卡顿黄灯**：`futureaide_cli_proxy` 扩展支持 `codex-cli`、`claude-cli`、`agy-cli`、`all` 端口绑定与 FAswitch 档案防跑偏强校验（Fail-Closed TCP 探活）；极简视图新增紧凑耗时与 Token 账单格式化（如 `"18s · 14.2k tok"`，无用量时零多余字段）、剔除无意义 `"running"` 复读并标出静默超时 `stalled: true` 预警。
+- **团队会议室黑板 `@` 跨级直问与记忆复活**：新增 `futureaide_board_post` / `futureaide_board_read`，支持 `@member-1`、`@team-1/member-2` 跨层级点名唤醒或按原会话记忆原地复活对表；`send` / `answer` / `cancel` / `delete` 全面支持最长 160 字符跨级路径直控。
+- **`futureaide_team` 全生命周期统管**：集中提供整队接班收编（`adopt`）、撤将留兵或整树强停（`kick`）、跨级调岗（`reparent`）、账号切换/中断免报错断点续跑（`resume`）、无主散人巡检与清扫（`strays` / `sweep`）及隔离分支合入（`merge`）。
+- **三极 CLI 端口代理硬锁 + 实时 Token 账单与卡顿黄灯**：`futureaide_cli_proxy` 扩展支持 `codex-cli`、`claude-cli`、`agy-cli`、`all` 手工端口绑定与代理就绪校验（Fail-Closed TCP 探活）；极简视图新增紧凑耗时与 Token 账单格式化（如 `"18s · 14.2k tok"`，无用量时零多余字段）、剔除无意义 `"running"` 复读并标出静默超时 `stalled: true` 预警。
 
 ## 0.5.20 — 2026-11-18 · Claude CLI 中断和补充消息
 
@@ -130,7 +137,7 @@ F12 完成十一项底层加固，覆盖任务调度、工作树保护和角色�
 ## 0.5.15 — 2026-11-06 · 按名字调用无头 Claude
 
 - Codex 和 Claude 对话现在都能通过 `target: "claude-cli"` 派单给官方 `claude -p`。创建名字时不启动模型；派单在后台执行，同名助手的后续任务和回答接续原会话。
-- `futureaide_status` 列出四个模型和具体的就绪原因。CLI 使用自己的登录和 FAswitch 当前档案的代理设置。可指定模型与思考强度，省略模型时由 CLI 选择，实际模型以启动事件为准。
+- `futureaide_status` 列出四个模型和具体的就绪原因。CLI 使用自己的登录和 独立绑定的代理设置。可指定模型与思考强度，省略模型时由 CLI 选择，实际模型以启动事件为准。
 - `ask_parent` 和 `report_parent` 回到派单的聊天；普通回复留在历史，交付由显式 final 报告完成。权限固定为 `auto`，需要审批的操作会被拒绝，可在 `inspect` 查看。Windows 取消会核对并停止所属进程树。清理名字时保留 CLI 的原生历史。
 - 已用 Claude 对话和 Codex 分别完成真实派单，抽样观察的无头进程连接均经过端口 17911。全量抓包、登录和刷新令牌的出口，以及其他模型与强度组合待验证。
 - 升级后若旧监工 `scoped-worker` 仍在运行，已排队的 `claude-cli` 任务会停在队列里。请重启监工，让它加载新版。
@@ -154,7 +161,7 @@ F12 完成十一项底层加固，覆盖任务调度、工作树保护和角色�
 - 收尾：删除后的核对把 `thread/read` 的“thread not loaded”视为已删除；没有 binding 的名字直接算清理完成；首次 rollout 未写入时观察按运行中处理，不闪 reconnecting；后续消息的 marker 也放最后。README 与 SKILL 记录取消不会杀掉 Codex 已启动的 shell 命令。Codex 宿主身份只比较 `application`，旧记录的 `dataRoot` 不再参与比较；清理时 `thread not loaded` 和 `codex-thread-not-found` 都按已删除处理。
 - 观察：改用 `thread/read`、`thread/turns/list`、`thread/list` 组装状态、消息和文件改动；原生子线程按 `thread/list.parentThreadId` 入树，不再读 `state_5.sqlite`、`thread_history_1.sqlite` 或 rollout 文件。`thread/list` 的 `sourceKinds` 显式包含 subAgent 各类型。线程 `updatedAt`/状态未变时复用上轮结果，不重复拉 turns 和子线程；冷线程 resume 使用 `excludeTurns`，turn 页只取最新 20 条。
 - 调用方验证与回报送达：Codex owner 的读取、问答/报告通知统一走一个入口，优先原生 RPC；桌面没有调试端口（`codex-native-rpc-unavailable`）时退回 app-tools，普通 Codex 对话调 DSH 的基础场景不变。写入失败不自动重试，结果不明仍走 `unknown` 语义；线程在当前档案不存在时通知转 `blocked` 终态、保留报告正文并在 list 给出原因，瞬时不可用继续等待重试。
-- 状态与错误：`status` 的 Codex 就绪来自一次真实的 `thread/list` 读类 RPC；没有调试端口时给出 `codex-native-rpc-unavailable`，文字提示从 FAswitch 打开 Codex。当前档案里看不到受管线程时返回 `codex-thread-not-found` 并终止该任务的重试，不再无限轮询。
+- 状态与错误：`status` 的 Codex 就绪来自一次真实的 `thread/list` 读类 RPC；没有调试端口时给出 `codex-native-rpc-unavailable`，文字提示打开 Codex Desktop。当前档案里看不到受管线程时返回 `codex-thread-not-found` 并终止该任务的重试，不再无限轮询。
 - 删除：删掉锚点解析、`create_thread` 路径、`state_5` / rollout 读取函数和 `thread_source` / `agent_created_thread` 删除保护。删除保护改为核对名单绑定与线程 `cwd`，并沿 `thread/list.parentThreadId` 核对整棵受管树。
 - 测试：新增按 app-server v2 schema 形状构造的假 RPC 测试，覆盖创建参数、无模型/权限字段、运行中 steer、冷线程 resume、父线程过滤、删除顺序、缺失线程终端语义、调用方验证与回报送达的 RPC 优先/回退。
 
@@ -276,7 +283,7 @@ F12 完成十一项底层加固，覆盖任务调度、工作树保护和角色�
 - 宿主选择收窄为 DSH，默认使用 `DSH_HOME` 或 `~/.dsh`；移除旧 FutureAide 应用的自动发现、运行日志/端口文件和旧环境变量覆盖，不再接受 `target: auto` / `futureaide`。
 - 显式实例须标识原生 DSH，失效或无效时不转向其他应用；保留 DSH 维护 CLI、现用 slash / dot API 适配、工具名称及存量状态字段。
 - 本项是宿主兼容清理，不是 `Transport closed` 根因修复。
-- 补充断连调查结论：本次现场由独立定时清理器误杀静默 MCP 引发，已在该清理器中修正并恢复调用。说明先停止误杀、再重建已关闭连接；不将 worker 修补或重启入口混称为根因修复。
+- 补充断连排查结论：本次现场由独立定时清理器误杀静默 MCP 引发，已在该清理器中修正并恢复调用。说明先停止误杀、再重建已关闭连接；不将 worker 修补或重启入口混称为根因修复。
 - 修复维护入口与正式安装使用不同默认配置的问题：维护 CLI 优先使用本安装的 `.runtime/config.json`；找不到安装配置时明确报错，避免无意创建另一份桥接凭据。
 - 桌面桥接安装在写入前检查已有凭据和托管状态目录，拒绝静默改绑；显式迁移使用 `--rebind`，同一绑定仍可正常热更新和 `--refresh`。兼容 DSH 将长路径写成双引号反斜杠折行，避免合法绑定被误判无法验证。
 

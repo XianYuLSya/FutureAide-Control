@@ -1,5 +1,5 @@
 import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
-import { publicRouteSummary } from './cli-proxy.mjs';
+import { publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -67,36 +67,29 @@ export function createClaudeCliBackend(record, deps = {}) {
     if (deps.writeNativeState(value) === false) throw fail('agent-not-found', 'The managed Claude name was removed.');
   };
   const callbacksReady = () => typeof deps.readParentSubmissions === 'function' && typeof deps.claudeReportConfig === 'function';
-  // One backend instance per operation. Readiness is fresh on the next status
-  // or dispatch, while a single creation does not repeatedly spawn auth probes.
-  let checked;
-  let catalog;
-  async function preflightInfo({ fresh = false } = {}) {
-    if (fresh) checked = undefined;
+  async function preflightInfo({ checkProxy } = {}) {
+    const resolveRoute = checkProxy ? options => (deps.resolveRoute ?? resolveCliRoute)({ ...options, checkProxy })
+      : deps.resolveRoute;
     const options = {
       ...(deps.config?.claudeCliPath ? { cliPath: deps.config.claudeCliPath } : {}),
       ...(deps.config !== undefined ? { config: deps.config } : {}),
-      ...(deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : {}),
+      ...(resolveRoute ? { resolveRoute } : {}),
     };
-    checked ??= Object.keys(options).length ? runner.probeClaudeCli(options) : runner.probeClaudeCli();
     let result;
-    try {
-      result = await checked;
-    } catch (error) {
-      checked = undefined;
-      if (error?.route) error.route = publicRouteSummary(error.route);
+    try { result = await runner.probeClaudeCli(options); }
+    catch (error) {
+      if (error?.route && (error.route.proxyUrl !== undefined || !error.route.proxy)) {
+        error.route = publicRouteSummary(error.route);
+      }
       throw error;
     }
-    if (!result?.cli) {
-      checked = undefined;
-      throw fail('claude-cli-not-found', 'The Claude Code CLI was not found.',
-        result?.route ? { route: publicRouteSummary(result.route) } : undefined);
-    }
-    if (result.auth?.loggedIn === false) {
-      checked = undefined;
-      throw fail('claude-cli-auth-required', 'The Claude Code CLI is not signed in. ' + cliLoginGuidance('claude-cli'),
-        result?.route ? { route: publicRouteSummary(result.route) } : undefined);
-    }
+    if (!result?.cli) throw fail('claude-cli-not-found', 'The Claude Code CLI was not found.',
+      result?.route ? { route: publicRouteSummary(result.route) } : undefined);
+    if (result.auth?.loggedIn === false) throw fail('claude-cli-auth-required',
+      'The Claude Code CLI is not signed in. ' + cliLoginGuidance('claude-cli'), {
+        authReady: result.authReady ?? null,
+        ...(result.route ? { route: publicRouteSummary(result.route) } : {}),
+      });
     return result;
   }
   async function preflight(options) {
@@ -204,6 +197,7 @@ export function createClaudeCliBackend(record, deps = {}) {
       if (!load().created) info = await preflightInfo(probeOptions);
       return { identity: { application: 'claude-cli' }, methods: BACKEND_METHODS,
         treeProtocol: 1, reportProtocol: callbacksReady() ? 1 : null,
+        ...(typeof info?.authReady === 'boolean' ? { authReady: info.authReady } : {}),
         ...(info?.route ? { route: publicRouteSummary(info.route) } : {}) };
     },
     async create() {
@@ -285,7 +279,7 @@ export function createClaudeCliBackend(record, deps = {}) {
       return readEndedCompactSwitch({ record: load(), value: state(), runId, directory: directory(runId),
         refresh, readTurn: runner.readClaudeTurn, nativeSessionKey: 'cliSessionId' });
     },
-    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority,
+    async deliver({ requestId, message, model, explicitModel, priority,
       writeBlockReason, compactSwitchFrom }) {
       if (!message?.trim() || !requestId || (explicitModel === true && !model?.model) || (model && !model.model)) {
         throw fail('invalid-dispatch', 'A request id, message and consistent model selection are required.', { terminal: true });
@@ -326,18 +320,13 @@ export function createClaudeCliBackend(record, deps = {}) {
       try {
         const current = load();
         const callerEnv = { ...mcpConfig?.callerEnv, FUTUREAIDE_MANAGED_TARGET: 'claude-cli' };
-        const turnDeps = deps.resolveRoute || probed.route
-          ? { ...(deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : {}), ...(probed.route ? { route: probed.route } : {}) }
-          : undefined;
         const result = await runner.startClaudeTurn({ callerEnv, cli, directory: dir, workspace: current.workspace, name: current.name,
           requestId, compactSwitchFrom, sessionId,
           resume: !compactSwitchFrom && value.started === true, message, model: model?.model,
           effort: model?.reasoningEffort, mcpConfig, config: deps.config, stagedControl: true,
           managedResources, priority,
-          timeoutMs: timeoutMs ?? current.task?.turnTimeoutMs ?? current.turnTimeoutMs,
-          timeoutMinutes: timeoutMinutes ?? current.task?.turnTimeoutMinutes ?? current.turnTimeoutMinutes,
           ...(typeof writeBlockReason === 'function' ? { writeBlockReason } : {}) },
-          turnDeps);
+          deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : undefined);
         if (result?.accepted !== true && !result?.duplicate) throw fail('claude-cli-start-refused', 'The CLI worker refused the turn.', { terminal: true });
       } catch (error) {
         request.status = error.terminal ? 'rejected' : error.retryable || error.retryableRead ? 'retryable' : 'unknown';
@@ -372,17 +361,10 @@ export function createClaudeCliBackend(record, deps = {}) {
         : { state: 'running', ...(request?.status === 'accepted' ? { correlation: 'request-id' } : {}) };
     },
     models: visibleModelReader('claude-cli', () => deps.config, async () => {
-      catalog ??= (async () => {
-        const probed = await preflightInfo();
-        return runner.discoverClaudeModels({
-          cli: probed.cli,
-          workspace: load().workspace,
-          ...(probed.route ? { route: probed.route } : {}),
-          ...(deps.config !== undefined ? { config: deps.config } : {}),
-          ...(deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : {}),
-        });
-      })();
-      try { return await catalog; } catch (error) { catalog = undefined; throw error; }
+      const probed = await preflightInfo();
+      return runner.discoverClaudeModels({
+        cli: probed.cli, workspace: load().workspace, config: deps.config, resolveRoute: deps.resolveRoute,
+      });
     }),
     async model() {
       const value = state(); await refresh(value); return value.currentModel;

@@ -3,10 +3,9 @@ import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/prom
 import { homedir, totalmem } from 'node:os';
 import path from 'node:path';
 import { claudeCallbackReminderMs } from './claude-report-reminder.mjs';
-import { normalizeProxySpec } from './cli-proxy.mjs';
+import { normalizeProxySpec, resolveCliRoute } from './cli-proxy.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { randomBytes } from 'node:crypto';
-import { DEFAULT_TIMEOUT_TIERS, normalizeTimeoutTiers } from './turn-timeout.mjs';
 import { loadModelSettings } from './visible-models.mjs';
 
 export async function maintenanceConfigPath(explicit, sourceRoot) {
@@ -52,18 +51,74 @@ const resourceLimits = {
 const resourceFields = Object.keys(resourceLimits);
 const resourceDefaults = Object.fromEntries(Object.entries(resourceLimits)
   .map(([field, { defaultValue }]) => [field, defaultValue]));
-const cliRouteFields = ['faswitchHome', 'cliRoutes', 'codexCliPath', 'claudeCliPath', 'agyCliPath', 'codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort', 'requireProxy', 'autoWakeFaswitch'];
+const cliRouteFields = ['cliRoutes', 'codexCliPath', 'claudeCliPath', 'claudeConfigDir', 'agyCliPath', 'codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort', 'requireProxy'];
+const proxyFields = {
+  'codex-cli': ['codexCliProxy', 'codexCliProxyPort'],
+  'claude-cli': ['claudeCliProxy', 'claudeCliProxyPort'],
+  'agy-cli': ['agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort'],
+};
 const codexServiceTierFields = ['codexServiceTier', 'codexCliServiceTier', 'serviceTier'];
 const codexHomeFields = ['codexFallbackHomes', 'codexHomes', 'codexHomeCooldownMs'];
 // Preserve which field supplied the normalized list through profile inheritance.
 const EXPLICIT_CODEX_HOMES = Symbol('explicitCodexHomes');
-const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', 'turnTimeoutMinutes', 'turnTimeoutMs', 'timeoutTiers', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
+const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
 
 export function normalizeDisabledTargets(value) {
   if (!Array.isArray(value)) return [];
   return [...new Set(value.filter(entry => typeof entry === 'string')
     .map(entry => entry.trim().toLowerCase())
     .filter(target => ACTIVE_TARGETS.includes(target)))];
+}
+
+// Persist binding inputs, including a low-level caller's explicit launch request.
+export function cliLaunchConfig(config, route, target) {
+  if (config != null) {
+    const binding = config.cliRoutes?.[target] ?? (target === 'agy-cli' ? config.cliRoutes?.antigravity : undefined);
+    return { ...pick(config, ['requireProxy', ...proxyFields[target]]),
+      ...(binding !== undefined ? { cliRoutes: { [target]: binding } } : {}) };
+  }
+  const explicit = route && (route.source === undefined || route.source === 'explicit')
+    && route.ok !== false && !route.implicitDirect;
+  if (!explicit) return {};
+  const binding = route.mode === 'direct' ? 'direct' : route.mode === 'proxy' ? route.proxyUrl : undefined;
+  return binding === undefined ? {} : { cliRoutes: { [target]: binding } };
+}
+
+export async function resolveCliLaunchRoute({ target, config, env, checkProxy, resolveRoute = resolveCliRoute }) {
+  const binding = cliLaunchConfig(config, undefined, target);
+  const resolved = await resolveRoute({ target, config: binding, env, requireProxy: binding.requireProxy === true,
+    ...(checkProxy ? { checkProxy } : {}) });
+  if (!resolved.ok || resolved.mode === 'proxy' || (resolved.mode === 'direct' && !resolved.implicitDirect)) return resolved;
+  return { ok: false, code: 'proxy-required', mode: 'none', source: 'none', proxyReachable: false,
+    error: 'An explicit direct route or a verified proxy is required for ' + target + '.' };
+}
+
+// A managed turn resolves and persists the same binding inputs. The worker
+// can then repeat the protocol and listener checks from that snapshot.
+export async function prepareCliTurnRoute({ target, config, inputRoute, env, resolveRoute, checkProxy }) {
+  if (resolveRoute?.prepareTurn) {
+    ({ config, resolveRoute } = await resolveRoute.prepareTurn());
+  }
+  const routeConfig = cliLaunchConfig(config, inputRoute, target);
+  const route = await resolveCliLaunchRoute({ target, config: routeConfig, env, resolveRoute, checkProxy });
+  return { config, routeConfig, route };
+}
+
+export async function recheckCliProbeRoute(resolve, expected) {
+  const current = await resolve();
+  if (!current.ok) return current;
+  const bindingFields = ['mode', 'source', 'configuredVia', 'proxyUrl', 'port', 'proxyPid', 'codexHome'];
+  if (bindingFields.every(key => current[key] === expected[key])) return current;
+  return { ...current, ok: false, code: 'proxy-unavailable', proxyReachable: false,
+    error: 'The CLI route changed during the status probe. Retry status for the current route.' };
+}
+
+export async function cliTurnConfig(turn, env) {
+  // Older turn.route values are observations. Only binding inputs may authorize a launch.
+  if (turn.routeConfig != null) return turn.routeConfig;
+  if (env?.FUTUREAIDE_CONFIG) {
+    return loadManagedRosterConfig(env.FUTUREAIDE_CONFIG, env.FUTUREAIDE_ROSTER_PATH);
+  }
 }
 
 function validateOptionalPath(value, field) {
@@ -155,27 +210,31 @@ const targetFields = ['futureaideSessionId', 'codexThreadId'];
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 export const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-const presetFields = ['target', 'model', 'effort', 'lifetime', 'worktree', 'timeout'];
-const presetTimeoutTiers = Object.keys(DEFAULT_TIMEOUT_TIERS);
+const presetFields = ['target', 'model', 'effort', 'lifetime', 'worktree'];
 
 function validatePresets(value = {}, profile) {
   const field = profile === undefined ? 'presets' : `profiles.${profile}.presets`;
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`${field} must be an object mapping name prefixes to presets.`);
   }
+  const presets = Object.create(null);
   for (const [key, entry] of Object.entries(value)) {
     if (!key || /[/\p{Cc}]/u.test(key)) {
       throw new Error(`${field} key ${JSON.stringify(key)} must be non-empty and contain no slash or control characters.`);
     }
-    if (entry === null && profile !== undefined) continue;
+    if (entry === null && profile !== undefined) {
+      presets[key] = null;
+      continue;
+    }
     const prefix = `${field}.${key}`;
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.keys(entry).length) {
       throw new Error(`${prefix} must be a non-empty object.`);
     }
-    for (const name of Object.keys(entry)) {
+    const { timeout, ...preset } = entry;
+    for (const name of Object.keys(preset)) {
       if (!presetFields.includes(name)) throw new Error(`${prefix}.${name} is not a supported preset field.`);
     }
-    const { target, model, effort, lifetime, worktree, timeout } = entry;
+    const { target, model, effort, lifetime, worktree } = preset;
     if (target !== undefined && !cliTargets.includes(target)) {
       throw new Error(`${prefix}.target must be codex-cli, claude-cli, or agy-cli.`);
     }
@@ -191,11 +250,9 @@ function validatePresets(value = {}, profile) {
     if (worktree !== undefined && typeof worktree !== 'boolean') {
       throw new Error(`${prefix}.worktree must be true or false.`);
     }
-    if (timeout !== undefined && !presetTimeoutTiers.includes(timeout) && !(Number.isSafeInteger(timeout) && timeout > 0)) {
-      throw new Error(`${prefix}.timeout must be low, medium, max, or a positive integer in minutes.`);
-    }
+    presets[key] = preset;
   }
-  return value;
+  return presets;
 }
 
 function cliConfig(value, filename, profile) {
@@ -219,35 +276,27 @@ function cliConfig(value, filename, profile) {
   if (value.antigravityColdStartMonitor !== undefined && typeof value.antigravityColdStartMonitor !== 'boolean') throw new Error('antigravityColdStartMonitor must be true or false.');
   const compactSwitchMcpEntry = validateOptionalPath(value.compactSwitchMcpEntry, 'compactSwitchMcpEntry');
   if (value.antigravityCallerTokenFile !== undefined) validateOptionalPath(value.antigravityCallerTokenFile, 'antigravityCallerTokenFile');
-  if (value.faswitchHome !== undefined) validateOptionalPath(value.faswitchHome, 'faswitchHome');
   if (value.codexCliPath !== undefined) validateOptionalPath(value.codexCliPath, 'codexCliPath');
   if (value.claudeCliPath !== undefined) validateOptionalPath(value.claudeCliPath, 'claudeCliPath');
+  const claudeConfigDir = validateOptionalPath(value.claudeConfigDir, 'claudeConfigDir');
   if (value.agyCliPath !== undefined) validateOptionalPath(value.agyCliPath, 'agyCliPath');
-  const timeoutTiers = normalizeTimeoutTiers(value.timeoutTiers);
-  if (value.turnTimeoutMinutes !== undefined && (typeof value.turnTimeoutMinutes !== 'number' || !Number.isFinite(value.turnTimeoutMinutes) || value.turnTimeoutMinutes < 0)) {
-    throw new Error('turnTimeoutMinutes must be a non-negative finite number.');
-  }
-  if (value.turnTimeoutMs !== undefined && (typeof value.turnTimeoutMs !== 'number' || !Number.isFinite(value.turnTimeoutMs) || value.turnTimeoutMs < 0)) {
-    throw new Error('turnTimeoutMs must be a non-negative finite number.');
-  }
   if (value.cliRoutes !== undefined) validateCliRoutes(value.cliRoutes);
   if (value.requireProxy !== undefined && typeof value.requireProxy !== 'boolean') throw new Error('requireProxy must be true or false.');
-  if (value.autoWakeFaswitch !== undefined && typeof value.autoWakeFaswitch !== 'boolean') throw new Error('autoWakeFaswitch must be true or false.');
   for (const field of ['codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort']) {
     if (value[field] !== undefined) normalizeProxySpec(value[field]);
   }
   // A wait that is not a whole number of milliseconds cannot be scheduled; 0 is allowed
   // and means the first definite absence is enough.
   if (value.claudeCallbackReminderMs !== undefined) claudeCallbackReminderMs(value.claudeCallbackReminderMs);
-  const { target, dataRoot, dshDataRoot, baseUrl, launchUrl, instanceFile, preferredInstanceFile,
-    hostBridgeFile, managedStateDirectory, dshDefaultModelOnly, teamConfigPath, codexHomes, ...active } = value;
+  const active = pick(value, ['workspace', ...targetFields, ...transportFields, ...behaviorFields]);
+  delete active.codexHomes; // Account homes are normalized below.
   const codexFallbackHomes = resolveCodexFallbackHomes(value, {}, path.dirname(filename));
   if (value.codexHomeCooldownMs !== undefined) resolveCodexHomeCooldownMs(value);
   return { ...active, presets: validatePresets(value.presets, profile),
+    ...(claudeConfigDir !== undefined ? { claudeConfigDir: path.resolve(path.dirname(filename), claudeConfigDir) } : {}),
     ...(codexFallbackHomes !== undefined ? { codexFallbackHomes, [EXPLICIT_CODEX_HOMES]: usesExplicitCodexHomes(value, {}) } : {}),
     ...(compactSwitchMcpEntry !== undefined
-      ? { compactSwitchMcpEntry: path.resolve(path.dirname(filename), compactSwitchMcpEntry) } : {}),
-    ...(timeoutTiers !== undefined ? { timeoutTiers } : {}) };
+      ? { compactSwitchMcpEntry: path.resolve(path.dirname(filename), compactSwitchMcpEntry) } : {}) };
 }
 
 /** Defaults on for unsubscribe, EOF shutdown, cold reads and monitor recovery.
@@ -365,13 +414,14 @@ export async function loadConfig(filename, profile) {
     return {
       hostBridgeFile: path.join(path.dirname(filename), 'state', 'futureaide-local.json'),
       ...resourceDefaults,
-      ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields, 'compactSwitchMcpEntry', 'turnTimeoutMinutes', 'turnTimeoutMs']),
+      ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields, 'compactSwitchMcpEntry']),
       ...inheritedServiceTiers,
       ...selected,
       ...codexHomeSettings(envCodexHomes, selected, supplied),
       codexHomeCooldownMs: resolveCodexHomeCooldownMs({ ...supplied, ...selected }),
       ...await loadModelSettings({ filename, profileFile, useDefault: useDefaultModels }),
       ...(mergedCliRoutes ? { cliRoutes: mergedCliRoutes } : {}),
+      requireProxy: selected.requireProxy ?? supplied.requireProxy ?? true,
       ...cleanupSettings(supplied, selectedValue), profile,
       // A selected profile overrides the base value it inherits; the switch is on by
       // default so an older configuration keeps releasing.
@@ -383,7 +433,6 @@ export async function loadConfig(filename, profile) {
       antigravityColdStartMonitor: antigravityColdStartMonitor(selected.antigravityColdStartMonitor,
         antigravityColdStartMonitor(supplied.antigravityColdStartMonitor)),
       ...(antigravityCallerTokenFile !== undefined ? { antigravityCallerTokenFile } : {}),
-      timeoutTiers: { ...DEFAULT_TIMEOUT_TIERS, ...supplied.timeoutTiers, ...selected.timeoutTiers },
       presets: Object.fromEntries(Object.entries({ ...supplied.presets, ...selected.presets })
         .filter(([, entry]) => entry !== null)),
       defaultEffort: selected.defaultEffort ?? supplied.defaultEffort ?? 'max',
@@ -404,13 +453,13 @@ export async function loadConfig(filename, profile) {
     codexHomeCooldownMs: resolveCodexHomeCooldownMs(supplied),
     ...await loadModelSettings({ filename, useDefault: useDefaultModels }),
     ...cleanupSettings(supplied), profile: null,
+    requireProxy: supplied.requireProxy ?? true,
     idleSessionCleanup: idleSessionCleanup(supplied.idleSessionCleanup),
     teamBoard: teamBoard(supplied.teamBoard),
     claudeCallbackReminderMs: claudeCallbackReminderMs(supplied.claudeCallbackReminderMs),
     disabledTargets: normalizeDisabledTargets(supplied.disabledTargets),
     antigravityColdStartMonitor: antigravityColdStartMonitor(supplied.antigravityColdStartMonitor),
     ...(antigravityCallerTokenFile !== undefined ? { antigravityCallerTokenFile } : {}),
-    timeoutTiers: { ...DEFAULT_TIMEOUT_TIERS, ...supplied.timeoutTiers },
     defaultEffort: supplied.defaultEffort ?? 'max',
     modelDefaultEfforts: mergeEfforts(FACTORY_MODEL_DEFAULT_EFFORTS, supplied.modelDefaultEfforts),
     stateDirectory: path.join(path.dirname(filename), 'state'),
@@ -497,30 +546,18 @@ const LEGACY_PROXY_KEYS = {
 
 /**
  * Atomically persist CLI route bindings into `config.configFile` and synchronize
- * the in-memory `config` object. Passing `resetToFaswitch: true` removes manual
- * overrides so resolution resumes following FAswitch automatically.
+ * the in-memory configuration.
  */
-export async function updateCliRoutes(config, { targets = [], value, resetToFaswitch = false } = {}) {
+export async function updateCliRoutes(config, { targets = [], value } = {}) {
   const filename = configPath(config?.configFile);
   const raw = await readConfiguration(filename, { optional: true });
   const nextRoutes = raw.cliRoutes && typeof raw.cliRoutes === 'object' && !Array.isArray(raw.cliRoutes)
     ? { ...raw.cliRoutes }
     : {};
+  normalizeProxySpec(value);
   for (const target of targets) {
-    if (resetToFaswitch) {
-      delete nextRoutes[target];
-      for (const legacyKey of LEGACY_PROXY_KEYS[target] ?? []) {
-        delete raw[legacyKey];
-        if (config && typeof config === 'object') delete config[legacyKey];
-      }
-    } else {
-      normalizeProxySpec(value);
-      nextRoutes[target] = value;
-      for (const legacyKey of LEGACY_PROXY_KEYS[target] ?? []) {
-        delete raw[legacyKey];
-        if (config && typeof config === 'object') delete config[legacyKey];
-      }
-    }
+    nextRoutes[target] = value;
+    for (const key of LEGACY_PROXY_KEYS[target] ?? []) delete raw[key];
   }
   if (Object.keys(nextRoutes).length > 0) {
     raw.cliRoutes = nextRoutes;
@@ -532,6 +569,9 @@ export async function updateCliRoutes(config, { targets = [], value, resetToFasw
   await writeFile(temp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
   await replaceStateFile(temp, filename);
   if (config && typeof config === 'object') {
+    for (const target of targets) {
+      for (const key of LEGACY_PROXY_KEYS[target] ?? []) delete config[key];
+    }
     if (Object.keys(nextRoutes).length > 0) config.cliRoutes = { ...nextRoutes };
     else delete config.cliRoutes;
   }

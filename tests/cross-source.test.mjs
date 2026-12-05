@@ -125,13 +125,13 @@ test('the shared registration mounts eight management tools with a trusted calle
   const client = await connectSurface(t, server => registerScopedTools(server, { service,
     extraFor: async () => ({ [TRUSTED_CALLER]: { source: 'claude-desktop', nativeSessionId: 'native-1', workspace } }) }));
   assert.deepEqual((await client.listTools()).tools.map(item => item.name), [
-    'futureaide_run', 'futureaide_wait', 'futureaide_answer', 'futureaide_list',
-    'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect',
+    'fac_run', 'fac_wait', 'fac_answer', 'fac_list',
+    'fac_board', 'fac_team', 'fac_status', 'fac_inspect',
   ]);
-  const forged = await client.callTool({ name: 'futureaide_status', arguments: { sessionId: OTHER } });
+  const forged = await client.callTool({ name: 'fac_status', arguments: { sessionId: OTHER } });
   assert.equal(JSON.parse(forged.content[0].text).error.code, 'invalid-arguments');
   assert.deepEqual(seen, []);
-  const result = await client.callTool({ name: 'futureaide_status' });
+  const result = await client.callTool({ name: 'fac_status' });
   assert.equal(result.isError, undefined);
   assert.deepEqual(JSON.parse(result.content[0].text), { ready: true, backends: [], capacity: {} });
   assert.equal(seen[0][TRUSTED_CALLER].nativeSessionId, 'native-1', 'the handler got the verified caller, not tool args');
@@ -143,7 +143,7 @@ test('the management hook builds the trusted context from the connection', async
   const client = await connectSurface(t, server => mount({ server,
     caller: async () => ({ sessionId: 'native-9', cwd: workspace, pid: 42 }), trusted: async () => undefined }));
   assert.equal((await client.listTools()).tools.length, 8);
-  assert.equal((await client.callTool({ name: 'futureaide_status' })).isError, undefined);
+  assert.equal((await client.callTool({ name: 'fac_status' })).isError, undefined);
   assert.equal(received[0][TRUSTED_CALLER].nativeSessionId, 'native-9');
   assert.equal(received[0][TRUSTED_CALLER].source, 'claude-desktop');
   await assert.rejects(claudeTrustedCaller({ trusted: async () => ({}), caller: async () => undefined }),
@@ -1371,7 +1371,7 @@ test('a report whose Claude session stays away is reminded once, kept as debt, a
     assert.match(notices[0].body, /「remind」/);
     assert.match(notices[0].body, new RegExp(claude.sessionId.slice(0, 8)));
     assert.match(notices[0].body, /verified final artifact/);
-    assert.match(notices[0].body, /futureaide_inspect\(view="messages"\)/);
+    assert.match(notices[0].body, /fac_inspect\(view="messages"\)/);
     delivery = f.store.get('remind').task.reports[0].delivery;
     assert.equal(delivery.state, 'pending', 'the reminder never marks the original report delivered');
     assert.equal(delivery.error.code, 'callback-target-missing', 'its own retry and read-back are kept');

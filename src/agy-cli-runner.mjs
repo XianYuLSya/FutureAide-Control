@@ -1,4 +1,3 @@
-import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 // Headless Google Antigravity CLI (`agy -p ... --output-format stream-json`) runner utilities.
 //
 // Runs one detached worker per turn inside the agent's private request directory with:
@@ -6,17 +5,18 @@ import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 //   - Fail-closed proxy verification via `cli-proxy.mjs`
 //   - Win32 Job Object process cage & orphan tree cleanup via `process-cage.mjs`
 //   - Official `agy` NDJSON stream folding (`init`, `step_update`, `result`)
-//   - Normalized token billing (`usage`) and single-turn timeout enforcement
+//   - Normalized token billing (`usage`)
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { buildCliProxyEnv, publicRouteSummary, redactProxyCredentials, resolveCliRoute } from './cli-proxy.mjs';
-import { previousTurnActivity, quotaTurnError } from './codex-cli-runner.mjs';
+import { buildCliProxyEnv, publicRouteSummary, redactProxyCredentials } from './cli-proxy.mjs';
+import { cliLaunchConfig, prepareCliTurnRoute, resolveCliLaunchRoute } from './config.mjs';
+import { previousTurnActivity, quotaTurnError, statusProbeRouteGuard } from './codex-cli-runner.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import * as processCage from './process-cage.mjs';
@@ -33,7 +33,6 @@ const execFileAsync = promisify(execFile);
 
 export const AGY_CLI_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const AGY_MODEL_TIER_SUFFIX = /-(low|medium|high|xhigh|max)$/i;
-export const DEFAULT_TURN_TIMEOUT_MS = resolveTurnTimeoutMs();
 export const MAX_MESSAGE_TEXT = 8000;
 export const MAX_LAST_STEP_CHARS = 50;
 export const MAX_STORED_MESSAGES = 400;
@@ -151,32 +150,32 @@ export function normalizeCliSpec(cli) {
   return undefined;
 }
 
-export { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 
-function toNonNegInt(value, fallback = 0) {
+function toNonNegInt(value, fallback) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return fallback;
   const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.round(num) : fallback;
+  return Number.isSafeInteger(num) && num >= 0 ? num : fallback;
+}
+
+export const AGY_TOKEN_FIELDS = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens'];
+
+function agyCounters(src = {}) {
+  return {
+    inputTokens: toNonNegInt(src.input_tokens ?? src.inputTokens ?? src.prompt_tokens),
+    outputTokens: toNonNegInt(src.output_tokens ?? src.outputTokens ?? src.completion_tokens),
+    cachedTokens: toNonNegInt(src.cache_read_tokens ?? src.cache_read_input_tokens ?? src.cached_input_tokens ?? src.cachedTokens),
+    totalTokens: toNonNegInt(src.total_tokens ?? src.totalTokens),
+  };
 }
 
 export function normalizeAgyUsage(raw, prev = null, { startedAt, durationSec: explicitDurationSec, nowMs = Date.now() } = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const inputTokens = toNonNegInt(
-    src.input_tokens ?? src.inputTokens ?? src.prompt_tokens,
-    prev?.inputTokens ?? 0,
-  );
-  const outputTokens = toNonNegInt(
-    src.output_tokens ?? src.outputTokens ?? src.completion_tokens,
-    prev?.outputTokens ?? 0,
-  );
-  const cachedTokens = toNonNegInt(
-    src.cache_read_tokens ?? src.cache_read_input_tokens ?? src.cached_input_tokens ?? src.cachedTokens,
-    prev?.cachedTokens ?? 0,
-  );
+  const counters = agyCounters(src);
+  const inputTokens = counters.inputTokens ?? prev?.inputTokens ?? 0;
+  const outputTokens = counters.outputTokens ?? prev?.outputTokens ?? 0;
+  const cachedTokens = counters.cachedTokens ?? prev?.cachedTokens ?? 0;
   const cacheWrite = toNonNegInt(src.cache_creation_input_tokens ?? src.cache_write_tokens, 0);
-  const rawTotal = src.total_tokens ?? src.totalTokens;
-  const totalTokens = Number.isFinite(Number(rawTotal)) && Number(rawTotal) >= 0
-    ? Math.round(Number(rawTotal))
-    : inputTokens + outputTokens + cachedTokens + cacheWrite;
+  const totalTokens = counters.totalTokens ?? inputTokens + outputTokens + cachedTokens + cacheWrite;
 
   let durationSec = prev?.durationSec ?? 0;
   const rawSec = explicitDurationSec ?? src.duration_seconds ?? src.durationSec;
@@ -192,6 +191,32 @@ export function normalizeAgyUsage(raw, prev = null, { startedAt, durationSec: ex
     }
   }
   return { inputTokens, outputTokens, cachedTokens, totalTokens, durationSec };
+}
+
+const usageByStep = new WeakMap();
+
+function nativeUsageSample(state, cid) {
+  const conversationId = typeof cid === 'string' && cid.trim() ? cid.trim() : undefined;
+  if (conversationId && state.usageSample?.conversationId && state.usageSample.conversationId !== conversationId) {
+    delete state.usageSample;
+    usageByStep.delete(state);
+  }
+  const sample = state.usageSample ??= { stepTotals: {} };
+  if (conversationId) sample.conversationId = conversationId;
+  return sample;
+}
+
+function recordStepUsage(state, sample, stepKey, raw) {
+  let byStep = usageByStep.get(state);
+  if (!byStep) usageByStep.set(state, byStep = new Map());
+  const prior = byStep.get(stepKey) ?? {};
+  const counters = agyCounters(raw);
+  for (const field of AGY_TOKEN_FIELDS) {
+    if (counters[field] === undefined) continue;
+    sample.stepTotals[field] = (sample.stepTotals[field] ?? 0) + counters[field] - (prior[field] ?? 0);
+    prior[field] = counters[field];
+  }
+  byStep.set(stepKey, prior);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +342,8 @@ function buildCatalogModelEntry({ id, name }) {
 export async function readAgyCliModels({
   cli,
   route,
+  config,
+  resolveRoute,
   env = process.env,
   exec = execFileAsync,
   read = readFile,
@@ -344,7 +371,12 @@ export async function readAgyCliModels({
   if (liveDiscovery && cli) {
     const spec = normalizeCliSpec(cli);
     if (spec) {
-      const childEnv = route ? buildCliProxyEnv(env, route) : env;
+      const activeRoute = await resolveCliLaunchRoute({ target: 'agy-cli',
+        config: cliLaunchConfig(config, route, 'agy-cli'), env, resolveRoute });
+      if (!activeRoute.ok) throw fail(activeRoute.code, activeRoute.error, {
+        route: publicRouteSummary(activeRoute), authReady: null,
+      });
+      const childEnv = buildCliProxyEnv(env, activeRoute);
       const res = await runCliCommand(spec, ['models'], { env: childEnv, exec, timeoutMs });
       if (res.code === 0 && res.stdout.trim()) {
         discovered = parseAgyModelsOutput(res.stdout);
@@ -422,27 +454,23 @@ export async function probeAgyCli({
   config = {},
   env = process.env,
   findCli = findAgyCli,
-  resolveRoute = resolveCliRoute,
+  resolveRoute,
   exec = execFileAsync,
   timeoutMs = PROBE_TIMEOUT_MS,
 } = {}) {
-  const route = await resolveRoute({
-    target: 'agy-cli',
-    client: 'antigravity',
-    config,
-    env,
-    ...(config?.requireProxy === true ? { requireProxy: true } : {}),
+  const guard = await statusProbeRouteGuard({ target: 'agy-cli', config, env, resolveRoute });
+  const resolve = () => resolveCliLaunchRoute({ target: 'agy-cli', config: guard.config, env, resolveRoute });
+  const route = await resolve();
+  const routeFailure = current => ({
+    ok: false,
+    code: current.code || 'proxy-unavailable',
+    error: current.error || 'Antigravity CLI proxy route is unavailable.',
+    route: current,
+    cli: null,
+    version: null,
+    authReady: null,
   });
-  if (!route.ok) {
-    return {
-      ok: false,
-      code: route.code || 'proxy-unavailable',
-      error: route.error || 'Antigravity CLI proxy route is unavailable.',
-      route,
-      cli: null,
-      version: null,
-    };
-  }
+  if (!route.ok) return routeFailure(route);
 
   let spec = normalizeCliSpec(cli ?? cliPath ?? config?.agyCliPath);
   if (!spec) {
@@ -452,6 +480,8 @@ export async function probeAgyCli({
     });
     spec = normalizeCliSpec(found);
   }
+  const current = await guard.recheck(resolve, route);
+  if (!current.ok) return routeFailure(current);
   if (!spec) {
     return {
       ok: false,
@@ -460,6 +490,7 @@ export async function probeAgyCli({
       route,
       cli: null,
       version: null,
+      authReady: null,
     };
   }
 
@@ -473,6 +504,7 @@ export async function probeAgyCli({
       route,
       cli: spec.command,
       version: null,
+      authReady: null,
     };
   }
   const version = (ver.stdout || ver.stderr).trim().split(/\r?\n/).find(line => line.trim())?.trim() ?? null;
@@ -483,7 +515,9 @@ export async function probeAgyCli({
     cli: spec.command,
     spec,
     version,
-    auth: { loggedIn: true, detail: 'Antigravity CLI ready' },
+    // The version response establishes CLI availability; it carries no login state.
+    auth: { loggedIn: null, detail: 'Antigravity CLI ready' },
+    authReady: null,
     route,
   };
 }
@@ -692,6 +726,7 @@ export function applyAgyLine(state, line) {
     }
     const cid = value.conversation_id ?? initObj.conversation_id ?? value.conversationId ?? initObj.conversationId;
     if (typeof cid === 'string' && cid.trim()) state.conversationId = cid.trim();
+    if (!state.resultSeen) nativeUsageSample(state, cid);
     const model = initObj.model ?? value.model;
     if (typeof model === 'string' && model.trim()) {
       state.model = model.trim();
@@ -719,6 +754,12 @@ export function applyAgyLine(state, line) {
     const stepKey = typeof stepKeyRaw === 'string' && stepKeyRaw.trim() !== ''
       ? stepKeyRaw.trim()
       : (typeof stepKeyRaw === 'number' && Number.isFinite(stepKeyRaw) ? String(stepKeyRaw) : null);
+    if (!state.resultSeen) {
+      const sample = nativeUsageSample(state, cid);
+      if (stepKey !== null && step.usage && typeof step.usage === 'object') {
+        recordStepUsage(state, sample, stepKey, step.usage);
+      }
+    }
     const stepStatus = String(step.status ?? step.state ?? value.status ?? value.state ?? 'running').trim();
     const isTerminalStep = /^(?:completed|complete|done|succeeded|success|failed|error|errored|fatal|cancelled|canceled|aborted)$/i.test(stepStatus);
     const isWaitStep = isWaitInvocation({
@@ -769,12 +810,16 @@ export function applyAgyLine(state, line) {
     const isError = res.is_error === true || (typeof error === 'string' && Boolean(error.trim()))
       || (status !== '' && !['SUCCESS', 'OK', 'COMPLETED', 'DONE'].includes(status));
     if (!isError && (!status || typeof res.response !== 'string')) return { kind: 'other' };
+    if (state.resultSeen) return { kind: 'result' };
 
     clearInFlightWaits(state);
     state.sessionStarted = true;
     state.resultSeen = true;
     const cid = res.conversation_id ?? value.conversation_id ?? res.conversationId;
     if (typeof cid === 'string' && cid.trim()) state.conversationId = cid.trim();
+    const sample = nativeUsageSample(state, cid);
+    sample.counters = agyCounters(res.usage && typeof res.usage === 'object' ? res.usage : undefined);
+    sample.resultAt = state.updatedAt;
     if (typeof res.model === 'string' && res.model.trim()) state.model = res.model.trim();
 
     const responseText = typeof res.response === 'string' && res.response.trim()
@@ -911,12 +956,11 @@ async function startAgyTurnWithSlot({
   sessionId,
   route: inputRoute,
   config,
-  timeout, timeoutMs, timeoutMinutes,
   managedResources,
   priority,
   writeBlockReason,
 } = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission,
-  resolveRoute = resolveCliRoute, checkProxy } = {}) {
+  resolveRoute, checkProxy } = {}) {
   const spec = normalizeCliSpec(cli);
   if (!spec) throw fail('invalid-cli', 'An Antigravity CLI (agy) path is required.');
   if (!directory || !path.isAbsolute(directory)) throw fail('invalid-turn-dir', 'Turn directory must be an absolute path.');
@@ -927,10 +971,7 @@ async function startAgyTurnWithSlot({
     throw fail(blocked, `Nothing was dispatched: ${blocked}.`, { terminal: true, notSent: true });
   }
 
-  const route = inputRoute ?? await resolveRoute({
-    target: 'agy-cli', config, env, requireProxy: config?.requireProxy === true,
-    ...(checkProxy ? { checkProxy } : {}),
-  });
+  const { routeConfig, route } = await prepareCliTurnRoute({ target: 'agy-cli', config, inputRoute, env, resolveRoute, checkProxy });
   if (route.ok === false) {
     throw fail(route.code || 'proxy-unavailable', route.error || 'Antigravity CLI proxy route is unavailable.',
       { terminal: true, notSent: true, route: publicRouteSummary(route) });
@@ -973,7 +1014,6 @@ async function startAgyTurnWithSlot({
     message, requestedModel: model ?? null, requestedEffort: effort ?? null, route,
   });
   const resolvedCallerEnv = callerEnv ?? reportConfig?.callerEnv ?? null;
-  const effectiveTimeoutMs = resolveTurnTimeoutMs({ timeout, timeoutMs, timeoutMinutes, config });
   const turn = {
     version: 1,
     requestId: requestId ?? null,
@@ -988,10 +1028,9 @@ async function startAgyTurnWithSlot({
     resume: Boolean(resume && conversationId),
     model: model ?? null,
     effort: effort ?? null,
-    timeoutMs: effectiveTimeoutMs,
     reportConfig: reportConfig ?? null,
     callerEnv: resolvedCallerEnv,
-    route: route ?? null,
+    route, routeConfig,
     command: spec.command,
     prefixArgs: spec.prefixArgs,
     startedAt,
@@ -1047,6 +1086,56 @@ async function readTurnState(directory, turn, { checkTerminal = false } = {}) {
     return await readTerminalSnapshot(directory, turn) ?? state;
   }
   return state;
+}
+
+function usageSampleForTurn(turn, state, sample, { replayed = false } = {}) {
+  const startedAt = state.executionStartedAt;
+  const startedMs = Date.parse(startedAt);
+  let executionEndedAt;
+  let durationSource;
+  const ends = [
+    [state.executionEndedAt, 'worker-exit'],
+    [replayed ? undefined : sample?.resultAt, 'native-result-receipt'],
+  ];
+  for (const [endedAt, source] of ends) {
+    const endedMs = Date.parse(endedAt);
+    if (endedMs >= startedMs && (!executionEndedAt || endedMs < Date.parse(executionEndedAt))) {
+      executionEndedAt = endedAt;
+      durationSource = source;
+    }
+  }
+  if (!sample && !executionEndedAt) return undefined;
+  return {
+    conversationId: sample?.conversationId,
+    newConversation: turn?.resume === false && !turn.conversationId,
+    counters: sample?.counters,
+    stepTotals: sample?.stepTotals,
+    executionStartedAt: startedAt,
+    executionEndedAt,
+    durationSource,
+  };
+}
+
+// Closed legacy turns can still prove their counters from their own stream.
+// The legacy normalized usage may already contain fabricated zeros or cumulative seconds.
+export async function readAgyArchivedUsage(directory, requestId, taskId) {
+  const turn = await readJson(path.join(directory, AGY_TURN_FILES.turn));
+  if (turn?.requestId !== requestId || turn.taskId !== taskId) return undefined;
+  const terminal = await readTurnState(directory, turn, { checkTerminal: true });
+  if (!TERMINAL_STATES.includes(terminal?.state)) return undefined;
+  if (terminal.usageSample) return usageSampleForTurn(turn, terminal, terminal.usageSample);
+  const stream = path.join(directory, AGY_TURN_FILES.stdout);
+  if (!await isRegularFile(stream)) return usageSampleForTurn(turn, terminal);
+  const replay = createAgyTurnState();
+  const input = await open(stream, 'r');
+  try {
+    for await (const line of input.readLines()) {
+      if (applyAgyLine(replay, line).kind === 'result') break;
+    }
+  } finally {
+    await input.close();
+  }
+  return usageSampleForTurn(turn, terminal, replay.usageSample, { replayed: true });
 }
 
 async function workerLostError(directory, message, target) {
@@ -1156,6 +1245,7 @@ export async function readAgyTurn(directory, { isAlive = processAlive } = {}) {
     requestedModel: state.requestedModel ?? turn?.model ?? null,
     actualEffort: state.actualEffort ?? state.requestedEffort ?? turn?.effort ?? null,
     usage: state.usage ?? null,
+    usageSample: usageSampleForTurn(turn, state, state.usageSample),
     ...(state.usageDetails ? { usageDetails: state.usageDetails } : {}),
     ...(state.sessionCwd ? { sessionCwd: state.sessionCwd } : {}),
     messages: state.messages ?? [],

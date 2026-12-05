@@ -26,17 +26,15 @@ export function reportCharacters(body) {
   return characters;
 }
 
-export function publishReport(configFile, { name, taskKey, submissionId, message }) {
-  if (!configFile || !taskKey || !submissionId) {
+export function publishReport(configFile, { ownerId, agentId, taskId, submissionId, message }) {
+  if (!configFile || !ownerId || !agentId || !taskId || !submissionId) {
     throw Object.assign(new Error('The report has no publication configuration or stable reference.'), {
       code: 'report-file-unavailable',
     });
   }
   const directory = path.resolve(path.dirname(configFile), 'reports');
-  const safeName = (name ?? 'member').replace(/[^-\p{L}\p{N}_]/gu, '_').slice(0, 60) || 'member';
-  const safeKey = taskKey.replace(/[^a-zA-Z0-9-]/g, '');
-  const suffix = createHash('sha256').update(JSON.stringify([taskKey, submissionId])).digest('hex');
-  const fileKey = safeKey + '-' + suffix;
+  const fileKey = createHash('sha256').update(JSON.stringify([ownerId, agentId, taskId, submissionId])).digest('hex');
+  const reportFile = path.join(directory, 'report-' + fileKey + '.md');
   const body = Buffer.from(message, 'utf8');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!lstatSync(directory).isDirectory()) throw new Error('The configured report directory is not a directory.');
@@ -49,19 +47,13 @@ export function publishReport(configFile, { name, taskKey, submissionId, message
       removeTemporary = error.code !== 'EEXIST';
       throw error;
     }
-    // A hard link publishes the completed file atomically and cannot replace an
-    // existing report. If its short key is taken, try a longer prefix.
-    for (let length = 8; length <= fileKey.length; length += 4) {
-      const reportFile = path.join(directory, safeName + '-' + fileKey.slice(0, length) + '.md');
-      try {
-        linkSync(temporary, reportFile);
-        return reportFile;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        if (lstatSync(reportFile).isFile() && readFileSync(reportFile).equals(body)) return reportFile;
-      }
+    // Publish the completed file once, and verify the contents on a retry.
+    try {
+      linkSync(temporary, reportFile);
+    } catch (error) {
+      if (error.code !== 'EEXIST' || !lstatSync(reportFile).isFile() || !readFileSync(reportFile).equals(body)) throw error;
     }
-    throw new Error('Could not find an available report file name.');
+    return reportFile;
   } finally {
     if (removeTemporary) rmSync(temporary, { force: true });
   }
@@ -191,7 +183,7 @@ export function reportBodyReference({ taskKey, submissionId, body, characters: e
   const characters = Number.isSafeInteger(exactCharacters) ? exactCharacters
     : typeof body === 'string' ? body.length : undefined;
   return {
-    taskKey, submissionId, tool: 'futureaide_inspect', view: 'report',
+    taskKey, submissionId, tool: 'fac_inspect', view: 'report',
     ...(characters === undefined ? {} : { characters,
       pages: typeof body === 'string' ? reportBodyPageCount(body) : Math.max(1, Math.ceil(characters / REPORT_BODY_PAGE_CHARS)) }),
   };

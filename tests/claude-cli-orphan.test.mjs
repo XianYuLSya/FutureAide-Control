@@ -29,6 +29,7 @@ import {
 const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const scratchRoot = path.join(projectRoot, 'clean', 'claude-cli-orphan-tests',
   new Date().toISOString().replace(/[:.]/g, '-'));
+const directConfig = { cliRoutes: { 'claude-cli': 'direct' } };
 const SESSION = '99999999-8888-4777-8666-555555555555';
 const DEAD_WORKER = 2147483000;
 const MCP_CONFIG = { mcpServers: { futureaide: { command: process.execPath, args: ['src/mcp-server.mjs'] } } };
@@ -110,7 +111,7 @@ function resetEnvironment(env = {}) {
 /** Dispatch one turn against the stand-in CLI through the real detached worker. */
 async function start(directory, { message = 'Hang on.', env = {} } = {}) {
   resetEnvironment({ FAKE_ORPHAN_RECEIPT_DIR: path.join(directory, 'receipts'), ...env });
-  return startClaudeTurn({ directory, cli: await standInCli(), workspace: directory, sessionId: SESSION,
+  return startClaudeTurn({ config: directConfig, directory, cli: await standInCli(), workspace: directory, sessionId: SESSION,
     message, mcpConfig: MCP_CONFIG });
 }
 

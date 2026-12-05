@@ -30,7 +30,7 @@ const EMPTY_ROLLOUT = /rollout (?:at .*? )?(?:is )?empty|no rollout/i;
 
 export function codexThreadNotFound(threadId) {
   return fail('codex-thread-not-found',
-    `The Codex thread ${threadId} is not visible in the current profile. If FAswitch switched accounts, switch back to the profile that created it; this managed session will not be retried automatically.`,
+    `The Codex thread ${threadId} is not visible in the current profile. Switch back to the Codex account that created it; this managed session will not be retried automatically.`,
     { terminal: true });
 }
 

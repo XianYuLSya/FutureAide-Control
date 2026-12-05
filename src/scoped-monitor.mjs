@@ -1,9 +1,10 @@
 import {
   targetOf, readOnlyTarget, ACTIVE, safeError, TREE_PROTOCOL, treeProtocolError, sumTwoUsages,
-  terminalNotice, now, uid, treeSettled, publicResult, MISSING_THREAD_CODE, terminalRound,
+  terminalNotice, awaitingNoticeReceipt, EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, now, uid, treeSettled, publicResult, MISSING_THREAD_CODE, terminalRound,
   releaseDueFinals, REPORT_PROTOCOL, hasWaitingTreeFinal, isHeadlessCli, NATIVE_ANSWER_REFUSALS,
   rootSummary, attributedChanges, treeCoverage, publicTree, managedReader, hasRunningDescendants,
 } from './scoped-projections.mjs';
+import { createHash } from 'node:crypto';
 import { withCodexInstrumentation } from './codex-instrumentation.mjs';
 import { hostLabel } from './agent-backend.mjs';
 import {
@@ -17,7 +18,7 @@ import { checkWorkerCapacity as checkHostWorkerCapacity } from './process-cage.m
 import { worktreePathKey } from './worktree-guard.mjs';
 import { compactSwitchPrompt } from './compact-switch-managed.mjs';
 import { CALLBACK_EXIT_GRACE_MS } from './worker-exit-grace.mjs';
-import { COMPACT_SWITCH_LIMIT } from './roster-store.mjs';
+import { activeManagedRequestId, COMPACT_SWITCH_LIMIT } from './roster-store.mjs';
 
 const RETRY_CAP_MS = 30000;
 
@@ -30,6 +31,12 @@ const ABANDONED_RETRY_CAP_MS = 300000;
 
 const FAST_POLL_DUE_MS = 2000;
 export const HEADLESS_POLL_MS = 500;
+
+// An answer already eligible to resume should see a released slot on the
+// next ordinary monitor tick. The admission checks still own the actual slot.
+export function workerCapacityRetryMs(dispatch) {
+  return dispatch.kind === 'answer' && dispatch.error?.reason === 'slots' ? 1000 : 5000;
+}
 
 function hasActiveHeadlessDispatch(record) {
   return ACTIVE.has(record?.state) && isHeadlessCli(targetOf(record))
@@ -53,15 +60,64 @@ function captureObservation(previous, payload, at) {
   return previous && sameObservation(previous, payload) ? previous : { ...payload, capturedAt: at };
 }
 
+// All fields with a JSON value matter, including new host fields. Archived pages
+// have a separate content identity. Never walk the pages inside the hot comparison.
+function sameFields(left, right, skip = []) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object'
+      || Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left).filter(k => left[k] !== undefined && !skip.includes(k));
+  return keys.length === Object.keys(right).filter(k => right[k] !== undefined && !skip.includes(k)).length
+    && keys.every(key => sameFields(left[key], right[key]));
+}
+
 function sameObservation(left, right) {
-  const keysOf = value => Object.keys(value ?? {}).filter(key => key !== 'capturedAt');
-  const leftKeys = keysOf(left), rightKeys = keysOf(right);
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (const key of leftKeys) {
-    if (!(key in (right ?? {}))) return false;
-    if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+  if (!sameFields(left, right, ['capturedAt', 'tree'])) return false;
+  if (!sameFields(left.tree, right.tree, ['nodes'])) return false;
+  const a = left.tree?.nodes, b = right.tree?.nodes;
+  return a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length
+    && a.every((node, i) => sameFields(node, b[i], ['archivedHistory'])
+      && (node?.archivePageHash || sameFields(node?.archivedHistory, b[i]?.archivedHistory))));
+}
+
+function noticeDue(notice, createdAt = notice?.createdAt) {
+  if (!notice || ['delivered', 'blocked', 'pull_ready'].includes(notice.state)) return Infinity;
+  const retry = notice.waitingForTree ? Date.parse(notice.treeReleaseAt ?? '') || 0
+    : Math.max(notice.nextAttemptAt ?? 0, notice.transportNextAttemptAt ?? 0);
+  const created = Date.parse(createdAt ?? ''), attempted = Date.parse(notice.attemptedAt ?? createdAt ?? '');
+  return Math.min(retry, Number.isFinite(created) ? created + EXPIRE_UNSENT_AFTER_MS : Infinity,
+    awaitingNoticeReceipt(notice) && Number.isFinite(attempted) ? attempted + UNCONFIRMED_AFTER_MS : Infinity);
+}
+
+function deliveryDue(record) {
+  let due = Infinity;
+  for (const report of record.task?.reports ?? []) {
+    if (record.state === 'cleanup_failed' && !report.failure) continue;
+    due = Math.min(due, noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt));
   }
-  return true;
+  if (!record.closed) for (const notice of Object.values(record.task?.questionNotices ?? {})) due = Math.min(due, noticeDue(notice));
+  return due;
+}
+
+function dispatchDue(record) {
+  let due = Infinity;
+  for (const dispatch of record.task?.dispatches ?? []) {
+    if (dispatch.state === 'retrying' || dispatch.compactSwitchFrom && dispatch.state === 'queued') {
+      due = Math.min(due, Math.max(dispatch.nextAttemptAt ?? 0, dispatch.transportNextAttemptAt ?? 0));
+    }
+  }
+  return due;
+}
+
+// A persisted roster-cleanup ticket belongs to its transactional cleanup service.
+// Only an explicitly registered delete, a known pre-send retry, or a proven native
+// destruction can resume here. Replaying an unknown destroy is never a read-back.
+function canResumeCleanup(record) {
+  if (!record.closed || record.cleanupRosterTicket || record.cleanupSingleOnly) return false;
+  if (record.nativeDestroyed) return true;
+  if (record.cleanupDestroyIntent === 'unknown' || record.cleanupDestroyIntent === 'sending') return false;
+  return record.cleanupDestroyIntent === 'ready' || (record.autoCleanupClosed && record.cleanupReadRetries > 0
+    && record.cleanupReadRetries === record.retryAttempts);
 }
 
 /**
@@ -72,20 +128,38 @@ function sameObservation(left, right) {
  * delivery that has been failing for days is not re-polled every second.
  */
 function owesFastPoll(record, at = Date.now()) {
-  if (!record || record.closed || record.sleep) return false;
-  if (hasActiveHeadlessDispatch(record)) return true;
-  const dueSoon = notice => Boolean(notice) && !['delivered', 'blocked', 'pull_ready'].includes(notice.state ?? 'pending')
-    && (!notice.nextAttemptAt || notice.nextAttemptAt <= at + FAST_POLL_DUE_MS);
-  if ((record.task?.reports ?? []).some(report => dueSoon(report.delivery))) return true;
-  if (Object.values(record.task?.questionNotices ?? {}).some(dueSoon)) return true;
-  if ((record.task?.dispatches ?? []).some(dispatch => dispatch.state === 'retrying' && dueSoon(dispatch))) return true;
-  if (record.task?.dispatches?.at(-1)?.compactSwitchFrom && record.task.dispatches.at(-1).state === 'queued') return true;
-  return typeof record.nextAttemptAt === 'number' && record.nextAttemptAt <= at + FAST_POLL_DUE_MS;
+  if (!record || record.sleep || (record.closed && record.state !== 'cleanup_failed')) return false;
+  if (hasActiveHeadlessDispatch(record) || record.task?.cancelRequested && !record.task.cancelTreeSettled) return true;
+  return Math.min(deliveryDue(record), dispatchDue(record)) <= at + FAST_POLL_DUE_MS;
 }
 
 export {
-  retryDelayMs, captureObservation, owesFastPoll,
+  retryDelayMs, captureObservation, owesFastPoll, noticeDue,
 };
+
+// Recovery may update an accepted request's receipt. Include every mutable
+// dispatch field, leaving immutable input and archived snapshots out of the comparison.
+function pollFacts(record) {
+  const task = record.task ?? {};
+  return JSON.stringify({
+    state: record.state, taskState: task.state, error: record.error, usage: record.usage, taskUsage: task.usage,
+    nextAttemptAt: record.nextAttemptAt, retryAttempts: record.retryAttempts,
+    cancel: [task.cancelAccepted, task.cancelPending, task.cancelVerified, task.cancelTreeSettled, task.cancelError],
+    answers: task.answers?.map(({ message, ...answer }) => answer),
+    dispatches: task.dispatches?.map(({ message, compactSwitchRecovery, ...dispatch }) => dispatch),
+  });
+}
+
+function hasReportWork(record, view) {
+  const reports = record.task?.reports ?? [];
+  return reports.some(report => noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt) <= Date.now() || (report.final
+    && (!finalReportReady(report) && (treeReleaseDue(report, record.task) || !report.delivery?.waitingForTree
+      || treeSettled(record, view) && !(view.questions ?? []).some(q => q.state === 'pending'))
+      || finalReportReady(report) && (!record.task.result || record.task.cancelRequested
+        && record.task.cancelVerified && record.task.cancelTreeSettled && record.task.state !== 'cancelled'))))
+    || view.reports?.some(incoming => !reports.some(saved => saved.id === incoming.id
+      && saved.message === incoming.message && saved.final === incoming.final));
+}
 
 export function createScopedMonitor({
   checkWorkerCapacity = checkHostWorkerCapacity,
@@ -113,8 +187,10 @@ export function createScopedMonitor({
   // unload instead of running.
   const releaseInflight = new Map(), releaseSignals = new Map();
 
-  const nextPollAt = new Map();
-  let sweepCandidates, scheduledRelease;
+  const nextPollAt = new Map(), candidateStamps = new Map();
+  let previousInbox = new Map();
+  let sweepCandidates;
+  const archiveDigests = new Map();
 
   // Names that owe something a five-second cadence would slow down.
   const fastPoll = new Set();
@@ -147,10 +223,7 @@ export function createScopedMonitor({
     if (config.idleSessionCleanup === false || !record || record.closed || targetOf(record) !== 'codex-desktop'
         || !record.task?.taskId || record.nextAttemptAt === undefined
         || !['idle', 'failed', 'cancelled'].includes(record.state)) return false;
-    if (record.pendingReports === undefined || !store.db) return true;
-    scheduledRelease ??= store.db.prepare(`SELECT 1 FROM agents WHERE id=?
-      AND json_extract(body,'$.releaseState.taskId')=? AND json_extract(body,'$.releaseState.nextCheckAt')=?`);
-    return Boolean(scheduledRelease.get(record.agentId, record.task.taskId, record.nextAttemptAt));
+    return record.releaseState?.taskId === record.task.taskId && record.releaseState.nextCheckAt === record.nextAttemptAt;
   }
 
   /**
@@ -168,6 +241,44 @@ export function createScopedMonitor({
     const release = record.releaseState;
     if (release.nextCheckAt === undefined || release.nextCheckAt !== record.nextAttemptAt) return undefined;
     return release.nextCheckAt;
+  }
+
+  function businessRetryAt(record) {
+    const releaseStamp = inReleasePath(record) && record.releaseState.nextCheckAt === record.nextAttemptAt;
+    return Math.max(releaseStamp ? 0 : record.nextAttemptAt ?? 0, record.transportNextAttemptAt ?? 0);
+  }
+
+  function workAt(record, namedEvent = false) {
+    const hostAt = businessRetryAt(record);
+    if (record.state === 'cleaning') return canResumeCleanup(record) ? hostAt : Infinity;
+    const notice = deliveryDue(record);
+    if (record.state === 'cleanup_failed' || record.closed) return notice;
+    const release = releaseRecheckAt(record);
+    const first = record.task?.dispatches?.[0];
+    const firstRetry = first?.kind === 'task' && !first.accepted && first.state === 'retrying'
+      && record.task.dispatches.length === 1 ? dispatchDue(record) : 0;
+    let business = Infinity;
+    if (pendingCancellation(record)) business = record.nextAttemptAt ?? 0;
+    else if (ACTIVE.has(record.state) && record.state !== 'delivery_pending' || hasActiveHeadlessDispatch(record)) {
+      business = Math.max(hostAt, firstRetry);
+    } else if (record.autoCleanupPending || record.task?.autoCleanupPending
+        || (record.hasSupplement ?? store.supplements?.(record.agentId).some(item => item.task === record.task?.taskId && item.status !== 'blocked'))) business = hostAt;
+    else if (record.task?.reports?.some(r => r.final && r.delivery?.state === 'delivered')) business = release ?? hostAt;
+    if (namedEvent && hasWaitingTreeFinal(record)) business = hostAt;
+    return Math.min(notice, release ?? Infinity, business, Math.max(hostAt, dispatchDue(record)));
+  }
+
+  function immediateWork(record) {
+    const keys = new Set();
+    if (!record) return keys;
+    for (const report of record.task?.reports ?? []) {
+      if (noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt) <= Date.now()) keys.add('r:' + report.id);
+    }
+    for (const [id, notice] of Object.entries(record.task?.questionNotices ?? {})) {
+      if (noticeDue(notice) <= Date.now()) keys.add('q:' + id);
+    }
+    if (owesFastPoll(record) && workAt(record) <= Date.now()) keys.add('fast');
+    return keys;
   }
 
   function pendingInbox() {
@@ -197,8 +308,8 @@ export function createScopedMonitor({
     try { await checkWorkerCapacity(config, { priority: dispatch.priority ?? task.priority ?? record.priority ?? 'normal' }); }
     catch (error) {
       if (error.code !== 'worker-capacity') throw error;
-      dispatch.nextAttemptAt = Date.now() + 5000;
       dispatch.error = { ...safeError(error), reason: error.reason, ...error.detail };
+      dispatch.nextAttemptAt = Date.now() + workerCapacityRetryMs(dispatch);
       store.save(record);
       return true;
     }
@@ -245,14 +356,19 @@ export function createScopedMonitor({
 
   function needsPoll(record, hasSubmission = false) {
     if (readOnlyTarget(record)) return false;
-    if (record?.state === 'cleaning') return true;
-    if (record?.state === 'cleanup_failed') return !record.callbackBlocked && (record.pendingReports
-      ?? (record.task?.reports ?? []).filter(report => report.failure && !terminalNotice(report.delivery)).length) > 0;
+    if (record?.state === 'cleaning') return canResumeCleanup(record);
+    if (record?.state === 'cleanup_failed') return !record.callbackBlocked && Number.isFinite(deliveryDue(record));
     if (!record || record.closed) return false;
     if (hasSubmission) return true;
     if (record.sleep) return false;
     if (record.autoCleanupPending === true || record.task?.autoCleanupPending === true) return true;
     if (pendingCancellation(record)) return true;
+    if (record.state === 'delivery_pending') {
+      if (Number.isFinite(deliveryDue(record)) || hasActiveHeadlessDispatch(record)) return true;
+      // A delivered final still has to close its round (and possibly a one-shot tree).
+      if (record.task?.reports?.some(r => r.final && r.delivery?.state === 'delivered')) return true;
+      if (!hasWaitingTreeFinal(record) && !record.hasSupplement) return false;
+    }
     if (ACTIVE.has(record.state)) return true;
     // The scan projection already carries both of these, so a roster sweep no longer
     // runs one supplement query per name. A record loaded whole has neither field
@@ -265,7 +381,7 @@ export function createScopedMonitor({
     }
     if (store.supplements(record.agentId).some(item => item.task === record.task?.taskId && item.status !== 'blocked')) return true;
     return (!record.callbackBlocked
-      && (record.task?.reports ?? []).some(report => !['delivered', 'blocked'].includes(report.delivery.state)))
+      && Number.isFinite(deliveryDue(record)))
       || releaseRecheckAt(record) !== undefined;
   }
 
@@ -282,7 +398,7 @@ export function createScopedMonitor({
   /** Tell a listener in this process that a name now owes work. */
   function announceWork(agentId) { wakeWaiters(); try { if (agentId) onWorkQueued(agentId); } catch { /* a hint is never worth failing a call for */ } }
 
-  async function persistRoundFailure(record, view, cause, requestId, { missingCallback = false } = {}) {
+  async function persistRoundFailure(record, view, cause, requestId, { missingCallback = false, exhaustedHandoff = false } = {}) {
     const task = record.task;
     if (!task || task.cancelRequested) return false;
     const { code, message } = safeError(cause);
@@ -308,19 +424,28 @@ export function createScopedMonitor({
       }
     }
     const headless = isHeadlessCli(targetOf(record));
-    if (headless) await delay(CALLBACK_EXIT_GRACE_MS);
-    const saveFailure = () => {
-      const previous = store.get(record.agentId);
+    const callbackImpossible = targetOf(record) === 'codex-cli' && cause?.callbackImpossible === true
+      && view?.running === false && view.turnFailure?.requestId === requestId;
+    if (headless && !callbackImpossible) await delay(CALLBACK_EXIT_GRACE_MS);
+    const saveFailure = (previous = store.get(record.agentId)) => {
       if (!store.stillCurrentTurn(record) || previous?.closed || previous?.task?.cancelRequested) return false;
       if (headless) {
         const callbacks = store.submissionsInOrder(record.agentId, task.taskId);
         // Share the callback writer lock so a late final or unanswered question
         // wins over a synthetic exit failure. Progress cannot finish the task.
         if (previous.task.reports?.some(report => report.final && !report.failure)
-            || callbacks.some(row => row.kind === 'report' && row.final)
-            || (missingCallback && store.openQuestions(previous).unanswered > 0)) return false;
+            || callbacks.some(row => row.kind === 'report' && row.final)) return false;
+        // These decisions belong to the current request. An ask already committed
+        // through the callback writer still belongs to the parent.
+        if ((missingCallback || callbackImpossible) && (terminalRound(previous)
+            || activeManagedRequestId(previous.task) !== requestId
+            || store.openQuestions(previous).unanswered > 0)) return false;
+        if (callbackImpossible && previous.task.dispatches.find(dispatch => dispatch.requestId === requestId)?.expired) return false;
+        // A supplement committed after the last drain still owns the zero-exit handoff.
+        if (missingCallback && (store.hasUndeliveredCliSupplement(previous, requestId)
+            || store.readCliHandoff(previous))) return false;
       }
-      if (modelSource && request?.state === 'failed') request.failure = failure;
+      if ((modelSource || callbackImpossible) && request?.state === 'failed') request.failure = failure;
       task.failure = failure;
       task.finishedAt ??= now();
       record.error = failure;
@@ -329,7 +454,8 @@ export function createScopedMonitor({
       return store.save(record);
     };
     let saved;
-    if (headless) {
+    if (exhaustedHandoff) saved = store.failExhaustedCliHandoff(record, { requestId, failure, saveFailure });
+    else if (headless) {
       store.db.exec('BEGIN IMMEDIATE');
       try {
         saved = saveFailure();
@@ -340,7 +466,7 @@ export function createScopedMonitor({
       }
     } else saved = saveFailure();
     if (saved) wakeWaiters();
-    else if (headless) announceWork(record.agentId);
+    else if (headless && !exhaustedHandoff) announceWork(record.agentId);
     return saved;
   }
 
@@ -393,13 +519,37 @@ export function createScopedMonitor({
    */
   async function observe(record, { checkingRestoredProfile = false } = {}) {
     const own = await observeOwn(record);
-    if (own.usage && record.task) {
-      record.task.usage = { ...own.usage };
+    // CLI clocks are display data. Keep the exact event and step when the
+    // adapter supplies them. Older CLI adapters provide the elapsed second.
+    const stepText = typeof own.activity === 'string' && /^(?:⚠ 已静默 \d+s|\d+s前) · (.*)$/s.exec(own.activity);
+    let activityAt = own.activityAt;
+    const activityStep = own.activityStep ?? (stepText && stepText[1]);
+    if (own.running && !activityAt && stepText && Number.isFinite(own.silentSeconds)) {
+      const previous = record.observation;
+      const previousAt = Date.parse(previous?.activityAt ?? '');
+      const clock = Date.now();
+      // An integer second describes an interval; reuse its known origin until
+      // the host reports an elapsed time inconsistent with that interval.
+      activityAt = Number.isFinite(previousAt) && previous.activityStep === activityStep
+        && Math.abs(Math.floor((clock - previousAt) / 1000) - own.silentSeconds) <= 1
+        ? previous.activityAt : new Date(clock - own.silentSeconds * 1000).toISOString();
     }
-    if (own.usage || record.historicalUsage || own.agentUsage) {
-      record.usage = record.task?.usage
-        ? sumTwoUsages(record.historicalUsage, record.task.usage)
-        : (record.historicalUsage ?? (own.agentUsage ? { ...own.agentUsage } : undefined));
+    const activityFacts = activityAt && activityStep ? { activityAt, activityStep } : undefined;
+    if (targetOf(record) === 'agy-cli') {
+      // The backend replays the native requests for both totals. An omitted value
+      // clears the old mirror, and usageDetails still describes unverified fields.
+      record.usage = own.agentUsage;
+      if (record.task) {
+        record.task.usage = own.usage;
+        record.task.usageDetails = own.usageDetails;
+      }
+    } else {
+      if (own.usage && record.task) record.task.usage = { ...own.usage };
+      if (own.usage || record.historicalUsage || own.agentUsage) {
+        record.usage = record.task?.usage
+          ? sumTwoUsages(record.historicalUsage, record.task.usage)
+          : (record.historicalUsage ?? (own.agentUsage ? { ...own.agentUsage } : undefined));
+      }
     }
     const evidence = own.modelEvidence;
     if (evidence?.businessAccepted === true && evidence.requestId && evidence.actualEffort != null) {
@@ -414,6 +564,7 @@ export function createScopedMonitor({
     const keyOf = (agentId, native) => agentId === record.agentId ? native : `${agentId}:${native}`;
     const nodes = (own.tree?.nodes ?? []).map(node => ({ ...node,
       name: node.sessionId === record.sessionId ? record.name : node.name,
+      ...(activityFacts && node.sessionId === record.sessionId ? activityFacts : {}),
       backendKey: record.agentId, nativeSessionId: node.sessionId }));
     const managed = new Map([[record.agentId, { record, backend: await backendFor(record), rootKey: record.sessionId }]]);
     const cancelPending = !checkingRestoredProfile && (record.task?.cancelPending === true
@@ -474,16 +625,39 @@ export function createScopedMonitor({
     // Removed one-shot children remain part of this task's evidence. Live records
     // take precedence while cleanup is in progress or being retried.
     for (const entry of managed.values()) {
-      const latest = store.get(entry.record.agentId);
-      const snapshots = latest?.task?.taskId === entry.record.task?.taskId
-        ? latest?.task?.childSnapshots : entry.record.task?.childSnapshots;
-      for (const snapshot of snapshots ?? []) {
+      // Any write since this copy was read, including a child snapshot saved before
+      // this observation began, makes the stored row the only trustworthy source.
+      const latest = store.isCurrentBody?.(entry.record) ? entry.record : store.get(entry.record.agentId);
+      const source = latest?.task?.taskId === entry.record.task?.taskId ? latest : entry.record;
+      const snapshots = store.childSnapshots ? store.childSnapshots(source, { history: false }) : source.task?.childSnapshots;
+      if (!snapshots?.length) continue;
+      // In the compatibility format the page is inline. Hash it once per roster
+      // revision, retaining only hashes. Migrated rows already carry the digest.
+      const ver = store.dataVersion?.(), rev = store.agentChanges?.();
+      const prior = archiveDigests.get(source.agentId);
+      const reusable = ver !== undefined && rev !== undefined && prior?.ver === ver && prior.rev === rev;
+      const digests = reusable ? prior.digests : new Map();
+      for (const [s, snapshot] of snapshots.entries()) {
         if (managed.has(snapshot.agentId)) continue;
         const snapshotKey = native => `${snapshot.agentId}:${native}`;
-        for (const node of snapshot.nodes ?? []) nodes.push({ ...node,
-          sessionId: snapshotKey(node.sessionId),
-          parentSessionId: node.parentSessionId ? snapshotKey(node.parentSessionId) : entry.rootKey,
-          archived: true });
+        for (const [i, node] of (snapshot.nodes ?? []).entries()) {
+          const hint = Object.getOwnPropertySymbols(node).map(symbol => node[symbol]).find(value => value?.hash || value?.page != null);
+          const page = hint?.page ?? node.archivedHistory;
+          const slot = s + '/' + i;
+          let digest = hint?.hash ?? digests.get(slot);
+          if (!digest && page != null) {
+            digest = createHash('sha256').update(JSON.stringify(page)).digest('hex');
+            digests.set(slot, digest);
+          }
+          nodes.push({ ...node, sessionId: snapshotKey(node.sessionId),
+            parentSessionId: node.parentSessionId ? snapshotKey(node.parentSessionId) : entry.rootKey,
+            ...(digest ? { archivePageHash: digest } : {}), archived: true });
+        }
+      }
+      if (!reusable && digests.size) {
+        archiveDigests.delete(source.agentId);
+        if (archiveDigests.size >= 8) archiveDigests.delete(archiveDigests.keys().next().value);
+        archiveDigests.set(source.agentId, { ver, rev, digests });
       }
     }
     const composed = { ...own, tree: { ...(own.tree ?? {}), nodes, settled: settled && !running, running } };
@@ -496,7 +670,27 @@ export function createScopedMonitor({
     // projection, which is most of what a quiet round cost. capturedAt therefore means
     // "when this observation last changed"; the live view returned below still carries
     // this round's stamp for the answer the caller gets.
-    record.observation = captureObservation(record.observation, storable, now());
+    if (activityFacts) {
+      Object.assign(storable, activityFacts);
+      delete storable.silentSeconds;
+      if (!own.waitingInFlight) storable.activity = activityStep;
+      storable.tree = { ...storable.tree, nodes: nodes.map(node => node.activityAt && !node.waitingInFlight
+        ? { ...node, activity: node.activityStep } : node) };
+    }
+    const previous = record.observation;
+    // Legacy rows recorded both the capture clock and a rounded elapsed second.
+    // When that interval contains the same event, leave the original row intact
+    // until a real host or tree fact changes.
+    let comparison = previous;
+    if (activityFacts && previous?.activityAt === undefined && Number.isFinite(previous?.silentSeconds)
+        && Math.abs(Date.parse(previous.capturedAt) - previous.silentSeconds * 1000 - Date.parse(activityAt)) < 1000
+        && previous.activity?.endsWith(' · ' + activityStep)) {
+      comparison = { ...previous, ...activityFacts, activity: activityStep, tree: { ...previous.tree,
+        nodes: previous.tree?.nodes?.map(n => n.sessionId === record.sessionId
+          ? { ...n, ...activityFacts, activity: activityStep } : n) } };
+      delete comparison.silentSeconds;
+    }
+    record.observation = comparison && sameObservation(comparison, storable) ? previous : { ...storable, capturedAt: now() };
     record.error = record.task?.failure;
     return composed;
   }
@@ -708,7 +902,7 @@ export function createScopedMonitor({
    * own notices, the messages an older round left behind), every queued supplement of
    * that round is closed with its body kept, and nothing is armed to wake it again.
    */
-  async function settleFinishedRound(record) {
+  async function settleFinishedRound(record, options) {
     const ended = terminalRound(record);
     if (!ended) return publicResult(record);
     let changed = false;
@@ -763,42 +957,57 @@ export function createScopedMonitor({
           store.save(record);
           // The last readable tree may still be shown, but it is explicitly stale
           // and unreadable; the release record carries that fact.
-          return finishReports(record, record.observation);
+          return finishReports(record, record.observation, options);
         }
         store.save(record);
       }
-      if (view) return finishReports(record, view);
+      if (view) return finishReports(record, view, options);
     }
-    if (hasPendingDelivery(record)) await deliverReports(record);
+    if (hasPendingDelivery(record)) await deliverReports(record, options);
     if (finalReportReady(final) && task.result && task.reports.filter(report => report.final).every(report => terminalNotice(report.delivery))) {
       return finishDeliveredReport(record);
     }
     return task?.treeUnavailable ? publicResult(record) : afterTerminal(record);
   }
 
-  async function pollLocked(record) {
+  async function pollLocked(record, options, scheduled) {
     runtime.pollGeneration += 1;
+    let route, startingRoute;
+    for (const pending of store.boardRoutes(record.agentId)) {
+      if (await routeBoardLocked(record, pending, { checkOnly: true })) {
+        route ??= pending;
+        if (record.task?.boardOnly === true && record.task.requestId === pending.requestId) startingRoute = pending;
+      }
+    }
     if (readOnlyTarget(record)) return publicResult(record);
     if (record.state === 'cleaning') {
       const nextAttempt = Math.max(record.nextAttemptAt ?? 0, record.transportNextAttemptAt ?? 0);
-      if (nextAttempt > Date.now()) return publicResult(record);
+      if (!canResumeCleanup(record) || nextAttempt > Date.now()) return publicResult(record);
       const result = await clearRecord(record, { autoRetry: record.autoCleanupClosed === true });
+      if (result?.error?.code === 'worktree-retained') {
+        const current = store.get(record.agentId);
+        if (current?.state === 'cleaning' && current.updatedAt === record.updatedAt
+            && canResumeCleanup(current) && store.stillCurrentTurn(record)) {
+          // Retain the pointer and the original deletion receipt. Reinspect on a slow deadline.
+          current.nextAttemptAt = Date.now() + ABANDONED_RETRY_CAP_MS;
+          store.save(current);
+        }
+      }
       const failed = result?.state === 'cleanup_failed' && store.get(record.agentId);
-      if (failed) await notifyFailure(failed, 'failed', failed.observation);
+      if (failed) await notifyFailure(failed, 'failed', failed.observation, undefined, options);
       return result;
     }
     if (record.state === 'cleanup_failed') {
-      if (record.task?.reports?.some(report => report.failure && !terminalNotice(report.delivery))) await deliverReports(record);
+      if ((!scheduled || scheduled.workDue) && deliveryDue(record) <= Date.now()) await deliverReports(record, options);
       return publicResult(record);
     }
     if (record.closed || record.worktreeMerge) return publicResult(record);
     const direct = record.task?.preemption?.intent;
     if (direct && !record.task.cancelRequested) {
-      await routeBoardLocked(record, direct);
+      if (!scheduled || scheduled.workDue) await routeBoardLocked(record, direct);
       return publicResult(store.get(record.agentId) ?? record);
     }
-    const route = store.boardRoutes(record.agentId)[0];
-    if (route && (route.urgent || record.state === "idle")) {
+    if (route && (route.urgent || record.state === 'idle' || (record.state === 'completed' && record.lifetime === 'persistent'))) {
       try {
         if (await routeBoardLocked(record, route)) return publicResult(record);
       } catch (error) {
@@ -806,7 +1015,8 @@ export function createScopedMonitor({
         throw error;
       }
     }
-    if (!route && ['idle', 'completed', 'failed', 'cancelled'].includes(record.state)
+    if (scheduled && !scheduled.workDue) return publicResult(record);
+    if (['idle', 'completed', 'failed', 'cancelled'].includes(record.state)
         && record.error?.code !== MISSING_THREAD_CODE && !record.task?.treeUnavailable
         && !(record.task?.result && record.task.reportProtocol !== REPORT_PROTOCOL)
         && (inReleasePath(record) || !record.task?.reports?.some(report => report.final && !finalReportReady(report)))
@@ -818,13 +1028,14 @@ export function createScopedMonitor({
     // What the helper already wrote is taken in before anything decides that a finished
     // round may skip work: an accepted late ask or report is this round's work, and a
     // release re-check must never walk past it.
-    try { await drainSubmissions(record); }
+    try { await drainSubmissions(record, options); }
     catch (error) { record.error = safeError(error); store.save(record); return publicResult(record); }
+    const inboxVersion = store.dataVersion?.(), inboxChanges = store.changed?.(), inboxRevision = store.agentChanges?.();
     if (missingTree) {
       // The round is closed, so its queued input is closed with it and nothing is armed to
       // wake it again; its own notices still go out. This is what keeps a legacy missing
       // thread from turning into a polling hot loop.
-      return await settleFinishedRound(record);
+      return await settleFinishedRound(record, options);
     }
     // A round the target has not confirmed releasing yet owes nothing else —that is what
     // the release gate proved when it wrote the schedule —so this poll asks the release
@@ -845,6 +1056,15 @@ export function createScopedMonitor({
     if (inReleasePath(record) && ['idle', 'failed', 'cancelled'].includes(record.state)
         && !owesWork(record)) return publicResult(record);
     const task = record.task;
+    const priorObservation = record.observation, priorFacts = pollFacts(record);
+    const saveChanges = () => {
+      if (record.observation !== priorObservation || priorFacts !== pollFacts(record)) store.save(record);
+    };
+    const finishObservation = async view => {
+      if (hasReportWork(record, view)) return finishReports(record, view, options);
+      saveChanges();
+      return afterTerminal(record);
+    };
     try {
       // Historical automatic results remain quarantined as before. Their marker
       // makes the old round terminal for sending even if it is still listed here.
@@ -858,8 +1078,8 @@ export function createScopedMonitor({
       }
       const headless = isHeadlessCli(targetOf(record));
       const stopping = pendingCancellation(record);
-      if (terminalRound(record) && !stopping) return await settleFinishedRound(record);
-      if (!task?.cancelRequested && await expireStaleWork(record)) return await settleFinishedRound(record);
+      if (terminalRound(record) && !stopping) return await settleFinishedRound(record, options);
+      if (!task?.cancelRequested && await expireStaleWork(record)) return await settleFinishedRound(record, options);
       // The final's own persisted creation+120s is a delivery moment, independent of
       // a business retry stamp. Check it before that stamp can defer the whole name.
       const dueFinal = (task?.reports ?? []).find(report => report.final && !finalReportReady(report)
@@ -867,27 +1087,35 @@ export function createScopedMonitor({
       if (dueFinal) {
         releaseDueFinals(record, record.observation ?? {}, record.error?.message);
         store.save(record);
-        if (!stopping) return await finishReports(record, record.observation ?? {});
+        if (!stopping) return await finishReports(record, record.observation ?? {}, options);
       }
-      if (!hasWaitingTreeFinal(task)
-          && (Math.max(record.nextAttemptAt ?? 0, record.transportNextAttemptAt ?? 0) > Date.now() || firstDispatchDeferred(record))) return publicResult(record);
+      const hostDeferred = businessRetryAt(record) > Date.now() || firstDispatchDeferred(record);
+      if (!stopping && hostDeferred && !hasWaitingTreeFinal(task)) {
+        if (deliveryDue(record) <= Date.now()) {
+          await deliverReports(record, options);
+          await deliverQuestions(record, (record.observation?.questions ?? []).filter(q => q.state === 'pending'
+            && noticeDue(task?.questionNotices?.[q.id] ?? {}) <= Date.now()));
+        }
+        return publicResult(record);
+      }
       if (record.state === 'idle') {
         if (!hasPendingDelivery(record)) return publicResult(record);
-        await deliverReports(record);
+        await deliverReports(record, options);
         return afterTerminal(record);
       }
       if (task?.cancelRequested && (!(headless ? task.cancelAccepted : task.cancelVerified) || task.cancelPending)) {
+        const previousPending = task.cancelPending;
         const result = await (await checkHost(record)).cancel();
         // A CLI waiting for its cage or PID to exit needs another sweep on the next poll.
         if (headless && result.cancelPending === true) task.cancelPending = true;
         else retainCancelError(record, result);
         if (result.cancelRequested === true) {
           task.cancelPending = result.cancelPending === true || result.stopped === false;
-          store.confirmCancel(record, { cancelPending: task.cancelPending });
+          if (!task.cancelAccepted || previousPending !== task.cancelPending) store.confirmCancel(record, { cancelPending: task.cancelPending });
           task.cancelAccepted = true;
           task.cancelVerified = !headless;
           if (task.cancelPending) task.cancelTreeSettled = false;
-          store.save(record);
+          saveChanges();
         }
       }
       // Reclassify an old registration failure, or an unknown answer competing with Q,
@@ -919,7 +1147,7 @@ export function createScopedMonitor({
             || !await compactSwitchRequest(record, await backendFor(record)))) await drainSupplements(record);
       }
       if (task?.reports?.length) {
-        await deliverReports(record);
+        if (deliveryDue(record) <= Date.now()) await deliverReports(record, options);
         const final = task.reports.find(report => report.final && finalReportReady(report));
         if (final && task.result && task.reports.filter(report => report.final).every(report => terminalNotice(report.delivery))
             && (!task.cancelRequested || (task.cancelVerified && task.cancelTreeSettled))) {
@@ -934,6 +1162,7 @@ export function createScopedMonitor({
       if (!task) return publicResult(record);
       if (!task.dispatches.length && !task.cancelRequested && !task.legacyAutomaticResult) {
         await beginTask(record);
+        if (startingRoute) await routeBoardLocked(record, startingRoute);
         record.nextAttemptAt = undefined; record.retryAttempts = 0;
         if (task.dispatches[0]?.state === 'retrying' && Math.max(task.dispatches[0].nextAttemptAt ?? 0, task.dispatches[0].transportNextAttemptAt ?? 0) > Date.now()) return publicResult(record);
       }
@@ -965,7 +1194,7 @@ export function createScopedMonitor({
         task.cancelPending = false;
         task.cancelTreeSettled = true;
         task.cancelError = undefined;
-        store.save(record);
+        saveChanges();
       } else if (task.cancelRequested) {
         task.cancelTreeSettled = false;
       }
@@ -974,7 +1203,7 @@ export function createScopedMonitor({
       if (pendingCancellation(record)) {
         if (headless) task.cancelVerified = false;
         record.state = task.state = 'running';
-        store.save(record);
+        saveChanges();
         return publicResult(record);
       }
       // Persist and deliver explicit reports before inspecting older dispatches:
@@ -984,24 +1213,42 @@ export function createScopedMonitor({
       if (task.cancelRequested || task.reports?.length || view.reports?.length
           || (view.questions ?? []).some(question => question.state === 'pending')) turnSnapshot = undefined;
       const currentDispatch = task.dispatches.filter(dispatch => !dispatch.reminder).at(-1);
-      const observedFailure = view.turnFailure?.requestId === currentDispatch?.requestId
+      const expiredReadback = currentDispatch?.expired && view.turnFailure?.requestId === currentDispatch.requestId
+        && (view.turnFailure.callbackImpossible === true || view.turnFailure.code === currentDispatch.expired);
+      const observedFailure = !expiredReadback && view.turnFailure?.requestId === currentDispatch?.requestId
         && (!view.running || view.turnFailure?.code?.endsWith('-cage-unverified')) ? view.turnFailure : undefined;
       if (observedFailure && !task.cancelRequested && (isHeadlessCli(targetOf(record)) || treeSettled(record, view))
           && !(isHeadlessCli(targetOf(record)) && task.reports?.some(report => report.final))) {
         currentDispatch.state = 'failed';
         currentDispatch.failure = observedFailure;
         if (await persistRoundFailure(record, view, observedFailure, currentDispatch.requestId)) {
-          const result = await finishReports(record, view);
+          const result = await finishReports(record, view, options);
           if ((task.reports ?? []).some(report => report.final && finalReportReady(report))) return result;
-          await notifyFailure(record, 'failed', view, currentDispatch);
-          return await settleFinishedRound(record);
+          await notifyFailure(record, 'failed', view, currentDispatch, options);
+          return await settleFinishedRound(record, options);
         }
         return publicResult(store.get(record.agentId) ?? record);
       }
-      const reported = await finishReports(record, view);
-      if ((task.reports ?? []).some(report => report.final && finalReportReady(report))) return reported;
+      const externalWrite = inboxVersion !== store.dataVersion?.();
+      if (externalWrite || inboxChanges !== store.changed?.()) {
+        await drainSubmissions(record, { ...options, currentOnly: true });
+        if (turnSnapshot) {
+          // A native backend lease also changes total_changes(). Revoke its running
+          // snapshot only for input to this round, including an atomic cancellation.
+          const fresh = externalWrite || inboxRevision !== store.agentChanges?.() ? store.get(record.agentId) : record;
+          const hasInput = row => row?.task?.cancelRequested || row?.task?.reports?.length
+            || row?.observation?.questions?.some(q => q.state === 'pending');
+          if (hasInput(record) || hasInput(fresh)) turnSnapshot = undefined;
+        }
+      }
+      const reported = hasReportWork(record, view) ? await finishReports(record, view, options) : undefined;
+      if ((task.reports ?? []).some(report => report.final && finalReportReady(report))) {
+        if (reported === undefined) saveChanges();
+        return reported ?? publicResult(record);
+      }
       if (isHeadlessCli(targetOf(record)) && task.reports?.some(report => report.final) && !view.running) {
-        return reported;
+        if (reported === undefined) saveChanges();
+        return reported ?? publicResult(record);
       }
       // The helper that asked is still working: its answer must not wait for that turn
       // to end, or for a later question, before it is written into the conversation.
@@ -1011,12 +1258,12 @@ export function createScopedMonitor({
         answerDispatchedThisPoll = await dispatchAnswers(record, view);
       }
       const unanswered = (view.questions ?? []).filter(question => question.state === 'pending');
-      await deliverQuestions(record, unanswered);
+      await deliverQuestions(record, unanswered.filter(q => noticeDue(task.questionNotices?.[q.id] ?? {}) <= Date.now()));
       for (const dispatch of task.dispatches) {
         // An answer registered by this poll is recovered by the next poll: its own
         // proven rejection must not be retried before inspect, cancel or expiry can
         // see the queued state. Only this dispatch is skipped for this loop.
-        if (dispatch === answerDispatchedThisPoll) continue;
+        if (dispatch === answerDispatchedThisPoll || (expiredReadback && dispatch === currentDispatch)) continue;
         if (['completed', 'cancelled', 'failed', 'blocked'].includes(dispatch.state)) continue;
         await recoverDispatch(record, dispatch);
         if (['completed', 'cancelled', 'failed', 'blocked'].includes(dispatch.state)) continue;
@@ -1036,14 +1283,14 @@ export function createScopedMonitor({
         }
       }
       const failedDispatch = task.dispatches.filter(dispatch => !dispatch.reminder).at(-1);
-      if (!task.cancelRequested && !view.running && (isHeadlessCli(targetOf(record)) || treeSettled(record, view))
+      if (!expiredReadback && !task.cancelRequested && !view.running && (isHeadlessCli(targetOf(record)) || treeSettled(record, view))
           && (failedDispatch?.state === 'failed' || (rootSummary(view)?.state === 'failed'
             && (!failedDispatch?.compactSwitchFrom || view.turnFailure?.requestId === failedDispatch.requestId)))) {
         const cause = failedDispatch?.failure ?? failedDispatch?.error
           ?? { code: 'turn-failed', message: rootSummary(view)?.reply ?? 'The turn failed.' };
         if (await persistRoundFailure(record, view, cause, failedDispatch?.requestId ?? task.requestId)) {
-          await notifyFailure(record, 'failed', view, failedDispatch);
-          return await settleFinishedRound(record);
+          await notifyFailure(record, 'failed', view, failedDispatch, options);
+          return await settleFinishedRound(record, options);
         }
         return publicResult(store.get(record.agentId) ?? record);
       }
@@ -1058,8 +1305,7 @@ export function createScopedMonitor({
       } else if (outstanding || view.running || task.cancelRequested) {
         record.state = unanswered.length ? 'awaiting_input' : 'running';
         task.state = record.state;
-        store.save(record);
-        return await finishReports(record, view);
+        return await finishObservation(view);
       }
       if (await dispatchAnswers(record, view)) return publicResult(record);
       if (route && await routeBoardLocked(record, route)) return publicResult(record);
@@ -1071,21 +1317,53 @@ export function createScopedMonitor({
         return publicResult(record);
       }
       if (unanswered.length && !task.cancelRequested) {
-        record.state = task.state = 'awaiting_input'; store.save(record); return await finishReports(record, view);
+        record.state = task.state = 'awaiting_input'; return await finishObservation(view);
       }
-      const finalReport = task.reports.find(report => report.final);
+      const finalReport = task.reports?.find(report => report.final);
       const finalDispatch = task.dispatches.filter(dispatch => !dispatch.reminder).at(-1);
-      if (isHeadlessCli(targetOf(record)) && !task.cancelRequested && !finalReport && finalDispatch?.state === 'completed') {
+      if (headless && !task.cancelRequested && !finalReport && finalDispatch?.state === 'completed') {
+        // The early drain can see a live CLI or miss a concurrent enqueue. The
+        // normal queue now gets another chance to resume the exited request.
+        await drainSupplements(record);
+        const latest = store.get(record.agentId);
+        if (!latest || activeManagedRequestId(latest.task) !== finalDispatch.requestId) {
+          announceWork(record.agentId);
+          return publicResult(latest ?? record);
+        }
+      }
+      if (headless && !task.cancelRequested && !finalReport) {
+        const handoff = store.readCliHandoff(store.get(record.agentId));
+        if (handoff) {
+          const original = task.dispatches.find(dispatch => dispatch.requestId === handoff.requestId);
+          if (original?.state === 'completed' && view.running === false && !view.stale && !view.observationError
+              && !view.tree?.running && !view.tree?.stale && !view.tree?.observationError
+              && handoff.supplements.some(item => item.status === 'blocked' && item.reason === 'dispatch-expired'
+                && item.receipt?.verifiedNotSent === true)) {
+            const cause = { code: 'dispatch-expired', message: 'The queued supplement expired after six hours without being sent.' };
+            if (await persistRoundFailure(record, view, cause, original.requestId, { exhaustedHandoff: true })) {
+              await notifyFailure(record, 'failed', view, original, options);
+              return await settleFinishedRound(record);
+            }
+            return publicResult(store.get(record.agentId) ?? record);
+          }
+          // The final was attempted. Leave unresolved handoffs to receipt recovery.
+          store.save(record);
+          return publicResult(record);
+        }
+      }
+      if (headless && !task.cancelRequested && !finalReport && finalDispatch?.state === 'completed') {
         const cause = { code: 'headless-callback-missing', message: 'The CLI exited without a final report or an unanswered question.' };
         if (await persistRoundFailure(record, view, cause, finalDispatch.requestId, { missingCallback: true })) {
-          await notifyFailure(record, 'failed', view, finalDispatch);
-          return await settleFinishedRound(record);
+          await notifyFailure(record, 'failed', view, finalDispatch, options);
+          return await settleFinishedRound(record, options);
         }
         return publicResult(store.get(record.agentId) ?? record);
       }
       if (!(task.cancelRequested && task.cancelTreeSettled) && !treeSettled(record, view) && !finalReportReady(finalReport)) {
-        waitForTree(record, view);
-        return await finishReports(record, view);
+        record.state = task.state = 'running';
+        const waiting = { ...record.observation, activity: `Waiting for the ${hostLabel(record)} task tree and notifications to settle` };
+        record.observation = captureObservation(priorObservation, waiting, now());
+        return await finishObservation(view);
       }
       // How the task ended is decided by its own dispatches; the reminder rides along.
       const terminal = task.cancelRequested || rootSummary(view)?.state === 'cancelled' ? 'cancelled'
@@ -1097,9 +1375,9 @@ export function createScopedMonitor({
         task.finishedAt ??= now();
         store.save(record);
         wakeWaiters();
-        return await settleFinishedRound(record);
+        return await settleFinishedRound(record, options);
       }
-      const settledReport = await finishReports(record, view);
+      const settledReport = await finishObservation(view);
       if (terminal) wakeWaiters();
       return settledReport;
     } catch (error) {
@@ -1160,12 +1438,12 @@ export function createScopedMonitor({
       forgetBackend(record);
       store.save(record);
       if (terminal && record.task && !store.get(record.agentId)?.task?.cancelRequested) {
-        try { await notifyFailure(record, 'failed', record.observation ?? {}, undefined); }
+        try { await notifyFailure(record, 'failed', record.observation ?? {}, undefined, options); }
         catch { /* the pending failure report is retried by the next scan */ }
       }
-      if (missingThread) await drainSubmissions(record, { currentOnly: true });
+      if (missingThread) await drainSubmissions(record, { ...options, currentOnly: true });
       if (released) {
-        try { await deliverReports(record); } catch { /* the next poll retries the same notice */ }
+        try { await deliverReports(record, options); } catch { /* the next poll retries the same notice */ }
         const final = record.task?.reports?.find(report => report.final);
         if (!stopPending && final && finalReportReady(final)
             && record.task.reports.filter(report => report.final).every(report => terminalNotice(report.delivery))) {
@@ -1201,17 +1479,30 @@ export function createScopedMonitor({
     if (unexpected) throw unexpected.reason;
   }
 
-  function entryPoll(agentId) {
+  function entryPoll(agentId, scheduled) {
     if (inflight.has(agentId)) return inflight.get(agentId);
     if (runtime.draining) return Promise.resolve({ draining: true });
-    const candidate = store.get(agentId);
+    const candidate = scheduled ? undefined : store.get(agentId);
     if (candidate && readOnlyTarget(candidate)) return Promise.resolve(publicResult(candidate));
-    let beforeUpdatedAt, afterUpdatedAt, attempt;
+    let foundWork = false, attempt;
     const work = store.locked(agentId, async () => {
       const record = store.get(agentId);
-      beforeUpdatedAt = record?.updatedAt;
-      const result = record ? await pollLocked(record) : { removed: true };
-      afterUpdatedAt = record?.updatedAt;
+      if (scheduled && record) {
+        scheduled.workDue = needsPoll(record, scheduled.hasSubmission)
+          && Math.min(scheduled.inboxAt, workAt(record, scheduled.named)) <= Date.now();
+        if (!scheduled.board && !scheduled.workDue) return publicResult(record);
+      }
+      const beforeWork = immediateWork(record), version = store.dataVersion?.(), revision = store.agentChanges?.();
+      let result = record ? await pollLocked(record, { dueOnly: Boolean(scheduled) }, scheduled) : { removed: true };
+      const current = version !== store.dataVersion?.() ? store.get(agentId) : record;
+      if (scheduled && version !== undefined && revision !== undefined && current === record && revision === store.agentChanges?.()) {
+        Object.assign(scheduled, { latest: record, version, revision });
+      }
+      foundWork = [...immediateWork(current)].some(key => !beforeWork.has(key));
+      if (current && pendingCancellation(current) && !pendingCancellation(record ?? {})) {
+        foundWork = true;
+        result = publicResult(current);
+      }
       if (result?.releaseAttempt) {
         const { releaseAttempt, ...rest } = result;
         attempt = releaseAttempt;
@@ -1229,7 +1520,11 @@ export function createScopedMonitor({
         inflight.delete(agentId);
         // A quiet poll must not wake the loop; a poll that wrote durable state may
         // have found work, exactly as the original wake contract intended.
-        if (afterUpdatedAt !== beforeUpdatedAt) onPollComplete();
+        if (foundWork && !monitorInflight.has(agentId)) {
+          urgentPoll.add(agentId);
+          fastPoll.add(agentId);
+          onPollComplete();
+        }
       });
     inflight.set(agentId, work);
     return work;
@@ -1252,16 +1547,25 @@ export function createScopedMonitor({
   // One shared round: poll every name that still owes work through the same
     // state machine. The shared monitor calls this each round, and the degraded
     // in-process sweep below reuses it when no monitor can be started.
-  async function entryMonitorScan({ only = null, fresh = null, sweep = true, force = false, deferred = [], probeTransport } = {}) {
+  async function entryMonitorScan({ only = null, fresh = null, sweep = true, force = false, commitOnly = false, deferred = [], probeTransport } = {}) {
     if (runtime.draining) return inflight.size > 0 || monitorInflight.size > 0;
     if (sweep) releaseWakeAt = undefined;
     const inbox = pendingInbox();
     const scanAt = Date.now();
-    const boardAgents = new Set(store.boardRouteAgents());
-    if (sweep) for (const agentId of boardAgents) if (!store.get(agentId)) await routeBoardTarget(agentId);
+    const boardAgents = new Map(store.boardRouteAgents({ withUrgency: true }).map(row => [row.targetAgent, row.urgent === 1]));
+    if (sweep) for (const agentId of boardAgents.keys()) if (!store.get(agentId)) await routeBoardTarget(agentId);
     const wanted = new Set(only ?? []);
-    for (const [agentId, dueAt] of inbox) if (dueAt <= scanAt) wanted.add(agentId);
-    for (const agentId of boardAgents) wanted.add(agentId);
+    const newInbox = new Set();
+    for (const [agentId, dueAt] of inbox) {
+      if (dueAt <= scanAt) {
+        wanted.add(agentId);
+        if (previousInbox.get(agentId) !== dueAt) newInbox.add(agentId);
+      } else releaseWakeAt = Math.min(releaseWakeAt ?? Infinity, dueAt);
+    }
+    previousInbox = inbox;
+    // Deferred routes are checked on sweeps and named wakes. Their target's own
+    // work determines the cadence between sweeps.
+    for (const [agentId, urgent] of boardAgents) if (sweep || urgent) wanted.add(agentId);
     // Only a real hint — a file event or work queued in this process — may skip a
     // name's own poll floor. A name that merely owes fast work is polled again
     // as soon as the floor allows, not on every round: otherwise every completion
@@ -1270,7 +1574,7 @@ export function createScopedMonitor({
     // A round that was pointed at particular names does not pay for the roster
     // sweep; the last sweep is at most SWEEP_MS old, and every name it would have
     // found is polled by the sweep that follows.
-    if (!sweep && !wanted.size) return inbox.size > 0 || inflight.size > 0 || monitorInflight.size > 0;
+    if (!sweep && !wanted.size) return inflight.size > 0 || monitorInflight.size > 0;
     // Sweeps already include queued workers in their candidates. A targeted
     // pass should also give the head of the queue a chance to run.
     if (!sweep) {
@@ -1285,85 +1589,76 @@ export function createScopedMonitor({
       if (desktop.size && store.transportCandidates({ probe: true }).some(id => desktop.has(id))) probeTransport();
     }
     for (const [id, due] of nextPollAt) if (due <= scanAt) nextPollAt.delete(id);
-    const queue = candidates.map(candidate => ({ agentId: candidate.agentId, candidate }));
-    const seen = new Set(queue.map(item => item.agentId));
-    for (const agentId of wanted) if (!seen.has(agentId)) queue.push({ agentId, candidate: undefined });
-    let busy = inbox.size > 0 || inflight.size > 0 || monitorInflight.size > 0;
-    for (const { agentId, candidate } of queue) {
-      // A durable callback is work even when its name has no release schedule.
-      // It cannot be held behind that schedule's five-minute retry.
-      const hasSubmission = (inbox.get(agentId) ?? Infinity) <= scanAt;
-      const hinted = hints.has(agentId) || hasSubmission;
-      // A hint is news about that name, so it is polled even if its own last poll
-      // just finished; the ordinary poll floor still applies to the sweep.
-      // A projection can only hint that a finished round still carries a retry stamp.
-      // Only the whole record shows whose stamp it is, so that one name is read here
-      // and every other name keeps using its projection.
-      const full = !candidate || mayHoldReleaseSchedule(candidate) ? store.get(agentId) : undefined;
-      if (!boardAgents.has(agentId) && !needsPoll(full ?? candidate, hasSubmission)) { fastPoll.delete(agentId); continue; }
-      // A finished round whose only outstanding work is its own release re-check is not
-      // busy: the listener sleeps to that moment, so waiting costs no round at all.
-      const recheckAt = releaseRecheckAt(full ?? candidate);
-      if (recheckAt !== undefined && !hinted && !urgentPoll.has(agentId) && recheckAt > Date.now()) {
-        releaseWakeAt = Math.min(releaseWakeAt ?? Infinity, recheckAt);
-        continue;
-      }
-      busy = true;
-      // A poll already in flight cannot take this hint: hand it back so the round
-      // after that poll ends still knows the name moved, instead of waiting for the
-      // next sweep.
-      // Re-queueing a name that is merely in the fast set would hand it back as a
-      // hint for ever, so only a real hint is deferred.
+    const queue = new Map(candidates.map(candidate => [candidate.agentId, candidate]));
+    for (const agentId of wanted) if (!queue.has(agentId)) queue.set(agentId, undefined);
+    if (sweep) {
+      for (const id of candidateStamps.keys()) if (!queue.has(id)) candidateStamps.delete(id);
+      for (const id of fastPoll) if (!queue.has(id)) fastPoll.delete(id);
+    }
+    let busy = inflight.size > 0 || monitorInflight.size > 0;
+    for (const [agentId, candidate] of queue) {
+      const row = candidate ?? store.get(agentId);
+      const inboxAt = inbox.get(agentId) ?? Infinity;
+      const hasSubmission = inboxAt <= scanAt;
+      const board = boardAgents.has(agentId);
+      const normal = row && needsPoll(row, hasSubmission);
+      if (!row || !board && !normal) { fastPoll.delete(agentId); continue; }
+      const stamp = candidate && [candidate.updatedAt, candidate.state, candidate.task?.taskId, candidate.task?.cancelRequested,
+        candidate.task?.cancelPending, candidate.hasSupplement, candidate.noticeNextAt, candidate.pendingReports].join('|');
+      const changed = candidate && candidateStamps.get(agentId) !== stamp;
+      if (candidate) candidateStamps.set(agentId, stamp);
+      const hinted = hints.has(agentId) || (force && changed) || newInbox.has(agentId);
+      const urgent = urgentPoll.has(agentId);
+      const unchangedCommit = commitOnly && !hinted && !urgent && !wanted.has(agentId);
       if (monitorInflight.has(agentId)) { if (hints.has(agentId)) deferred.push(agentId); continue; }
-      if (!hinted && !urgentPoll.has(agentId) && nextPollAt.get(agentId) > Date.now()) continue;
-      if (candidate) {
-        if (owesFastPoll(candidate)) fastPoll.add(agentId); else fastPoll.delete(agentId);
+      const due = normal ? Math.min(inboxAt, workAt(row, hints.has(agentId))) : Infinity;
+      if (due > scanAt) {
+        fastPoll.delete(agentId);
+        if (Number.isFinite(due)) releaseWakeAt = Math.min(releaseWakeAt ?? Infinity, due);
+        if (!board) continue;
       }
-      const candidateNextAt = Math.max(candidate?.nextAttemptAt ?? 0, candidate?.noticeNextAt ?? 0);
-      if (!hinted && !urgentPoll.has(agentId) && !force && !hasWaitingTreeFinal(candidate)
-          && candidateNextAt > Date.now()) continue;
-      // Large retained histories must not turn resolved-promise polls into a
-      // single uninterrupted CPU burst that starves the shared HTTP listener.
+      if (unchangedCommit) continue;
+      if (due <= scanAt && owesFastPoll(row, scanAt)) fastPoll.add(agentId); else fastPoll.delete(agentId);
+      if (due <= scanAt || boardAgents.get(agentId)) busy = true;
+      if (!hinted && !urgent && nextPollAt.get(agentId) > scanAt) continue;
       await yieldToIO();
       if (runtime.draining) break;
-      const record = store.get(agentId);
-      if (!record || !needsPoll(record, hasSubmission)) { fastPoll.delete(agentId); continue; }
-      if (owesFastPoll(record)) fastPoll.add(record.agentId); else fastPoll.delete(record.agentId);
-      busy = true;
-      if (monitorInflight.has(record.agentId)) { if (hints.has(agentId)) deferred.push(agentId); continue; }
-      const urgent = urgentPoll.delete(record.agentId);
-      if (!hinted && !urgent && !force && nextPollAt.get(record.agentId) > Date.now()) continue;
-      if (!hasSubmission && firstDispatchDeferred(record)) continue;
-      if (!hinted && !urgent && !force && !hasWaitingTreeFinal(record)
-          && Math.max(record.nextAttemptAt ?? 0, record.transportNextAttemptAt ?? 0) > Date.now()) continue;
-      let becameFast = false, stillWorking = true;
+      const record = row;
+      const scheduled = { inboxAt, hasSubmission, board, named: hints.has(agentId), workDue: due <= scanAt };
+      if (monitorInflight.has(agentId)) { if (hints.has(agentId)) deferred.push(agentId); continue; }
+      urgentPoll.delete(agentId);
+      const beforeWork = immediateWork(record);
+      let becameFast = false, stillWorking = true, maySleep = false;
       let headlessRunning = hasActiveHeadlessDispatch(record);
       const startedAt = Date.now();
-      const work = callPoll(record.agentId)
+      const work = callPoll(record.agentId, scheduled)
         // The record this poll was scheduled from is already stale: the poll is what
         // found the report. Deciding again on what the poll just wrote is what keeps a
         // final from waiting out the five-second sweep — a brand new report or question
         // has no nextAttemptAt yet, so the name becomes fast here and is polled again on
         // the next round (250ms floor) until delivery starts or the tree settles.
         .then(() => {
-          const latest = store.get(record.agentId);
+          const latest = scheduled.latest && scheduled.version === store.dataVersion?.() && scheduled.revision === store.agentChanges?.()
+            ? scheduled.latest : store.get(record.agentId);
           stillWorking = needsPoll(latest);
+          maySleep = scheduled.workDue && stillWorking && canSleep(latest, [], treeSettled);
           headlessRunning = hasActiveHeadlessDispatch(latest);
           if (!stillWorking) { fastPoll.delete(record.agentId); return; }
           // Only something the poll itself just found is worth waking the loop for;
           // a poll that changed nothing must not start another round.
-          const before = fastPoll.has(record.agentId);
-          if (owesFastPoll(latest)) fastPoll.add(record.agentId); else fastPoll.delete(record.agentId);
-          if (!before && fastPoll.has(record.agentId)) { becameFast = true; urgentPoll.add(record.agentId); }
+          const due = workAt(latest);
+          if (due <= Date.now() && owesFastPoll(latest)) fastPoll.add(record.agentId); else fastPoll.delete(record.agentId);
+          if (Number.isFinite(due) && due > Date.now()) releaseWakeAt = Math.min(releaseWakeAt ?? Infinity, due);
+          if ([...immediateWork(latest)].some(key => !beforeWork.has(key))) { becameFast = true; urgentPoll.add(record.agentId); }
         })
-        .then(() => stillWorking && callTrySleep(record.agentId))
+        .then(() => maySleep && callTrySleep(record.agentId))
         .catch(() => { /* The next round retries from durable state. */ })
         .finally(() => {
           monitorInflight.delete(record.agentId);
-          if (stillWorking) {
+          if (stillWorking && scheduled.workDue) {
             nextPollAt.set(record.agentId, headlessRunning ? startedAt + HEADLESS_POLL_MS : Date.now() + 1000);
           }
-          else {
+          else if (!stillWorking) {
             nextPollAt.delete(record.agentId);
             urgentPoll.delete(record.agentId);
             store.bodies?.delete(record.agentId);
@@ -1391,22 +1686,28 @@ export function createScopedMonitor({
   async function entryGc({ onceRetentionMs = config.onceTerminalRetentionMs, idleRetentionMs = config.agentIdleRetentionMs, nowMs = Date.now() } = {}) {
     if (config.agentAutoCleanup === false) return { enabled: false, removed: [] };
     const removedTrees = [];
-    for (const candidate of store.list()) {
-      if (readOnlyTarget(candidate) || !candidate.worktreePath || !["idle", "completed"].includes(candidate.state)) continue;
-      const stamp = Date.parse(candidate.task?.finishedAt ?? candidate.updatedAt ?? candidate.createdAt ?? "");
-      const threshold = candidate.lifetime === "once" ? onceRetentionMs : idleRetentionMs;
-      if (!Number.isFinite(stamp) || nowMs - stamp < (threshold ?? (candidate.lifetime === "once" ? 86400000 : 43200000))) continue;
+    const retained = record => {
+      const since = record.stamp ?? record.task?.finishedAt ?? record.updatedAt ?? record.createdAt;
+      const threshold = record.lifetime === 'once' ? onceRetentionMs ?? 86400000 : idleRetentionMs ?? 43200000;
+      return !(nowMs - Date.parse(since ?? '') >= threshold);
+    };
+    for (const candidate of store.listGcWorktreeCandidates()) {
+      if (retained(candidate)) continue;
       try {
         await store.locked(candidate.agentId, async () => {
           const fresh = store.get(candidate.agentId);
-          if (JSON.stringify(fresh) !== JSON.stringify(candidate) || store.childrenOf(fresh.agentId).length
-              || fresh.cleanupRosterTicket || owesWork(fresh)) return;
-          const hold = store.autoCleanupHold(fresh.agentId);
-          if (hold.pending || hold.blocked) return;
-          const unchanged = () => JSON.stringify(store.get(fresh.agentId)) === JSON.stringify(fresh);
-          await removeOwnedWorktree(fresh, { recheck: unchanged });
+          if (!fresh || readOnlyTarget(fresh) || !fresh.worktreePath || !['idle', 'completed'].includes(fresh.state)
+              || retained(fresh) || fresh.cleanupRosterTicket || fresh.worktreeMerge || fresh.unmergedWorktree) return;
+          const baseline = JSON.stringify(fresh);
+          const unchanged = () => {
+            if (JSON.stringify(store.get(fresh.agentId)) !== baseline || store.childrenOf(fresh.agentId).length
+                || store.waitHeld(fresh.agentId, fresh.task?.taskId) || owesWork(fresh)) return false;
+            const hold = store.autoCleanupHold(fresh.agentId);
+            return !hold.pending && !hold.blocked;
+          };
           if (!unchanged()) return;
-          store.remove(fresh, { deliveredReceipt: true });
+          await removeOwnedWorktree(fresh, { recheck: unchanged });
+          if (!unchanged() || store.remove(fresh, { deliveredReceipt: true, recheck: unchanged }) === false) return;
           removedTrees.push({ agentId: fresh.agentId, ownerId: fresh.ownerId, name: fresh.name, target: targetOf(fresh) });
         }, { waitMs: 0 });
       } catch { /* retain the record and retry after the next scan */ }

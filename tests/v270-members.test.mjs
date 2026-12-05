@@ -13,11 +13,9 @@ import { registerScopedTools } from '../src/mcp-server.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { CURRENT_SURFACE } from '../src/tool-contract.mjs';
-import { resolveTurnTimeoutMs } from '../src/turn-timeout.mjs';
 
 const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const defaultModel = { provider: 'fixture', model: 'alpha' };
-const ms = minutes => minutes * 60_000;
 
 async function fixture(t, { createError, beforeProbe, beforeCreate, beforeDeliver } = {}) {
   const workspace = await mkdtemp(path.join(tmpdir(), 'fa-members-v270-'));
@@ -77,17 +75,17 @@ async function fixture(t, { createError, beforeProbe, beforeCreate, beforeDelive
   return { service, store: service.store, extra, run, busy, workspace, deliveries };
 }
 
-test('timeout resolution preserves zero, tier overrides and minutes above 240', () => {
-  const config = { timeoutTiers: { low: 15, max: null } };
-  assert.equal(resolveTurnTimeoutMs(), ms(30));
-  assert.equal(resolveTurnTimeoutMs({ config }), ms(15));
-  assert.equal(resolveTurnTimeoutMs({ timeout: 'medium', config }), ms(120));
-  assert.equal(resolveTurnTimeoutMs({ timeout: 'max', config }), 0);
-  assert.equal(resolveTurnTimeoutMs({ timeout: 1440 }), ms(1440));
-  assert.equal(resolveTurnTimeoutMs({ timeoutMs: 0, timeoutMinutes: 12, config }), 0);
-  assert.equal(resolveTurnTimeoutMs({ timeoutMinutes: 0, config }), 0);
-  for (const timeout of [0, -1, 1.5, null, '240', 'high']) {
-    assert.throws(() => resolveTurnTimeoutMs({ timeout }), { code: 'invalid-timeout' });
+test('legacy tier, minute and millisecond choices do not reach the delivery backend', async t => {
+  const { run, store, service, deliveries } = await fixture(t);
+  for (const [index, limits] of [{ timeout: 'medium' }, { timeout: 'max' }, { timeout: 1440 },
+    { timeoutMs: 0, timeoutMinutes: 12 }, { timeoutMinutes: 0 }].entries()) {
+    const name = 'legacy-limit-' + index;
+    const receipt = await run({ name, message: 'offline fixture', ...limits });
+    const member = store.list().find(record => record.name === name);
+    await service.poll(member.agentId);
+    assert.equal(receipt.timeoutMinutes, undefined);
+    assert.equal(member.turnTimeoutMs, undefined);
+    assert.equal(deliveries.at(-1).timeoutMs, undefined);
   }
 });
 
@@ -105,35 +103,35 @@ test('dispatch requires explicit names and non-empty messages before accepting a
   const batch = await run({ timeout: 'medium', tasks: [
     { name: 'lead1', message: 'one' }, { name: 'review2', message: 'two', timeout: 'max' },
   ] });
-  assert.deepEqual(batch.items.map(item => [item.name, item.timeoutMinutes]), [['lead1', 120], ['review2', 0]]);
+  assert.deepEqual(batch.items.map(item => [item.name, item.timeoutMinutes]), [['lead1', undefined], ['review2', undefined]]);
   assert.deepEqual(store.list().map(member => member.role), [undefined, undefined]);
 });
 
 for (const target of targets) {
-  test(target + ' inherits the selected model, effort and timeout and freezes each queue entry', async t => {
+  test(target + ' inherits the selected model and effort and freezes each queue entry', async t => {
     const { run, store, service, busy, deliveries } = await fixture(t);
     const first = await run({ name: 'member', message: 'first', target, lifetime: 'persistent',
       model: 'alpha', effort: 'low', timeout: 'max' });
     const [record] = store.list();
     await service.poll(record.agentId);
-    assert.equal(first.timeoutMinutes, 0);
-    assert.equal(deliveries[0].timeoutMs, 0);
+    assert.equal(first.timeoutMinutes, undefined);
+    assert.equal(deliveries[0].timeoutMs, undefined);
 
     const second = await run({ name: record.name, message: 'second', model: 'beta', effort: 'high', timeout: 300 });
     const third = await run({ name: record.name, message: 'third' });
     const fourth = await run({ name: record.name, message: 'fourth', effort: 'low', timeout: 'max' });
     const rows = [second, third, fourth].map(receipt => store.supplement(receipt.requestId));
     assert.deepEqual(rows.map(row => [row.selection.model, row.selection.reasoningEffort, row.timeout, row.timeoutMs]), [
-      ['beta', 'high', 300, ms(300)], ['beta', 'high', 300, ms(300)], ['beta', 'low', 'max', 0],
+      ['beta', 'high', undefined, undefined], ['beta', 'high', undefined, undefined], ['beta', 'low', undefined, undefined],
     ]);
-    assert.equal(store.get(record.agentId).task.turnTimeoutMs, 0);
-    assert.equal(third.timeoutMinutes, 300);
+    assert.equal(store.get(record.agentId).task.turnTimeoutMs, undefined);
+    assert.equal(third.timeoutMinutes, undefined);
     for (let count = 0; count < 3; count++) {
       busy.delete(record.agentId);
       await service.poll(record.agentId);
     }
     assert.deepEqual(deliveries.slice(1).map(input => [input.model.model, input.model.reasoningEffort, input.timeoutMs]), [
-      ['beta', 'high', ms(300)], ['beta', 'high', ms(300)], ['beta', 'low', 0],
+      ['beta', 'high', undefined], ['beta', 'high', undefined], ['beta', 'low', undefined],
     ]);
     busy.delete(record.agentId);
     const completed = store.get(record.agentId);
@@ -143,10 +141,10 @@ for (const target of targets) {
     store.save(completed);
     const next = await run({ name: record.name, message: 'new round' });
     assert.equal(next.reused, true);
-    assert.equal(next.timeoutMinutes, 0);
+    assert.equal(next.timeoutMinutes, undefined);
     await service.poll(record.agentId);
     assert.deepEqual([deliveries.at(-1).model.model, deliveries.at(-1).model.reasoningEffort, deliveries.at(-1).timeoutMs],
-      ['beta', 'low', 0]);
+      ['beta', 'low', undefined]);
   });
 }
 
@@ -169,14 +167,14 @@ test('adopt and resume preserve saved settings while reading legacy role-labelle
     assert.ok(restored.taskKey, JSON.stringify(restored));
     const member = store.named(ownerId, name);
     await service.poll(member.agentId);
-    assert.equal(member.turnTimeoutMs, 0);
+    assert.equal(member.turnTimeoutMs, undefined);
     assert.equal(store.backendState(member.agentId).conversationId, archived.resumeSessionId);
     assert.deepEqual([deliveries.at(-1).model.model, deliveries.at(-1).model.reasoningEffort, deliveries.at(-1).timeoutMs],
-      ['beta', 'low', 0]);
+      ['beta', 'low', undefined]);
   }
 });
 
-test('adopt applies an archived member timeout to immediate or later dispatch', async t => {
+test('adopt ignores archived time limits on immediate and later dispatch', async t => {
   const { store, service, extra, run, workspace, deliveries } = await fixture(t);
   const server = new McpServer({ name: 'archive-fixture', version: '2.7.0' });
   registerScopedTools(server, { service, extraFor: () => extra });
@@ -188,19 +186,19 @@ test('adopt applies an archived member timeout to immediate or later dispatch', 
 
   await run({ name: 'active', message: 'start' });
   const [{ ownerId }] = store.list();
-  for (const [name, options, minutes] of [
+  for (const [name, options] of [
     ['immediate', { name: 'immediate', timeout: 'medium', message: 'continue' }, 120],
     ['deferred', { target: 'deferred', timeout_minutes: 71 }, 71],
   ]) {
     store.saveAgentStub({ agentId: name, ownerId, rootOwnerId: ownerId, name, target: 'claude-cli', workspace,
       resumeSessionId: `session-${name}`, timeout: 'max', turnTimeoutMs: 0 });
-    const response = await client.callTool({ name: 'futureaide_team', arguments: { action: 'adopt', ...options } });
+    const response = await client.callTool({ name: 'fac_team', arguments: { action: 'adopt', ...options } });
     const adopted = JSON.parse(response.content[0].text);
     assert.equal(adopted.ok, true, JSON.stringify(adopted));
     assert.equal(adopted.affected, name);
     const member = store.named(ownerId, name);
     assert.equal(store.agentStub(name), undefined);
-    assert.equal(member.turnTimeoutMs, ms(minutes));
+    assert.equal(member.turnTimeoutMs, undefined);
     assert.equal(store.backendState(member.agentId).sessionId, `session-${name}`);
     if (options.message) {
       assert.ok(adopted.taskKey);
@@ -208,29 +206,29 @@ test('adopt applies an archived member timeout to immediate or later dispatch', 
       assert.equal(adopted.taskKey, undefined);
       assert.equal(member.task, undefined);
       const next = await run({ name, message: 'continue later' });
-      assert.equal(next.timeoutMinutes, minutes);
+      assert.equal(next.timeoutMinutes, undefined);
     }
-    assert.equal(store.get(member.agentId).task.turnTimeoutMs, ms(minutes));
+    assert.equal(store.get(member.agentId).task.turnTimeoutMs, undefined);
     await service.poll(member.agentId);
-    assert.equal(deliveries.at(-1).timeoutMs, ms(minutes));
+    assert.equal(deliveries.at(-1).timeoutMs, undefined);
   }
 });
 
-test('adopt sets the next timeout while a transferred member keeps its running round', async t => {
+test('adopt keeps the transferred running round and ignores a legacy time limit', async t => {
   const { store, service, extra, run, busy, deliveries } = await fixture(t);
   const started = await run({ name: 'transferred', message: 'first', lifetime: 'persistent', timeout: 'medium' });
   const [member] = store.list();
   await service.poll(member.agentId);
-  assert.equal(deliveries.at(-1).timeoutMs, ms(120));
+  assert.equal(deliveries.at(-1).timeoutMs, undefined);
 
   const recipient = { ...extra, [TRUSTED_CALLER]: { ...extra[TRUSTED_CALLER], conversationId: 'adopt-recipient' } };
   const adopted = await service.manageTeam({ action: 'adopt', name: member.name, timeout: 'max' }, recipient);
   assert.equal(adopted.mode, 'agent');
   const transferred = store.get(member.agentId);
   assert.notEqual(transferred.ownerId, member.ownerId);
-  assert.equal(transferred.turnTimeoutMs, 0);
+  assert.equal(transferred.turnTimeoutMs, undefined);
   assert.equal(transferred.task.taskId, member.task.taskId);
-  assert.equal(transferred.task.turnTimeoutMs, ms(120));
+  assert.equal(transferred.task.turnTimeoutMs, undefined);
   assert.ok(store.resolveTaskKey(transferred.ownerId, started.taskKey, { readOnly: true }));
   assert.equal(store.resolveTaskKey(member.ownerId, started.taskKey, { readOnly: true }), null);
 
@@ -240,12 +238,12 @@ test('adopt sets the next timeout while a transferred member keeps its running r
   transferred.observation.running = false;
   store.save(transferred);
   const next = await service.run({ name: member.name, message: 'next round' }, recipient, { surface: CURRENT_SURFACE });
-  assert.equal(next.timeoutMinutes, 0);
+  assert.equal(next.timeoutMinutes, undefined);
   await service.poll(member.agentId);
-  assert.equal(deliveries.at(-1).timeoutMs, 0);
+  assert.equal(deliveries.at(-1).timeoutMs, undefined);
 });
 
-test('whole-team adoption sets the timeout for recovered members and preserves the managed ownership boundary', async t => {
+test('whole-team adoption ignores legacy time limits and preserves the managed ownership boundary', async t => {
   const { store, service, extra, run, workspace } = await fixture(t);
   await run({ name: 'old-member', message: 'first', lifetime: 'persistent', timeout: 'max' });
   await service.poll(store.list()[0].agentId);
@@ -256,7 +254,7 @@ test('whole-team adoption sets the timeout for recovered members and preserves t
   store.saveAgentStub({ agentId: 'saved', ownerId: member.ownerId, rootOwnerId: member.ownerId, name: 'saved',
     target: 'claude-cli', workspace, timeout: 'max', turnTimeoutMs: 0, modelPin: defaultModel });
   await assert.rejects(service.manageTeam({ action: 'adopt', name: 'saved', timeout: 14 }, managed), { code: 'permission-denied' });
-  assert.equal(store.agentStub('saved').turnTimeoutMs, 0);
+  assert.equal(store.agentStub('saved').turnTimeoutMs, undefined);
 
   const recipient = { ...extra, [TRUSTED_CALLER]: { ...extra[TRUSTED_CALLER], conversationId: 'team-recipient' } };
   const adopted = await service.manageTeam({ action: 'adopt', target: member.ownerId, timeout: 14 }, recipient);
@@ -265,15 +263,15 @@ test('whole-team adoption sets the timeout for recovered members and preserves t
   assert.equal(adopted.stubsTransferred, 1);
   const transferred = store.get(member.agentId);
   assert.equal(transferred.ownerId, adopted.ownerId);
-  assert.equal(transferred.turnTimeoutMs, ms(14));
-  assert.equal(transferred.task.turnTimeoutMs, 0);
+  assert.equal(transferred.turnTimeoutMs, undefined);
+  assert.equal(transferred.task.turnTimeoutMs, undefined);
   const stub = store.agentStub('saved');
   assert.equal(stub.rootOwnerId, adopted.ownerId);
-  assert.equal(stub.turnTimeoutMs, ms(14));
+  assert.equal(stub.turnTimeoutMs, undefined);
   assert.deepEqual(stub.modelPin, defaultModel);
   const revived = await service.manageTeam({ action: 'adopt', name: 'saved', message: 'continue' }, recipient);
   assert.ok(revived.taskKey);
-  assert.equal(store.named(adopted.ownerId, 'saved').task.turnTimeoutMs, ms(14));
+  assert.equal(store.named(adopted.ownerId, 'saved').task.turnTimeoutMs, undefined);
 });
 
 test('a startup failure retains the full error for the owner task key', async t => {

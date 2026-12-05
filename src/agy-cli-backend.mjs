@@ -17,29 +17,57 @@ const coverage = {
 };
 export const CLI_STALLED_THRESHOLD_SECONDS = 180;
 const fail = (code, message, extra) => Object.assign(new Error(message), { code, ...extra });
+const usageFields = [...cliRunner.AGY_TOKEN_FIELDS, 'durationMs'];
+const archivedUsageCache = new Map();
+const ARCHIVED_USAGE_CACHE_SIZE = 128;
 
 function sumUsageList(items) {
-  const valid = items.filter(item => item && typeof item === 'object');
-  if (!valid.length) return undefined;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedTokens = 0;
-  let totalTokens = 0;
-  let durationSec = 0;
-  for (const u of valid) {
-    inputTokens += Number(u.inputTokens) || 0;
-    outputTokens += Number(u.outputTokens) || 0;
-    cachedTokens += Number(u.cachedTokens) || 0;
-    totalTokens += Number(u.totalTokens) || 0;
-    durationSec += Number(u.durationSec) || 0;
+  const totals = {};
+  const unknownRequests = {};
+  for (const field of usageFields) {
+    let known = 0;
+    let total = 0;
+    for (const item of items) {
+      if (item[field] === undefined) continue;
+      total += item[field];
+      known++;
+    }
+    if (known) totals[field] = total;
+    if (known !== items.length) unknownRequests[field === 'durationMs' ? 'durationSec' : field] = items.length - known;
   }
   return {
-    inputTokens: Math.round(inputTokens),
-    outputTokens: Math.round(outputTokens),
-    cachedTokens: Math.round(cachedTokens),
-    totalTokens: Math.round(totalTokens),
-    durationSec: Math.round(durationSec * 100) / 100,
+    usage: Object.keys(totals).length ? {
+      inputTokens: totals.inputTokens ?? 0,
+      outputTokens: totals.outputTokens ?? 0,
+      cachedTokens: totals.cachedTokens ?? 0,
+      totalTokens: totals.totalTokens ?? 0,
+      durationSec: Math.round((totals.durationMs ?? 0) / 10) / 100,
+    } : undefined,
+    unknownRequests,
   };
+}
+
+function requestUsage(sample, baselines) {
+  const id = sample?.conversationId;
+  const previous = baselines.get(id);
+  const fromZero = id && sample.newConversation && !baselines.has(id);
+  const usage = {};
+  const next = {};
+  for (const field of cliRunner.AGY_TOKEN_FIELDS) {
+    const current = sample?.counters?.[field];
+    const base = fromZero ? 0 : previous?.[field];
+    const steps = sample?.stepTotals?.[field];
+    const delta = current !== undefined && base !== undefined && current >= base ? current - base : undefined;
+    usage[field] = steps !== undefined && (delta === undefined || steps > delta) ? steps : delta;
+    // Zero or a matching native step sum corroborates a reset. After any
+    // other decrease the next request cannot use this field as a baseline.
+    if (base === undefined || current >= base || current === 0 || current === steps) next[field] = current;
+  }
+  if (id) baselines.set(id, next);
+  else for (const key of baselines.keys()) baselines.set(key, undefined);
+  const durationMs = Date.parse(sample?.executionEndedAt) - Date.parse(sample?.executionStartedAt);
+  if (durationMs >= 0) usage.durationMs = durationMs;
+  return usage;
 }
 
 function formatRunningActivity(native, nowMs = Date.now()) {
@@ -65,6 +93,7 @@ const agyBackend = {
   target: 'agy-cli', host: 'Antigravity CLI', provider: 'antigravity', sessionKey: 'conversationId',
   probe: cliRunner.probeAgyCli, start: cliRunner.startAgyTurn, read: cliRunner.readAgyTurn,
   cancel: cliRunner.cancelAgyTurn, models: cliRunner.readAgyCliModels,
+  readArchivedUsage: cliRunner.readAgyArchivedUsage,
   cliPath: 'agyCliPath', reportConfig: 'agyCliReportConfig', missingTurn: 'agy-turn-not-found',
 };
 
@@ -73,6 +102,7 @@ export function createAgyCliBackend(record, deps = {}) {
   return createHeadlessStreamBackend(record, { ...deps, runner: {
     probe: runner.probeAgyCli, start: runner.startAgyTurn, read: runner.readAgyTurn,
     cancel: runner.cancelAgyTurn, models: runner.readAgyCliModels,
+    readArchivedUsage: runner.readAgyArchivedUsage,
   } }, agyBackend);
 }
 
@@ -89,20 +119,17 @@ function createHeadlessStreamBackend(record, deps, profile) {
   const callbacksReady = () => typeof deps.readParentSubmissions === 'function'
     && (typeof deps[profile.reportConfig] === 'function' || deps.callerEnv !== undefined);
 
-  let checked;
-  let cachedLiveModels;
-  async function preflight({ fresh = false } = {}) {
-    if (fresh) checked = undefined;
-    checked ??= runner.probe({
+  async function preflight() {
+    const result = await runner.probe({
       ...(deps.config?.[profile.cliPath] ? { cliPath: deps.config[profile.cliPath] } : {}),
       config: deps.config ?? {},
       workspace: load().workspace,
       stateDirectory: deps.stateDirectory ?? deps.config?.stateDirectory,
       ...(deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : {}),
     });
-    const result = await checked;
     if (!result?.ok) {
       throw fail(result?.code ?? target + '-not-ready', result?.error ?? host + ' is not ready.', {
+        authReady: typeof result?.authReady === 'boolean' ? result.authReady : null,
         ...(result?.route ? { route: publicRouteSummary(result.route) } : {}),
       });
     }
@@ -125,6 +152,19 @@ function createHeadlessStreamBackend(record, deps, profile) {
       throw fail('invalid-dispatch', 'Invalid request id.', { terminal: true });
     }
     return path.join(deps.requestDirectory(), target, 'turns', requestId);
+  }
+
+  async function archivedUsage(id, request) {
+    if (!runner.readArchivedUsage || !deps.requestDirectory || !request.terminal) return undefined;
+    const dir = directory(id);
+    const cached = archivedUsageCache.get(dir);
+    if (cached?.taskId === request.taskId) return cached.sample;
+    const sample = await runner.readArchivedUsage(dir, id, request.taskId).catch(() => undefined);
+    if (sample) {
+      archivedUsageCache.set(dir, { taskId: request.taskId, sample });
+      if (archivedUsageCache.size > ARCHIVED_USAGE_CACHE_SIZE) archivedUsageCache.delete(archivedUsageCache.keys().next().value);
+    }
+    return sample;
   }
 
   async function refresh(value, native, reusedPids) {
@@ -159,12 +199,8 @@ function createHeadlessStreamBackend(record, deps, profile) {
       if (native.sessionCwd) value.sessionCwd = native.sessionCwd;
       changed = true;
     }
-    if (native.usage && JSON.stringify(native.usage) !== JSON.stringify(request.usage)) {
-      request.usage = { ...native.usage };
-      changed = true;
-    }
-    if (native.usageDetails && JSON.stringify(native.usageDetails) !== JSON.stringify(request.usageDetails)) {
-      request.usageDetails = native.usageDetails;
+    if (native.usageSample && JSON.stringify(native.usageSample) !== JSON.stringify(request.usageSample)) {
+      request.usageSample = native.usageSample;
       changed = true;
     }
     const observedModel = native.model || native.requestedModel || request.model?.model || null;
@@ -231,6 +267,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
         methods: BACKEND_METHODS,
         treeProtocol: 1,
         reportProtocol: callbacksReady() ? 1 : null,
+        authReady: typeof info?.authReady === 'boolean' ? info.authReady : null,
         ...(info?.route ? { route: publicRouteSummary(info.route) } : {}),
       };
     },
@@ -269,7 +306,6 @@ function createHeadlessStreamBackend(record, deps, profile) {
       const current = load();
       const status = running ? 'running' : 'idle';
       const liveActivity = running ? formatRunningActivity(native, nowFn()) : { stalled: false, waitingInFlight: false, activity: 'idle' };
-      const allRequests = Object.values(value.requests);
       const taskEntries = Object.entries(value.requests).filter(([, request]) => request.taskId === current.task?.taskId);
       const taskRequests = taskEntries.map(([, request]) => request);
       const last = taskRequests.at(-1);
@@ -279,8 +315,24 @@ function createHeadlessStreamBackend(record, deps, profile) {
         : native.cleanupPending && native.requestId === lastRequestId ? native.error : undefined;
       const turnFailure = failed && { requestId: lastRequestId, ...failed,
         ...(lastBusiness?.terminal?.lastActivity ? { lastActivity: lastBusiness.terminal.lastActivity } : {}) };
-      const taskUsage = sumUsageList(taskRequests.map(r => r.usage));
-      const agentUsage = sumUsageList(allRequests.map(r => r.usage));
+      const entries = Object.entries(value.requests)
+        .filter(([, request]) => request.status === 'accepted' || request.usageSample || request.usage)
+        .sort(([, a], [, b]) => (a.terminal?.endSeq ?? Number.MAX_SAFE_INTEGER) - (b.terminal?.endSeq ?? Number.MAX_SAFE_INTEGER));
+      const baselines = new Map();
+      const agentUsages = [];
+      const taskUsages = [];
+      const durationSources = new Set();
+      for (const [id, request] of entries) {
+        const sample = request.usageSample ?? await archivedUsage(id, request);
+        const usage = requestUsage(sample, baselines);
+        agentUsages.push(usage);
+        if (request.taskId === current.task?.taskId) {
+          taskUsages.push(usage);
+          if (sample?.durationSource) durationSources.add(sample.durationSource);
+        }
+      }
+      const { usage: taskUsage, unknownRequests } = sumUsageList(taskUsages);
+      const { usage: agentUsage } = sumUsageList(agentUsages);
       return {
         sessionId: current.sessionId,
         taskId: current.task?.taskId,
@@ -296,7 +348,10 @@ function createHeadlessStreamBackend(record, deps, profile) {
         currentModel: value.currentModel,
         modelSelectionObserved: false,
         ...(taskUsage ? { usage: taskUsage } : {}),
-        ...(last?.usageDetails ? { usageDetails: last.usageDetails } : {}),
+        ...(taskUsages.length ? { usageDetails: {
+          source: 'agy-cli', tokenUnit: 'tokens', durationUnit: 'seconds',
+          durationSources: [...durationSources], unknownRequests,
+        } } : {}),
         ...(agentUsage ? { agentUsage } : {}),
         changes: [],
         coverage,
@@ -353,7 +408,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
         refresh, readTurn: runner.read, nativeSessionKey: 'conversationId' });
     },
 
-    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority,
+    async deliver({ requestId, message, model, explicitModel, priority,
       writeBlockReason, compactSwitchFrom } = {}) {
       if (!message?.trim() || !requestId || (explicitModel === true && !model?.model) || (model && !model.model)) {
         throw fail('invalid-dispatch', 'A request id, message and consistent model selection are required.', { terminal: true });
@@ -376,7 +431,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
 
       const managedResources = deps.callerEnv?.FUTUREAIDE_MANAGED_CLI === '1';
       if (managedResources) await checkWorkerCapacity(deps.config);
-      const preflightInfo = await preflight({ fresh: true });
+      const preflightInfo = await preflight();
       const blocked = typeof writeBlockReason === 'function' ? writeBlockReason() : undefined;
       if (blocked) {
         throw fail(blocked, `Nothing was dispatched: ${blocked === 'round-finished'
@@ -419,14 +474,11 @@ function createHeadlessStreamBackend(record, deps, profile) {
           agentId: current.agentId,
           taskId: current.task?.taskId,
           sessionId: current.sessionId,
-          route: preflightInfo.route,
           config: deps.config,
           priority,
           managedResources,
-          timeoutMs: timeoutMs ?? current.task?.turnTimeoutMs ?? current.turnTimeoutMs,
-          timeoutMinutes: timeoutMinutes ?? current.task?.turnTimeoutMinutes ?? current.turnTimeoutMinutes,
           ...(typeof writeBlockReason === 'function' ? { writeBlockReason } : {}),
-        });
+        }, deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : undefined);
         if (result?.accepted !== true && !result?.duplicate) {
           throw fail(target + '-start-refused', 'The ' + host + ' worker refused the turn.', { terminal: true });
         }
@@ -491,17 +543,15 @@ function createHeadlessStreamBackend(record, deps, profile) {
         current?.creationSelection?.model,
         value?.currentModel?.model,
       ].filter(item => typeof item === 'string' && item.trim());
-      if (!cachedLiveModels) {
-        const info = await preflight().catch(() => null);
-        cachedLiveModels = await runner.models({
-          cli: info?.spec ?? info?.cli,
-          route: info?.route,
-          liveDiscovery: Boolean(info?.ok),
-        });
-      }
-      if (!dynamicExtras.length) return cachedLiveModels;
+      const info = await preflight().catch(() => null);
+      const liveModels = await runner.models({
+        cli: info?.spec ?? info?.cli,
+        config: deps.config, resolveRoute: deps.resolveRoute,
+        liveDiscovery: Boolean(info?.ok),
+      });
+      if (!dynamicExtras.length) return liveModels;
       return runner.models({
-        discoveredModels: cachedLiveModels.groups[0].models,
+        discoveredModels: liveModels.groups[0].models,
         extraModels: dynamicExtras,
       });
     }),

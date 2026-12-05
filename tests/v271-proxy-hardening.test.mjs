@@ -1,3 +1,4 @@
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -64,7 +65,7 @@ async function fixture(t) {
   const env = {
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(?:path|systemroot|windir|temp|tmp|tmpdir)$/i.test(key))),
-    HOME: root, USERPROFILE: root, LOCALAPPDATA: root, FASWITCH_HOME: path.join(root, 'switch'),
+    HOME: root, USERPROFILE: root, LOCALAPPDATA: root,
     CODEX_HOME: codexHome, FIXTURE_CAPTURE: capture,
     hTtP_pRoXy: wrongProxy, NO_PROXY: '*, .*, *.*, , . , 0.0.0.0/0, ::/0, fixture.internal',
   };
@@ -77,7 +78,20 @@ async function fixture(t) {
 }
 
 async function localProxy(t) {
-  const server = net.createServer(socket => socket.end());
+  const server = http.createServer();
+  server.on('connect', (request, socket, head) => {
+    const port = /^127\.0\.0\.1:(\d+)$/.exec(request.url)?.[1];
+    if (!port) { socket.destroy(); return; }
+    const upstream = net.connect(Number(port), '127.0.0.1');
+    socket.once('close', () => upstream.destroy());
+    upstream.once('error', () => socket.destroy());
+    upstream.once('close', () => socket.destroy());
+    upstream.once('connect', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      upstream.pipe(socket).pipe(upstream);
+    });
+  });
   await once(server.listen(0, '127.0.0.1'), 'listening');
   const port = server.address().port;
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -280,69 +294,43 @@ test('public auth login uses the configured executable, locked proxy and literal
   await assert.rejects(exec(process.execPath, [cliEntry, '--config', configFile, 'auth', 'login', 'codex'],
     { env: { ...f.env, FIXTURE_EXIT: '7' }, timeout: 10000 }), { code: 7 });
 
-  const switchHome = f.env.FASWITCH_HOME;
-  const accountHome = path.join(f.root, 'account-home');
-  await mkdir(path.join(switchHome, 'state'), { recursive: true });
-  await mkdir(path.join(switchHome, 'runtime'));
-  await writeFile(path.join(switchHome, 'state', 'current-profile.json'),
-    JSON.stringify({ active: { profile_id: 'account' }, roots: { home: accountHome } }));
-  await writeFile(path.join(switchHome, 'runtime', 'proxy-activation.json'),
-    JSON.stringify({ state: 'active', port: proxy.port, profile_id: 'account' }));
-  await writeFile(configFile, JSON.stringify({ requireProxy: true, codexCliPath: f.cli }));
-  const { CODEX_HOME: _configuredHome, ...faswitchEnv } = f.env;
-  await exec(process.execPath, [cliEntry, 'auth', 'login', 'codex', '--config', configFile], { env: faswitchEnv, timeout: 10000 });
-  const faswitchCall = (await f.calls()).at(-1);
-  assertLocked(faswitchCall.env, proxy.url);
-  assert.equal(faswitchCall.env.CODEX_HOME, accountHome);
-
+  const otherHome = path.join(f.root, 'other-home');
   await writeFile(configFile, JSON.stringify({ requireProxy: true, codexCliPath: f.cli,
-    codexFallbackHomes: [path.join(f.root, 'fallback')] }));
+    codexCliProxyPort: proxy.port, codexFallbackHomes: [path.join(f.root, 'fallback')] }));
   const poolArgs = [cliEntry, 'auth', 'login', 'codex', '--config', configFile, '--codex-home'];
-  await assert.rejects(exec(process.execPath, [...poolArgs, f.codexHome], { env: f.env, timeout: 10000 }),
+  await assert.rejects(exec(process.execPath, [...poolArgs, otherHome], { env: f.env, timeout: 10000 }),
     { code: 1, stderr: /must match the default Codex Home/ });
-  await exec(process.execPath, [...poolArgs, accountHome], { env: f.env, timeout: 10000 });
+  await exec(process.execPath, [...poolArgs, f.codexHome], { env: f.env, timeout: 10000 });
   const pooledDefault = (await f.calls()).at(-1);
   assertLocked(pooledDefault.env, proxy.url);
-  assert.equal(pooledDefault.env.CODEX_HOME, accountHome);
+  assert.equal(pooledDefault.env.CODEX_HOME, f.codexHome);
 });
 
-test('managed auth refuses missing, unreachable or mismatched routes without locating or spawning a CLI', async t => {
+test('managed auth refuses missing or unreachable routes without locating or spawning a CLI', async t => {
   const f = await fixture(t);
   const noSpawn = () => assert.fail('Authentication executable was resolved or spawned');
   const deps = { env: f.env, findCli: noSpawn, spawnChild: noSpawn, write: noSpawn };
   for (const target of ['claude-cli', 'codex-cli']) {
-    await assert.rejects(loginWithCliRoute({ target }, { ...deps, load: async () => ({}) }),
-      { code: 'proxy-required' });
+    for (const config of [{}, { requireProxy: false }, { requireProxy: true }]) {
+      await assert.rejects(loginWithCliRoute({ target }, { ...deps, load: async () => config }),
+        { code: 'proxy-required' });
+    }
   }
-  await assert.rejects(loginWithCliRoute({ target: 'claude-cli' }, { ...deps, load: async () => ({ requireProxy: true }) }),
-    { code: 'proxy-required' });
   await assert.rejects(loginWithCliRoute({ target: 'claude-cli' }, {
     ...deps, load: async () => ({ requireProxy: true, claudeCliProxy: null }),
   }), { code: 'proxy-required' });
   await assert.rejects(loginWithCliRoute({ target: 'claude-cli' }, {
     ...deps, load: async () => ({ claudeCliProxy: null }),
   }), { code: 'proxy-required' });
-  await assert.rejects(loginWithCliRoute({ target: 'claude-cli' }, {
-    ...deps, load: async () => ({ requireProxy: true, cliRoutes: { 'claude-cli': 'direct' } }),
-  }), { code: 'proxy-required' });
   await assert.rejects(loginWithCliRoute({ target: 'codex' }, {
     ...deps, load: async () => ({ cliRoutes: { 'codex-cli': 8123 } }),
     checkProxy: async () => ({ ok: false, error: 'fixture refusal' }),
   }), { code: 'proxy-unavailable' });
-  const switchHome = f.env.FASWITCH_HOME;
-  await mkdir(path.join(switchHome, 'state'), { recursive: true });
-  await mkdir(path.join(switchHome, 'runtime'));
-  await writeFile(path.join(switchHome, 'state', 'current-profile.json'), JSON.stringify({ active: { profile_id: 'one' } }));
-  await writeFile(path.join(switchHome, 'runtime', 'proxy-activation.json'),
-    JSON.stringify({ state: 'active', port: 8123, profile_id: 'two' }));
-  await assert.rejects(loginWithCliRoute({ target: 'codex' }, {
-    ...deps, load: async () => ({}), checkProxy: noSpawn,
-  }), { code: 'faswitch-profile-mismatch' });
   await assert.rejects(loginWithCliRoute({ target: 'agy' }, { ...deps, load: noSpawn }),
     { code: 'agy-cli-login-unsupported', message: /Sign in to Antigravity/ });
   const configFile = path.join(f.root, 'closed.json');
   await writeFile(configFile, JSON.stringify({ requireProxy: true, claudeCliPath: f.cli }));
-  const env = { ...f.env, FASWITCH_HOME: path.join(f.root, 'absent') };
+  const env = f.env;
   await assert.rejects(exec(process.execPath, [cliEntry, 'auth', 'login', 'claude-cli', '--config', configFile],
     { env, timeout: 10000 }), { code: 1, stderr: /"code": "proxy-required"/ });
   await assert.rejects(exec(process.execPath, [cliEntry, 'auth', 'login', 'agy', '--config', configFile],
@@ -392,15 +380,24 @@ test('Codex login selects an enabled account home and its own proxy before spawn
   assert.equal((await f.calls()).length, 3);
 });
 
-test('explicit direct login is available without requireProxy and strips inherited proxy settings', async t => {
+test('explicit direct login strips inherited proxy settings with default or explicit requireProxy', async t => {
   const f = await fixture(t);
   const configFile = path.join(f.root, 'direct.json');
-  await writeFile(configFile, JSON.stringify({ claudeCliPath: f.cli, cliRoutes: { 'claude-cli': 'direct' } }));
-  const { stderr } = await exec(process.execPath, [cliEntry, 'auth', 'login', 'claude', '--config', configFile],
-    { env: { ...f.env, HTTPS_PROXY: wrongProxy, all_proxy: wrongProxy }, timeout: 10000 });
-  assert.match(stderr, /claude-cli route direct/);
-  const [call] = await f.calls();
-  assert.deepEqual(Object.keys(call.env).filter(key => /^(?:http|https|all)_proxy$/i.test(key)), []);
+  const env = { ...f.env, HTTPS_PROXY: wrongProxy, all_proxy: wrongProxy };
+  for (const requireProxy of [undefined, true, false]) {
+    await writeFile(configFile, JSON.stringify({ requireProxy, claudeCliPath: f.cli, codexCliPath: f.cli,
+      cliRoutes: { 'claude-cli': 'direct', 'codex-cli': { mode: 'direct' } } }));
+    for (const target of ['claude', 'codex']) {
+      const { stderr } = await exec(process.execPath, [cliEntry, 'auth', 'login', target, '--config', configFile],
+        { env, timeout: 10000 });
+      assert.ok(stderr.includes(target + '-cli route direct'));
+    }
+  }
+  const calls = await f.calls();
+  assert.equal(calls.length, 6);
+  for (const call of calls) {
+    assert.deepEqual(Object.keys(call.env).filter(key => /^(?:http|https|all)_proxy$/i.test(key)), []);
+  }
 });
 
 test('Codex login refuses a relative path and label that select different accounts', async t => {

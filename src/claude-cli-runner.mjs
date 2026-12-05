@@ -1,4 +1,3 @@
-import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 import { COMPACT_SWITCH_SERVER, COMPACT_SWITCH_TOOLS, managedCompactSwitchServer } from './compact-switch-managed.mjs';
 import { managedCliEnv, callableNames } from './managed-cli-policy.mjs';
 // Headless Claude Code turns for the FutureAide shared state machine.
@@ -55,9 +54,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
-import { buildCliProxyEnv, checkProxyReachable, publicRouteSummary, redactProxyCredentials, resolveCliRoute } from './cli-proxy.mjs';
+import { buildCliProxyEnv, publicRouteSummary } from './cli-proxy.mjs';
+import { cliLaunchConfig, prepareCliTurnRoute, resolveCliLaunchRoute } from './config.mjs';
 import { cliLoginGuidance } from './control-errors.mjs';
-import { previousTurnActivity, quotaTurnError } from './codex-cli-runner.mjs';
+import { previousTurnActivity, quotaTurnError, statusProbeRouteGuard } from './codex-cli-runner.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import * as processCage from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
@@ -77,7 +77,6 @@ async function defaultFindClaudeCli(options) {
 
 /** Effort levels `--effort` accepts; anything else is refused before a process starts. */
 export const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
-export const DEFAULT_TURN_TIMEOUT_MS = resolveTurnTimeoutMs();
 /** The MCP server whose two callback tools are the only ones pre-allowed. */
 export const DEFAULT_MCP_SERVER_NAME = 'futureaide';
 /** Callback tools pre-allowed non-interactively; nothing else is widened. */
@@ -170,7 +169,6 @@ function cliCommand(cli) {
   throw fail('invalid-cli', 'A Claude CLI path (or a {command, prefixArgs} stand-in) is required. Use probeClaudeCli() to resolve it.');
 }
 
-export { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 
 function toNonNegInt(value, fallback = 0) {
   const num = Number(value);
@@ -278,6 +276,17 @@ export function claudeTurnArguments({ sessionId, resume = false, model, effort, 
   return args;
 }
 
+export function claudeLaunchEnvironment(env, route, claudeConfigDir, ...extraEnvs) {
+  const result = buildCliProxyEnv(env, route, ...extraEnvs);
+  if (claudeConfigDir !== undefined) {
+    for (const key of Object.keys(result)) {
+      if (key.toUpperCase() === 'CLAUDE_CONFIG_DIR') delete result[key];
+    }
+    result.CLAUDE_CONFIG_DIR = claudeConfigDir;
+  }
+  return result;
+}
+
 /** Read a CLI's own model catalog without sending a user message. */
 export async function discoverClaudeModels({
   cli,
@@ -291,55 +300,16 @@ export async function discoverClaudeModels({
   spawn: spawnImpl = spawn,
 } = {}) {
   const command = cliCommand(cli);
-  let resolvedRoute;
-  if (route && typeof route === 'object') {
-    if (route.ok === false) {
-      throw fail(route.code || 'proxy-unavailable',
-        route.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
-        { route });
-    }
-    if (route.mode === 'proxy' && route.proxyUrl) {
-      const probe = await (checkProxy ?? checkProxyReachable)(route.proxyUrl);
-      if (!probe.ok) {
-        throw fail('proxy-unavailable',
-          `Claude CLI proxy ${redactProxyCredentials(route.proxyUrl)} is unreachable: ${redactProxyCredentials(probe.error)}`,
-          { route: { ...route, ok: false, proxyReachable: false } });
-      }
-      resolvedRoute = { ...route, ok: true, proxyReachable: true };
-    } else {
-      resolvedRoute = { ok: true, ...route };
-    }
-  } else {
-    const shouldResolveRoute = Boolean(
-      resolveRoute
-      || config !== undefined
-      || env?.FUTUREAIDE_CLAUDE_CLI_PROXY
-      || env?.FUTUREAIDE_CLAUDE_CLI_PROXY_PORT
-      || env?.FUTUREAIDE_CLI_PROXY,
-    );
-    if (shouldResolveRoute) {
-      resolvedRoute = await (resolveRoute ?? resolveCliRoute)({
-        target: 'claude-cli',
-        client: 'claude',
-        config: config ?? {},
-        env,
-        ...(config?.requireProxy === true ? { requireProxy: true } : {}),
-        ...(checkProxy ? { checkProxy } : {}),
-      });
-      if (!resolvedRoute.ok) {
-        throw fail(resolvedRoute.code || 'proxy-unavailable',
-          resolvedRoute.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
-          { route: resolvedRoute });
-      }
-    }
-  }
-  const childEnv = resolvedRoute?.mode === 'proxy' || resolvedRoute?.mode === 'direct'
-    ? buildCliProxyEnv(env, resolvedRoute)
-    : (env !== process.env ? env : undefined);
+  const resolvedRoute = await resolveCliLaunchRoute({ target: 'claude-cli',
+    config: cliLaunchConfig(config, route, 'claude-cli'), env, resolveRoute, checkProxy });
+  if (!resolvedRoute.ok) throw fail(resolvedRoute.code || 'proxy-unavailable',
+    resolvedRoute.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
+    { route: publicRouteSummary(resolvedRoute), authReady: null });
+  const childEnv = claudeLaunchEnvironment(env, resolvedRoute, config?.claudeConfigDir);
   const child = spawnImpl(command.command, [...command.prefixArgs, '-p', '--input-format', 'stream-json',
     '--output-format', 'stream-json', '--verbose'], {
     cwd: workspace,
-    ...(childEnv ? { env: childEnv } : {}),
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
   });
@@ -412,10 +382,11 @@ async function runCli(cli, args, { exec = execFileAsync, env } = {}) {
     const { stdout, stderr } = await exec(spec.command, [...spec.prefixArgs, ...args], { encoding: 'utf8', windowsHide: true,
       ...(env ? { env } : {}),
       maxBuffer: 8 * 1024 * 1024, timeout: PROBE_TIMEOUT_MS });
-    return { code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+    return { code: 0, exited: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
   } catch (error) {
     return {
       code: Number.isFinite(error?.code) ? Number(error.code) : 1,
+      exited: Number.isInteger(error?.code) && !error.killed && !error.signal,
       stdout: String(error?.stdout ?? ''),
       stderr: String(error?.stderr ?? error?.message ?? ''),
     };
@@ -469,7 +440,7 @@ export function authMethodKind(method) {
  * `--permission-mode auto` and `--permission-prompts none` are requirements, not
  * preferences: a CLI that cannot do both is refused instead of being run permissively.
  * @param {object} [options] Test seams and an explicit CLI path.
- * @returns {Promise<{cli: string, auth: object, permissions: object}>}
+ * @returns {Promise<{cli: string, authReady: boolean|null, auth: object, permissions: object}>}
  */
 export async function probeClaudeCli({
   explicit,
@@ -480,68 +451,64 @@ export async function probeClaudeCli({
   resolveRoute,
   exec,
 } = {}) {
-  const shouldResolveRoute = Boolean(
-    resolveRoute
-    || config !== undefined
-    || env?.FUTUREAIDE_CLAUDE_CLI_PROXY
-    || env?.FUTUREAIDE_CLAUDE_CLI_PROXY_PORT
-    || env?.FUTUREAIDE_CLI_PROXY
-    || (findCli === defaultFindClaudeCli && exec === undefined),
-  );
-  const route = shouldResolveRoute
-    ? await (resolveRoute ?? resolveCliRoute)({
-      target: 'claude-cli',
-      client: 'claude',
-      config: config ?? {},
-      env,
-      ...(config?.requireProxy === true ? { requireProxy: true } : {}),
-    })
-    : { ok: true, source: 'inherit', mode: 'inherit', proxyUrl: null, port: null };
-  if (!route.ok) {
-    throw fail(route.code || 'proxy-unavailable',
-      route.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
-      { route });
-  }
-  const childEnv = route.mode === 'proxy' || route.mode === 'direct' ? buildCliProxyEnv(env, route) : env;
+  const guard = await statusProbeRouteGuard({ target: 'claude-cli', config, env, resolveRoute });
+  const resolve = () => resolveCliLaunchRoute({ target: 'claude-cli', config: guard.config, env, resolveRoute });
+  const route = await resolve();
+  const requireRoute = current => {
+    if (!current.ok) throw fail(current.code || 'proxy-unavailable',
+      current.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
+      { route: publicRouteSummary(current), authReady: null });
+  };
+  requireRoute(route);
+  const childEnv = claudeLaunchEnvironment(env, route, config?.claudeConfigDir);
   const cli = await findCli({ explicit: explicit ?? cliPath ?? config?.claudeCliPath, env: childEnv });
+  requireRoute(await guard.recheck(resolve, route));
   if (!cli) {
-    throw fail('claude-cli-not-found', 'The Claude Code CLI was not found: put claude on PATH, install Claude Code, or pass an explicit path. Nothing was started.');
+    throw fail('claude-cli-not-found', 'The Claude Code CLI was not found: put claude on PATH, install Claude Code, or pass an explicit path. Nothing was started.',
+      { authReady: null });
   }
   const auth = await runCli(cli, ['auth', 'status'], { exec, ...(childEnv !== process.env ? { env: childEnv } : {}) });
   const status = readJsonAnswer(auth.stdout);
+  const loggedIn = Object.hasOwn(status ?? {}, 'loggedIn') ? status.loggedIn : undefined;
+  // A signed-out CLI reports its status with exit 1. A killed or failed probe is not evidence.
+  const authReady = auth.exited && (auth.code === 0 || (auth.code === 1 && loggedIn === false))
+    && typeof loggedIn === 'boolean' ? loggedIn : null;
+  const probeFailure = (code, message, extra) => fail(code, message, { ...extra, authReady });
   if (!status) {
-    throw fail('claude-cli-probe-failed', '`claude auth status` did not return JSON, so this CLI cannot be used. Nothing was started.');
+    throw probeFailure('claude-cli-probe-failed', '`claude auth status` did not return JSON, so this CLI cannot be used. Nothing was started.');
   }
   if (status.loggedIn !== true) {
-    throw fail('claude-cli-auth-required', 'The Claude Code CLI is not signed in. '
+    throw probeFailure('claude-cli-auth-required', 'The Claude Code CLI is not signed in. '
       + cliLoginGuidance('claude-cli'), { route: publicRouteSummary(route) });
   }
-  if (auth.code !== 0) throw fail('claude-cli-probe-failed',
+  if (auth.code !== 0) throw probeFailure('claude-cli-probe-failed',
     `claude auth status exited with code ${auth.code}; login could not be verified.`);
   const kind = authMethodKind(status.authMethod);
   if (kind !== 'oauth') {
-    throw fail('claude-cli-auth-unsupported', 'This managed Claude turn has to use the subscription the CLI signed in to itself, '
+    throw probeFailure('claude-cli-auth-unsupported', 'This managed Claude turn has to use the subscription the CLI signed in to itself, '
       + 'but `claude auth status` reports authMethod ' + JSON.stringify(status.authMethod ?? null)
       + ', which is not that sign-in. ' + cliLoginGuidance('claude-cli'), { route: publicRouteSummary(route) });
   }
+  requireRoute(await guard.recheck(resolve, route));
   const help = await runCli(cli, ['--help'], { exec, ...(childEnv !== process.env ? { env: childEnv } : {}) });
   if (help.code !== 0 || !help.stdout.trim()) {
-    throw fail('claude-cli-probe-failed', 'This Claude CLI did not print its help, so its permission flags cannot be verified. Nothing was started.'
+    throw probeFailure('claude-cli-probe-failed', 'This Claude CLI did not print its help, so its permission flags cannot be verified. Nothing was started.'
       + (help.stderr.trim() ? ' It said: ' + help.stderr.trim().slice(0, 300) : ''));
   }
   const support = permissionSupportFromHelp(help.stdout);
   if (!support.modeFlag) {
-    throw fail('claude-cli-permission-mode-unavailable', 'This Claude CLI has no --permission-mode flag, so a non-interactive turn cannot be bounded. Nothing was started.');
+    throw probeFailure('claude-cli-permission-mode-unavailable', 'This Claude CLI has no --permission-mode flag, so a non-interactive turn cannot be bounded. Nothing was started.');
   }
   if (!support.auto) {
-    throw fail('claude-cli-permission-mode-unavailable', 'This Claude CLI does not offer --permission-mode auto'
+    throw probeFailure('claude-cli-permission-mode-unavailable', 'This Claude CLI does not offer --permission-mode auto'
       + (support.modes.length ? ` (it lists: ${support.modes.join(', ')})` : '') + '. Nothing was started; a turn that would prompt has no one to answer it.');
   }
   if (!support.promptsFlag) {
-    throw fail('claude-cli-permission-prompts-unavailable', 'This Claude CLI has no --permission-prompts flag, so permission prompts in print mode cannot be refused deterministically. Nothing was started.');
+    throw probeFailure('claude-cli-permission-prompts-unavailable', 'This Claude CLI has no --permission-prompts flag, so permission prompts in print mode cannot be refused deterministically. Nothing was started.');
   }
   return {
     cli,
+    authReady,
     auth: {
       loggedIn: true,
       authMethod: status.authMethod ?? null,
@@ -992,7 +959,6 @@ async function startClaudeTurnWithSlot(input, deps) {
   const {
     directory, cli, workspace, sessionId, resume = false, message, model, effort,
     mcpConfig, name, requestId: originalRequestId, callerEnv, reportConfig, route: inputRoute, config, compactSwitchFrom,
-    timeout, timeoutMs, timeoutMinutes,
   } = input;
   const explicitRoute = inputRoute ?? deps?.route;
   if (typeof directory !== 'string' || !directory.trim() || !path.isAbsolute(directory)) {
@@ -1013,39 +979,12 @@ async function startClaudeTurnWithSlot(input, deps) {
   const serverName = mcpConfig === undefined || mcpConfig === null ? undefined : mcpServerFromConfig(mcpConfig);
 
   const baseEnv = deps.env ?? process.env;
-  let resolvedRoute;
-  if (explicitRoute && typeof explicitRoute === 'object') {
-    if (explicitRoute.ok === false) {
-      throw fail(explicitRoute.code || 'proxy-unavailable',
-        explicitRoute.error || 'Claude CLI proxy route is unavailable; nothing was dispatched.',
-        { terminal: true, notSent: true, route: explicitRoute });
-    }
-    if (explicitRoute.mode === 'proxy' && explicitRoute.proxyUrl) {
-      const check = await (deps.checkProxy ?? checkProxyReachable)(explicitRoute.proxyUrl);
-      if (!check.ok) {
-        throw fail('proxy-unavailable',
-          `Bound proxy ${redactProxyCredentials(explicitRoute.proxyUrl)} is unreachable (${redactProxyCredentials(check.error || 'TCP probe failed')}); nothing was dispatched.`,
-          { terminal: true, notSent: true, route: { ...explicitRoute, ok: false, proxyReachable: false } });
-      }
-      resolvedRoute = { ...explicitRoute, ok: true, proxyReachable: true };
-    } else {
-      resolvedRoute = { ok: true, ...explicitRoute };
-    }
-  } else {
-    resolvedRoute = await (deps.resolveRoute ?? resolveCliRoute)({
-      target: 'claude-cli',
-      client: 'claude',
-      config: config ?? {},
-      env: baseEnv,
-      ...(config?.requireProxy === true ? { requireProxy: true } : {}),
-      ...(deps.checkProxy ? { checkProxy: deps.checkProxy } : {}),
-    });
-    if (!resolvedRoute.ok) {
-      throw fail(resolvedRoute.code || 'proxy-unavailable',
-        resolvedRoute.error || 'Claude CLI proxy route is unavailable; nothing was dispatched.',
-        { terminal: true, notSent: true, route: resolvedRoute });
-    }
-  }
+  const { routeConfig, route: resolvedRoute, config: launchConfig } = await prepareCliTurnRoute({
+    target: 'claude-cli', config, inputRoute: explicitRoute, env: baseEnv,
+    resolveRoute: deps.resolveRoute, checkProxy: deps.checkProxy });
+  if (!resolvedRoute.ok) throw fail(resolvedRoute.code || 'proxy-unavailable',
+    resolvedRoute.error || 'Claude CLI proxy route is unavailable. Nothing was dispatched.',
+    { terminal: true, notSent: true, route: publicRouteSummary(resolvedRoute) });
 
   const requestId = originalRequestId ?? createHash('sha256').update(JSON.stringify([directory, workspace, sessionId, message])).digest('hex');
   const fingerprint = createHash('sha256').update(JSON.stringify({
@@ -1139,11 +1078,11 @@ async function startClaudeTurnWithSlot(input, deps) {
         name: nameValue,
       }),
       selectedModel: modelValue ?? null, selectedEffort: effortValue ?? null,
-      timeoutMs: resolveTurnTimeoutMs({ timeout, timeoutMs, timeoutMinutes, config }),
       stagedControl: input.stagedControl === true,
       inputUuid: input.stagedControl === true ? randomUUID() : null,
       mcpServer: serverName ?? null,
-      route: resolvedRoute ?? null,
+      route: resolvedRoute, routeConfig,
+      ...(launchConfig?.claudeConfigDir !== undefined ? { claudeConfigDir: launchConfig.claudeConfigDir } : {}),
       ...(resolvedCallerEnv ? { callerEnv: resolvedCallerEnv } : {}),
       ...(resolvedReportConfig ? { reportConfig: resolvedReportConfig } : {}),
       startedAt, workerPid: null,

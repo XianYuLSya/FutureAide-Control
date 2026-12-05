@@ -1,22 +1,13 @@
-// Shared CLI network route & FAswitch profile resolver for headless CLI targets
-// (codex-cli, antigravity, claude-cli).
-//
-// Resolution priority (highest to lowest):
-//   1. Explicit manual binding (env override or config.cliRoutes.<target> / target-specific proxy/port)
-//      - Port number (e.g. 17913) -> http://127.0.0.1:17913
-//      - URL (e.g. http://127.0.0.1:17913, socks5://127.0.0.1:7897)
-//      - "direct" -> explicitly disable proxy injection
-//   2. FAswitch active profile & managed proxy route (read-only from FAswitch state/runtime):
-//      - state/current-profile.json + state/current-accounts.json + runtime/proxy-activation.json
-//      - Cross-checks profile_id consistency and fails closed on mismatch or inactive proxy
-//   3. Fallback when FAswitch is absent: inherit current environment (or fail-closed if requireProxy=true)
-//
-// Whenever a proxy URL is resolved (manual or FAswitch), TCP reachability is verified
-// fail-closed before any CLI process is spawned; it never falls back to direct egress.
-import { readFile } from 'node:fs/promises';
+// Headless CLI routes require an explicit proxy binding or direct connection.
+// Local endpoints must pass protocol and listener ownership checks.
+import { execFile } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import net from 'node:net';
-import { homedir } from 'node:os';
-import path from 'node:path';
+import { networkInterfaces } from 'node:os';
+import { promisify } from 'node:util';
+import { probeProxyProtocol, PROXY_PROTOCOLS, proxyCredentials } from './cli-proxy-protocol.mjs';
+
+const exec = promisify(execFile);
 
 const CONFIGURED_SCHEME = /^[a-z][a-z\d+.-]*$/i;
 const CONFIGURED_AUTHORITY_END = /[/\\?#\r\n\u2028\u2029]/;
@@ -92,10 +83,6 @@ export function redactConfiguredProxyUrl(value) {
     return parts.scheme + '[redacted]';
   }
   return redactProxyCredentials(value);
-}
-
-function rejectedProxyUrlDiagnostic(value) {
-  return redactConfiguredProxyUrl(value);
 }
 
 function scanToDelimiter(text, start, limit, delimiter, quotes) {
@@ -217,7 +204,6 @@ export function redactProxyCredentials(value) {
 
 export const PROXY_ENV_KEY = /^(?:http|https|all|no)_proxy$/i;
 export const FALLBACK_PROXY_ENV_KEY = 'FUTUREAIDE_CLI_PROXY';
-const DIRECT_VALUES = new Set(['direct', 'none', 'off', 'false']);
 
 export const TARGET_ENV_KEYS = Object.freeze({
   'codex-cli': ['FUTUREAIDE_CODEX_CLI_PROXY', 'FUTUREAIDE_CODEX_CLI_PROXY_PORT'],
@@ -233,29 +219,30 @@ const TARGET_CONFIG_KEYS = Object.freeze({
   antigravity: ['antigravityProxy', 'antigravityProxyPort'],
 });
 
-const TARGET_FASWITCH_CLIENT = Object.freeze({
-  'codex-cli': 'codex',
-  'claude-cli': 'claude',
-  'agy-cli': 'antigravity',
-  antigravity: 'antigravity',
-});
+const invalidProxy = message => Object.assign(new Error(message), { code: 'invalid-proxy-config' });
+const unbracket = host => host.replace(/^\[|\]$/g, '');
 
-async function readJsonOptional(filePath, read = readFile) {
-  try { return JSON.parse(await read(filePath, 'utf8')); }
-  catch (error) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined; return undefined; }
-}
-
-/**
- * Default FAswitch installation/data root on Windows (`%LOCALAPPDATA%\Programs\FAswitch`).
- */
-export function defaultFaswitchRoot(env = process.env) {
-  const fromEnv = typeof env?.FASWITCH_HOME === 'string' && env.FASWITCH_HOME.trim()
-    ? env.FASWITCH_HOME.trim() : '';
-  if (fromEnv) return path.resolve(fromEnv);
-  const localAppData = env?.LOCALAPPDATA || env?.LocalAppData
-    || (process.platform === 'win32' ? path.join(homedir(), 'AppData', 'Local') : '');
-  if (!localAppData) return undefined;
-  return path.join(localAppData, 'Programs', 'FAswitch');
+function parseProxyEndpoint(value) {
+  const parsed = URL.parse(value);
+  if (!parsed) throw invalidProxy('Invalid proxy URL: ' + redactConfiguredProxyUrl(value));
+  if (!PROXY_PROTOCOLS.has(parsed.protocol)) throw invalidProxy(`Unsupported proxy protocol: ${parsed.protocol}`);
+  const hostname = unbracket(parsed.hostname);
+  const port = Number(parsed.port || { 'http:': 80, 'https:': 443 }[parsed.protocol]);
+  if (!hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw invalidProxy('Proxy URL must specify a valid host and port: ' + redactConfiguredProxyUrl(value));
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash
+      || !isValidProxyEndpoint(parsed.protocol + '//', parseConfiguredProxyUrl(value)?.endpoint)) {
+    throw invalidProxy('Invalid proxy URL. Specify a proxy authority without a path, query or fragment.');
+  }
+  if (parsed.protocol === 'socks4:' && net.isIPv6(hostname)) {
+    throw invalidProxy('SOCKS4 requires an IPv4 address or a hostname.');
+  }
+  if (isUnspecifiedAddress(canonicalAddress(hostname))) throw invalidProxy('Proxy URL must specify a destination address.');
+  let credentials;
+  try { credentials = proxyCredentials(parsed); }
+  catch { throw invalidProxy('Invalid credentials for the configured proxy protocol.'); }
+  return { hostname, port, protocol: parsed.protocol, credentials };
 }
 
 /**
@@ -273,7 +260,7 @@ export function normalizeProxySpec(value) {
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (!trimmed) return undefined;
-    if (DIRECT_VALUES.has(trimmed.toLowerCase())) {
+    if (trimmed.toLowerCase() === 'direct') {
       return { mode: 'direct', proxyUrl: null, port: null };
     }
     if (/^\d{1,5}$/.test(trimmed)) {
@@ -285,187 +272,157 @@ export function normalizeProxySpec(value) {
     }
     const authority = parseConfiguredProxyUrl(trimmed);
     if (!authority || authority.extraSlashes || PROXY_CONTROL_CHARACTER.test(value)) {
-      throw Object.assign(new Error('Invalid proxy URL: ' + rejectedProxyUrlDiagnostic(trimmed)), { code: 'invalid-proxy-config' });
+      throw invalidProxy('Invalid proxy URL: ' + redactConfiguredProxyUrl(trimmed));
     }
-    let parsed;
-    try { parsed = new URL(trimmed); }
-    catch {
-      throw Object.assign(new Error(`Invalid proxy URL: ${rejectedProxyUrlDiagnostic(trimmed)}`), { code: 'invalid-proxy-config' });
-    }
-    if (!['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks:'].includes(parsed.protocol)) {
-      throw Object.assign(new Error(`Unsupported proxy protocol: ${parsed.protocol}`), { code: 'invalid-proxy-config' });
-    }
-    const port = parsed.port
-      ? Number.parseInt(parsed.port, 10)
-      : (parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : NaN);
-    if (!parsed.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw Object.assign(new Error(`Proxy URL must specify a valid host and port: ${rejectedProxyUrlDiagnostic(trimmed)}`), { code: 'invalid-proxy-config' });
-    }
-    if ((authority.userInfo !== undefined || parsed.username || parsed.password)
-        && (authority.userInfo === undefined || redactProxyCredentials(trimmed) !== redactConfiguredProxyUrl(trimmed))) {
-      throw Object.assign(new Error('Invalid proxy URL: ' + rejectedProxyUrlDiagnostic(trimmed)
-        + '. Encode spaces in credentials as %20 or enclose the password in single quotes.'), { code: 'invalid-proxy-config' });
+    const { port } = parseProxyEndpoint(trimmed);
+    if (authority.userInfo !== undefined && (!authority.userInfo || redactProxyCredentials(trimmed) !== redactConfiguredProxyUrl(trimmed))) {
+      throw invalidProxy('Invalid proxy URL: ' + redactConfiguredProxyUrl(trimmed)
+        + '. Encode spaces in credentials as %20 or enclose the password in single quotes.');
     }
     return { mode: 'proxy', proxyUrl: trimmed, port };
   }
   if (typeof value === 'object' && !Array.isArray(value)) {
-    if (typeof value.mode === 'string' && DIRECT_VALUES.has(value.mode.trim().toLowerCase())) {
+    const mode = typeof value.mode === 'string' ? value.mode.trim().toLowerCase() : value.mode;
+    if (mode === 'direct') {
       return { mode: 'direct', proxyUrl: null, port: null };
     }
+    if (mode !== undefined && mode !== 'proxy') throw invalidProxy('Invalid proxy route mode.');
     const inner = value.proxyUrl ?? value.proxy ?? value.port;
-    if (inner !== undefined) return normalizeProxySpec(inner);
-    return undefined;
+    const spec = normalizeProxySpec(inner);
+    if (mode === 'proxy' && spec?.mode !== 'proxy') throw invalidProxy('A proxy route requires an explicit proxy endpoint.');
+    if (spec?.mode === 'proxy' && (value.proxyUrl != null || value.proxy != null) && value.port != null) {
+      const port = typeof value.port === 'string' && /^\d{1,5}$/.test(value.port.trim()) ? Number(value.port) : value.port;
+      if (port !== spec.port) throw invalidProxy('Proxy URL and route port disagree.');
+    }
+    return spec;
   }
   throw Object.assign(new Error('Proxy configuration must be a port, URL, "direct", or route object.'), { code: 'invalid-proxy-config' });
 }
 
-/**
- * Fail-closed TCP reachability check for a proxy endpoint (e.g. http://127.0.0.1:17913).
- */
-export async function checkProxyReachable(proxyUrl, { timeoutMs = 1500 } = {}) {
-  if (typeof proxyUrl !== 'string' || !proxyUrl.trim()) {
-    return { ok: false, host: null, port: null, error: 'Proxy URL is empty or missing.' };
+function canonicalAddress(host) {
+  const address = unbracket(host).split('%')[0];
+  if (!net.isIPv6(address)) return address;
+  const canonical = unbracket(new URL(`http://[${address}]`).hostname);
+  const mapped = /^::ffff:([a-f\d]+):([a-f\d]+)$/.exec(canonical);
+  return mapped ? mapped.slice(1).flatMap(word => {
+    const number = Number.parseInt(word, 16);
+    return [number >> 8, number & 255];
+  }).join('.') : canonical;
+}
+
+function isLocalAddress(address) {
+  return address.startsWith('127.') || address === '::1'
+    || Object.values(networkInterfaces()).some(entries => entries?.some(entry => canonicalAddress(entry.address) === address));
+}
+
+function isUnspecifiedAddress(address) {
+  return address === '0.0.0.0' || address === '::';
+}
+
+async function listenerPid(address, port, signal) {
+  const { stdout } = await exec('netstat.exe', ['-ano'], {
+    signal, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  });
+  const wildcard = net.isIPv6(address) ? '::' : '0.0.0.0';
+  const exact = new Set();
+  const any = new Set();
+  for (const line of stdout.split(/\r?\n/)) {
+    const row = /^\s*TCP\s+(\S+)\s+(?:0\.0\.0\.0|\[::\]):0\s+\S+\s+(\d+)\s*$/i.exec(line);
+    if (!row) continue;
+    const endpoint = row[1];
+    const colon = endpoint.lastIndexOf(':');
+    const pid = Number(row[2]);
+    if (Number(endpoint.slice(colon + 1)) !== port || pid <= 0) continue;
+    const local = canonicalAddress(endpoint.slice(0, colon));
+    if (local === address) exact.add(pid);
+    else if (local === wildcard) any.add(pid);
   }
-  let parsed;
-  try { parsed = new URL(proxyUrl.trim()); }
-  catch (error) {
-    return { ok: false, host: null, port: null, error: `Invalid proxy URL: ${error?.message ?? error}` };
-  }
-  const host = parsed.hostname;
-  const port = parsed.port
-    ? Number.parseInt(parsed.port, 10)
-    : (parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : NaN);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
-    return { ok: false, host: host || null, port: null, error: `Proxy URL must include a valid host and port: ${rejectedProxyUrlDiagnostic(proxyUrl.trim())}` };
-  }
-  const boundedTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = result => {
-      if (settled) return;
-      settled = true;
-      try { socket.destroy(); } catch { /* ignore */ }
-      resolve(result);
-    };
-    const socket = net.createConnection({ host, port });
-    socket.setTimeout(boundedTimeout);
-    socket.once('connect', () => finish({ ok: true, host, port, error: null }));
-    socket.once('timeout', () => finish({
-      ok: false, host, port,
-      error: `Proxy TCP probe timed out after ${boundedTimeout}ms (${host}:${port}).`,
-    }));
-    socket.once('error', error => finish({
-      ok: false, host, port,
-      error: String(error?.message || error?.code || error),
-    }));
+  const owners = new Set([...exact, ...any]);
+  if (owners.size !== 1) return null;
+  const [pid] = owners;
+  try { process.kill(pid, 0); }
+  catch { return null; }
+  return pid;
+}
+
+function beforeAbort(pending, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
   });
 }
 
-/**
- * Read active profile & managed proxy route from FAswitch 3.2 runtime state (read-only).
- * Never reads or copies any account credentials.
- */
-export async function readFaswitchRoute({
-  client = 'codex',
-  faswitchHome,
-  env = process.env,
-  read = readFile,
-} = {}) {
-  const root = (typeof faswitchHome === 'string' && faswitchHome.trim())
-    ? path.resolve(faswitchHome.trim())
-    : defaultFaswitchRoot(env);
-  if (!root) return { present: false };
-
-  const [currentProfile, currentAccounts, proxyActivation] = await Promise.all([
-    readJsonOptional(path.join(root, 'state', 'current-profile.json'), read),
-    readJsonOptional(path.join(root, 'state', 'current-accounts.json'), read),
-    readJsonOptional(path.join(root, 'runtime', 'proxy-activation.json'), read),
-  ]);
-
-  if (!currentProfile && !currentAccounts && !proxyActivation) {
-    return { present: false };
+async function verifyEndpoint(proxyUrl, { timeoutMs = 1500, expectedPid, expectedPort, injectedProbe } = {}) {
+  let endpoint;
+  try {
+    const spec = typeof proxyUrl === 'string' && normalizeProxySpec(proxyUrl);
+    if (spec?.mode !== 'proxy' || !proxyUrl.includes('://')) throw invalidProxy('Invalid proxy URL.');
+    endpoint = parseProxyEndpoint(spec.proxyUrl);
+    if (expectedPort !== undefined && expectedPort !== endpoint.port) throw invalidProxy('Proxy URL and route port disagree.');
+    if (expectedPid !== undefined && (!Number.isSafeInteger(expectedPid) || expectedPid <= 0)) {
+      throw invalidProxy('The route requires a valid proxy PID.');
+    }
+  } catch (error) {
+    return { ok: false, host: null, port: null, code: 'invalid-proxy-config', error: error.message };
   }
-
-  const active = currentProfile?.active && typeof currentProfile.active === 'object' ? currentProfile.active : null;
-  const activeProfileId = typeof active?.profile_id === 'string' && active.profile_id.trim() ? active.profile_id.trim() : null;
-  const activeProfileName = typeof active?.name === 'string' && active.name.trim() ? active.name.trim() : null;
-  const activeProfileKey = typeof active?.profile_key === 'string' && active.profile_key.trim() ? active.profile_key.trim() : null;
-  const codexHome = typeof currentProfile?.roots?.home === 'string' && path.isAbsolute(currentProfile.roots.home)
-    ? currentProfile.roots.home : null;
-
-  const clientAccount = client && currentAccounts && typeof currentAccounts[client] === 'object'
-    ? currentAccounts[client] : null;
-  if (client === 'antigravity' && !clientAccount) {
-    // FAswitch profile proxies isolate OpenAI/Anthropic accounts unless an explicit
-    // antigravity client entry is present; do not hijack agy-cli onto codex/claude routes.
-    return { present: false };
+  const { hostname: host, port } = endpoint;
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(Math.ceil(timeoutMs), 2 ** 31 - 1) : 1500;
+  const signal = AbortSignal.timeout(budget);
+  const unavailable = error => ({ ok: false, host, port, code: 'proxy-unavailable', error });
+  const ready = listenerPid => ({ ok: true, host, port, error: null, ...(listenerPid ? { listenerPid } : {}) });
+  async function simulateProbe() {
+    const result = await beforeAbort(Promise.resolve().then(() => injectedProbe(proxyUrl)), signal);
+    return result?.ok === true;
   }
-  const clientProfileId = typeof clientAccount?.profile_id === 'string' && clientAccount.profile_id.trim()
-    ? clientAccount.profile_id.trim() : null;
-
-  const expectedProfileId = clientProfileId ?? activeProfileId;
-  const activationProfileId = typeof proxyActivation?.profile_id === 'string' && proxyActivation.profile_id.trim()
-    ? proxyActivation.profile_id.trim() : null;
-  const activationPort = Number(proxyActivation?.port);
-  const activationState = typeof proxyActivation?.state === 'string' ? proxyActivation.state.trim().toLowerCase() : null;
-  const node = typeof proxyActivation?.node === 'string' && proxyActivation.node.trim() ? proxyActivation.node.trim() : null;
-  const proxyPid = Number.isSafeInteger(proxyActivation?.pid) ? proxyActivation.pid : null;
-
-  if (!proxyActivation || activationState !== 'active' || !Number.isInteger(activationPort) || activationPort < 1 || activationPort > 65535) {
-    return {
-      present: true,
-      ok: false,
-      code: 'faswitch-proxy-inactive',
-      source: 'faswitch',
-      profileId: expectedProfileId,
-      profileName: activeProfileName,
-      profileKey: activeProfileKey,
-      port: Number.isInteger(activationPort) ? activationPort : null,
-      proxyUrl: null,
-      node,
-      codexHome,
-      error: `FAswitch active proxy is not running for profile ${activeProfileName ?? expectedProfileId ?? '(unknown)'} (state=${activationState ?? 'missing'}). Open FAswitch and activate the profile proxy, or bind a manual port in config.json.`,
-    };
+  try {
+    // Existing harnesses substitute a whole manual endpoint probe.
+    if (injectedProbe && expectedPid === undefined) {
+      return await simulateProbe() ? ready() : unavailable('The supplied proxy probe reported the endpoint unavailable.');
+    }
+    const records = net.isIP(host) ? [{ address: host }] : await beforeAbort(lookup(host, { all: true }), signal);
+    const addresses = new Set(records.map(record => canonicalAddress(record.address)));
+    let reason = 'The proxy hostname has no usable address.';
+    for (const address of addresses) {
+      if (isUnspecifiedAddress(address)) continue;
+      const local = isLocalAddress(address);
+      try {
+        if (expectedPid !== undefined && !local) return unavailable('The expected proxy PID must own a local listener.');
+        const owner = local ? await listenerPid(address, port, signal) : null;
+        if (local && (!owner || (expectedPid !== undefined && owner !== expectedPid))) {
+          reason = 'The local proxy listener has no verified owning PID.';
+          continue;
+        }
+        if (injectedProbe) {
+          if (!await simulateProbe()) return unavailable('The supplied proxy probe reported the endpoint unavailable.');
+        } else {
+          await probeProxyProtocol({ ...endpoint, address, local, signal });
+        }
+        if (local && await listenerPid(address, port, signal) !== owner) {
+          return unavailable('The local proxy listener changed during the protocol probe.');
+        }
+        return ready(owner);
+      } catch {
+        reason = 'The endpoint did not complete the configured proxy protocol or listener verification.';
+        if (signal.aborted) break;
+      }
+    }
+    return unavailable(signal.aborted ? `Proxy readiness probe timed out after ${budget}ms.` : reason);
+  } catch {
+    return unavailable(signal.aborted ? `Proxy readiness probe timed out after ${budget}ms.` : 'Proxy readiness could not be verified.');
   }
+}
 
-  if (expectedProfileId && activationProfileId && expectedProfileId !== activationProfileId) {
-    return {
-      present: true,
-      ok: false,
-      code: 'faswitch-profile-mismatch',
-      source: 'faswitch',
-      profileId: expectedProfileId,
-      activeProxyProfileId: activationProfileId,
-      profileName: activeProfileName,
-      profileKey: activeProfileKey,
-      port: activationPort,
-      proxyUrl: null,
-      node,
-      codexHome,
-      error: `FAswitch profile mismatch: active ${client} profile (${activeProfileName ?? expectedProfileId}) does not match active proxy profile (${activationProfileId}). Wait for profile switch to finish or re-activate in FAswitch.`,
-    };
-  }
-
-  const proxyUrl = `http://127.0.0.1:${activationPort}`;
-  return {
-    present: true,
-    ok: true,
-    source: 'faswitch',
-    mode: 'proxy',
-    proxyUrl,
-    port: activationPort,
-    profileId: activationProfileId ?? expectedProfileId,
-    profileName: activeProfileName,
-    profileKey: activeProfileKey,
-    node,
-    proxyPid,
-    codexHome,
-  };
+/** Fresh readiness check. Pass expectedPid and expectedPort for a bound local route. */
+export function checkProxyReachable(proxyUrl, options) {
+  const { timeoutMs, expectedPid, expectedPort } = options ?? {};
+  return verifyEndpoint(proxyUrl, { timeoutMs, expectedPid, expectedPort });
 }
 
 function findManualOverride(target, config, env) {
   const envKeys = TARGET_ENV_KEYS[target] ?? [];
-  for (const key of [...envKeys, FALLBACK_PROXY_ENV_KEY]) {
+  for (const key of envKeys) {
     const raw = env?.[key];
     if (typeof raw === 'string' && raw.trim()) {
       return { raw: raw.trim(), from: `env:${key}` };
@@ -488,18 +445,16 @@ function findManualOverride(target, config, env) {
 }
 
 /**
- * Resolve the effective network route & FAswitch profile for a headless CLI target.
- * Enforces fail-closed TCP reachability whenever a proxy URL is selected.
+ * Resolve the effective network route for a headless CLI target.
+ * Both a missing binding and an unready proxy fail closed.
  */
 export async function resolveCliRoute({
   target = 'codex-cli',
-  client = TARGET_FASWITCH_CLIENT[target] ?? 'codex',
   config = {},
   env = process.env,
   checkProxy = checkProxyReachable,
-  read = readFile,
-  requireProxy = false,
 } = {}) {
+  const injectedProbe = checkProxy === checkProxyReachable ? undefined : checkProxy;
   const manual = findManualOverride(target, config, env);
   if (manual) {
     let spec;
@@ -513,13 +468,12 @@ export async function resolveCliRoute({
         error: error.message,
       };
     }
-    if (spec?.mode === 'direct' || (!spec && !requireProxy)) {
+    if (spec?.mode === 'direct') {
       return {
         ok: true,
         source: 'manual',
         configuredVia: manual.from,
         mode: 'direct',
-        ...(!spec ? { implicitDirect: true } : {}),
         proxyUrl: null,
         port: null,
         proxyReachable: null,
@@ -528,91 +482,35 @@ export async function resolveCliRoute({
       };
     }
     if (spec?.mode === 'proxy') {
-      const probe = await checkProxy(spec.proxyUrl);
-      const reachable = Boolean(probe.ok);
+      const probe = await verifyEndpoint(spec.proxyUrl, { expectedPort: spec.port, injectedProbe });
       return {
-        ok: reachable,
+        ok: probe.ok,
         source: 'manual',
         configuredVia: manual.from,
         mode: 'proxy',
         proxyUrl: spec.proxyUrl,
         port: spec.port,
-        proxyReachable: reachable,
+        proxyReachable: probe.ok,
         profileName: null,
         profileId: null,
-        ...(!reachable ? {
-          code: 'proxy-unavailable',
-          error: `Bound proxy ${redactConfiguredProxyUrl(spec.proxyUrl)} (${manual.from}) is unreachable: ${redactProxyCredentials(probe.error)}`,
+        ...(probe.listenerPid ? { proxyPid: probe.listenerPid } : {}),
+        ...(!probe.ok ? {
+          code: probe.code,
+          error: `Bound proxy ${redactConfiguredProxyUrl(spec.proxyUrl)} (${manual.from}) is not ready: ${probe.error}`,
         } : {}),
       };
     }
   }
 
-  const faswitch = await readFaswitchRoute({
-    client,
-    faswitchHome: config?.faswitchHome,
-    env,
-    read,
-  });
-  if (faswitch.present) {
-    if (!faswitch.ok) return faswitch;
-    const probe = await checkProxy(faswitch.proxyUrl);
-    if (!probe.ok) {
-      return {
-        ...faswitch,
-        ok: false,
-        code: 'proxy-unavailable',
-        proxyReachable: false,
-        error: `FAswitch profile ${faswitch.profileName ?? faswitch.profileId ?? ''} proxy ${redactConfiguredProxyUrl(faswitch.proxyUrl)} is unreachable: ${redactProxyCredentials(probe.error)}`,
-      };
-    }
-    return { ...faswitch, ok: true, proxyReachable: true };
-  }
-
-  if (!requireProxy && (target === 'agy-cli' || target === 'antigravity')
-      && env === process.env && checkProxy === checkProxyReachable) {
-    const hasExistingEnvProxy = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']
-      .some(key => typeof env?.[key] === 'string' && env[key].trim());
-    if (!hasExistingEnvProxy) {
-      const localClashUrl = 'http://127.0.0.1:7897';
-      const localProbe = await checkProxy(localClashUrl, { timeoutMs: 300 });
-      if (localProbe.ok) {
-        return {
-          ok: true,
-          source: 'local-proxy',
-          mode: 'proxy',
-          proxyUrl: localClashUrl,
-          port: 7897,
-          proxyReachable: true,
-          profileName: null,
-          profileId: null,
-        };
-      }
-    }
-  }
-
-  if (requireProxy) {
-    return {
-      ok: false,
-      code: 'proxy-required',
-      source: 'none',
-      mode: 'none',
-      proxyUrl: null,
-      port: null,
-      proxyReachable: false,
-      error: `No manual proxy or FAswitch active route was found for ${target}. Bind a port in config.json (cliRoutes.${target}) or activate a profile in FAswitch.`,
-    };
-  }
-
   return {
-    ok: true,
-    source: 'inherit',
-    mode: 'inherit',
+    ok: false,
+    code: 'proxy-required',
+    source: 'none',
+    mode: 'none',
     proxyUrl: null,
     port: null,
-    proxyReachable: null,
-    profileName: null,
-    profileId: null,
+    proxyReachable: false,
+    error: `No proxy binding was found for ${target}. Bind an endpoint or explicitly select direct in cliRoutes.${target}.`,
   };
 }
 
@@ -674,13 +572,13 @@ export function buildCliProxyEnv(baseEnv = process.env, route = {}, ...extraEnvs
   return result;
 }
 
-/** Compact non-secret route summary suitable for `futureaide_status` diagnostics. */
+/** Compact non-secret route summary suitable for `fac_status` diagnostics. */
 export function publicRouteSummary(route) {
   if (!route || typeof route !== 'object') return undefined;
   const profile = route.profileName ?? route.profile;
   const proxy = route.proxyUrl ?? route.proxy;
   return {
-    source: route.source ?? 'inherit',
+    source: route.source ?? 'none',
     mode: route.mode ?? null,
     ...(profile ? { profile } : {}),
     ...(route.profileId ? { profileId: route.profileId } : {}),

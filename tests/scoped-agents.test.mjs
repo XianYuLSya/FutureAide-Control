@@ -1729,7 +1729,7 @@ test('send returns a compact receipt for a rich active task and preserves errors
   ];
   f.store.save(record);
   const result = await f.service.send({ name: 'artist', message: 'private supplement', priority: 'low' }, extra(A));
-  assert.deepEqual(Object.keys(result).sort(), ['accepted', 'actualEffort', 'actualEffortSource', 'actualModel', 'callbackError', 'delivery', 'effortSource', 'mode', 'name', 'priority', 'queued', 'requestId', 'requestedEffort', 'selectedEffort', 'state', 'taskKey', 'timeoutMinutes', 'turnId', 'wakeCmd']);
+  assert.deepEqual(Object.keys(result).sort(), ['accepted', 'actualEffort', 'actualEffortSource', 'actualModel', 'callbackError', 'delivery', 'effortSource', 'mode', 'name', 'priority', 'queued', 'requestId', 'requestedEffort', 'selectedEffort', 'state', 'taskKey', 'turnId', 'wakeCmd']);
   assert.equal(result.accepted, true);
   assert.equal(result.priority, 'low');
   assert.equal(f.store.supplement(result.requestId).priority, 'low');

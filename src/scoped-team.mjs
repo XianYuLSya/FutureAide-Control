@@ -8,26 +8,50 @@ import {
 import {
   referencesWorktree, otherProfilesReference, worktreeError, gitRoot, plainDirectoryPath,
   workspaceEvidence, withWorktreeLock, worktreeIdentity,
-  assertWorktreeRemoved, hasWorktreeEvidence, inspectWorktree, verifyRunDirectory,
+  assertWorktreeRemoved, commonDir, hasWorktreeEvidence, inspectWorktree, verifyRunDirectory, worktreePathKey,
 } from './worktree-guard.mjs';
 import { actualModelName, storedModelPin } from './model-selection.mjs';
-import { hasTurnTimeout, turnTimeoutFields } from './turn-timeout.mjs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { rm, mkdir, rename, cp, stat, realpath } from 'node:fs/promises';
 import { isCodexTransientTimeout } from './agent-backend.mjs';
-import { activeManagedRequestId, submissionNoticeId } from './roster-store.mjs';
+import { activeManagedRequestId, exitBindingVersion, exitTopologyVersion, submissionNoticeId } from './roster-store.mjs';
 import { callingThread } from './calling-context.mjs';
 import { killProcessCage } from './process-cage.mjs';
-import { authorizeManagedTool, restrictManagedBoard, upwardBoardError } from './managed-cli-policy.mjs';
+import { batchKick } from './batch-kick.mjs';
+import { authorizeManagedTool, memberIndex, resolveMemberSelector, restrictManagedBoard, upwardBoardError, verifyManagedCaller } from './managed-cli-policy.mjs';
 import { CURRENT_SURFACE, LEGACY_SURFACE, priorities } from './tool-contract.mjs';
 import { expectedMemberTurn } from './scoped-context.mjs';
+
+function teamTopology(store, { openOnly = true } = {}) {
+  const index = memberIndex(store, { openOnly });
+  const ancestry = member => {
+    const chain = [], seen = new Set();
+    let root = member;
+    for (let current = member; current && !seen.has(current.agentId); current = index.get(current.parentAgentId)) {
+      seen.add(current.agentId);
+      chain.push(current);
+      root = index.get(current.parentAgentId) ?? current;
+    }
+    return { chain, root };
+  };
+  return { ...index, ancestry, root: member => ancestry(member).root.ownerId,
+    path: member => ancestry(member).chain.reverse().map(rec => rec.name).join('/') };
+}
+
+const exitIdentity = record => ({ agentId: record.agentId, ownerId: record.ownerId,
+  sessionId: record.sessionId, taskId: record.task?.taskId ?? null });
+
+const sameExitIdentity = (identity, record) => record?.agentId === identity.agentId
+  && record.ownerId === identity.ownerId && record.sessionId === identity.sessionId
+  && (record.task?.taskId ?? null) === identity.taskId;
 
 export function createScopedTeam({
   store, config, canAccessMember, owesWork, queryContext, resolveTeamRootOwnerId, named,
   managedPath, observeOwn, mergeScopedWorktree, forgetBackend, wakeWaiters, keepChildSnapshot,
   rootOwnerIdForRecord, checkHost, baselineWrites, removeScopedDirectory, agentDirectory, deferRetry,
   invalidateRelease, beginTask, negotiateTree, backendFor, sendDispatch, targetCallerExtraForOwner,
-  announceWork, callCreate, ensureWorker, context, visibleRecords, ensureMonitor, buildWakeCmd,
+  announceWork, callCreate, ensureWorker, context, ensureMonitor, buildWakeCmd,
   workspaceDiff, resolveManagedCliRoute, cliConfigForRecord, prepare, callCancel, callSend,
   callManageTeam, callPoll, resolveRequestedPin,
   resolveMember, memberChain, recheckMember,
@@ -49,7 +73,7 @@ export function createScopedTeam({
    * cleanup_failed is retried too — closed is not the same as cleaned.
    */
   const worktreeOptions = (record, closing) => ({ workspace: config.workspace, shared: tree =>
-    store.list().some(other => other.agentId !== record.agentId && !closing?.has(other.agentId) && referencesWorktree(other, tree))
+    store.listWorktreeReferences().some(other => other.agentId !== record.agentId && !closing?.has(other.agentId) && referencesWorktree(other, tree))
     || otherProfilesReference(tree, { stateDirectory: config.stateDirectory, rosterPath: store.location }) });
 
   function mergeTarget(owner, extra, initial) {
@@ -108,7 +132,6 @@ export function createScopedTeam({
       workspace: record.callerWorkspace ?? record.rootWorkspace ?? record.workspace ?? null,
       resumeSessionId, model: actualModelName(record.model) ?? actualModelName(record.modelPin) ?? null,
       modelPin: storedModelPin(record),
-      ...turnTimeoutFields(record, {}, config),
       lastTaskSummary: record.task?.message ? compactText(record.task.message, 120) : null,
     };
   }
@@ -440,7 +463,7 @@ export function createScopedTeam({
     const closing = new Set(verified.map(member => member.agentId));
     for (const member of verified) {
       if (!hasWorktreeEvidence(member)) continue;
-      const options = { ...worktreeOptions(member, closing), requireIdentity: true };
+      const options = { ...worktreeOptions(member, closing), requireIdentity: true, legacyAbsent: discardWorktree };
       try {
         if (discardWorktree) {
           const identity = await worktreeIdentity(member, options);
@@ -456,7 +479,7 @@ export function createScopedTeam({
   }
 
   async function removeOwnedWorktree(record, { force = false, recheck, signal, beforeRemove } = {}) {
-    const options = worktreeOptions(record);
+    const options = { ...worktreeOptions(record), legacyAbsent: force };
     const anchor = record.repoRoot ?? record.rootWorkspace ?? config.workspace;
     const check = () => {
       signal?.throwIfAborted();
@@ -483,14 +506,60 @@ export function createScopedTeam({
     }, { signal });
   }
 
-  async function clearRecord(record, { autoClaimed = false, autoRetry = false, discardWorktree = record.discardWorktree === true } = {}) {
+  function sameCleanupTarget(record, current) {
+    return Boolean(current && !current.cleanupRosterTicket && current.parentAgentId === record.parentAgentId
+      && store.stillCurrentTurn(record) && (!record.nativeDestroyed || current.nativeDestroyed));
+  }
+
+  async function destroyWithReceipt(record, backend) {
+    const changed = () => worktreeError('cleanup-tree-changed', 'The cleanup target changed.');
+    if (!store.compareAndSetCleanupIntent(record, 'ready', 'sending')) throw changed();
+    let result;
+    try {
+      result = await backend.destroy();
+      if (result?.destroyed !== true) {
+        throw Object.assign(new Error(result?.message ?? `${backend.labels?.host ?? targetOf(record)} has not confirmed complete session cleanup.`),
+          { cleanupNotSent: result?.notSent === true, cleanupRefused: result?.destroyed === false, uncertain: result?.uncertain });
+      }
+    } catch (error) {
+      const retry = error.uncertain !== true && (error.cleanupNotSent === true || error.notSent === true || error.cleanupRefused === true);
+      if (!store.compareAndSetCleanupIntent(record, 'sending', retry ? 'ready' : 'unknown')) throw changed();
+      throw error;
+    }
+    if (!store.compareAndSetCleanupIntent(record, 'sending', 'sending', {
+      nativeDestroyed: true, nativeSessionRetained: result.nativeSessionRetained,
+    })) throw changed();
+  }
+
+  async function clearRecord(record, { autoClaimed = false, autoRetry = false, fromParent = false, discardWorktree = record.discardWorktree === true } = {}) {
     requireWritableTarget(record);
+    const singlePending = () => ({ name: record.name, state: record.state, deleted: false,
+      error: { code: 'cleanup-single-operation-pending' } });
+    if (record.cleanupSingleOnly) return singlePending();
     const automatic = autoClaimed || autoRetry;
     const proof = await cleanupProof(record, { discardWorktree });
     if (proof.error) return { name: record.name, deleted: false, state: record.state, error: proof.error };
-    record.state = 'cleaning'; record.closed = true;
-    if (automatic) record.autoCleanupClosed = true;
-    if (!autoClaimed) store.save(record);
+    if (!store.stillCurrentTurn(record) || record.parentAgentId !== proof.verified[0].parentAgentId) {
+      return { name: record.name, deleted: false, error: { code: 'cleanup-tree-changed' } };
+    }
+    record = proof.verified[0];
+    if (record.cleanupSingleOnly) return singlePending();
+    if (!record.nativeDestroyed && record.cleanupDestroyIntent !== 'ready') {
+      if (['sending', 'unknown'].includes(record.cleanupDestroyIntent)) {
+        return { name: record.name, deleted: false, state: record.state, error: { code: 'native-outcome-unconfirmed' } };
+      }
+      const provenPreflight = record.cleanupReadRetries > 0 && record.retryAttempts === record.cleanupReadRetries;
+      const authorized = (fromParent && record.closed) || (record.autoCleanupClosed && provenPreflight)
+        || (autoClaimed && record.worktreeMerge?.worktreeRemoved && record.worktreeMerge?.closeRequired);
+      if (!authorized || !store.compareAndSetCleanupIntent(record, null, 'ready')) {
+        return { name: record.name, deleted: false, state: record.state, error: { code: 'cleanup-authorization-missing' } };
+      }
+    }
+    if (!record.closed || record.state !== 'cleaning' || (automatic && !record.autoCleanupClosed)) {
+      record.state = 'cleaning'; record.closed = true;
+      if (automatic) record.autoCleanupClosed = true;
+      if (!store.save(record)) return { name: record.name, deleted: false, error: { code: 'cleanup-tree-changed' } };
+    }
     let checkingHost = false;
     try {
       for (const child of store.childrenOf(record.agentId)) {
@@ -498,7 +567,7 @@ export function createScopedTeam({
         if (!current || current.agentId === record.agentId) continue;
         const verdict = await store.locked(current.agentId, async () => {
           const fresh = store.get(current.agentId);
-          return fresh ? clearRecord(fresh, { autoRetry: autoClaimed || autoRetry, discardWorktree }) : { deleted: true };
+          return fresh ? clearRecord(fresh, { autoRetry: autoClaimed || autoRetry, fromParent: true, discardWorktree }) : { deleted: true };
         }, { waitMs: 0 });
         if (verdict?.deleted !== true) {
           throw Object.assign(new Error(`The managed subagent “${current.name}” could not be cleaned; this name stays listed so cleanup can be retried.`),
@@ -512,11 +581,9 @@ export function createScopedTeam({
         checkingHost = true;
         const backend = await checkHost(record);
         checkingHost = false;
-        const result = await backend.destroy();
-        if (result.destroyed !== true) throw new Error(result.message ?? `${backend.labels?.host ?? targetOf(record)} has not confirmed complete session cleanup.`);
-        if (result.nativeSessionRetained !== undefined) record.nativeSessionRetained = result.nativeSessionRetained;
-        record.nativeDestroyed = true; store.save(record);
+        await destroyWithReceipt(record, backend);
       }
+      if (!sameCleanupTarget(record, store.get(record.agentId))) throw worktreeError('cleanup-tree-changed', 'The cleanup target changed.');
       if (record.worktreePath) await removeOwnedWorktree(record, { force: discardWorktree });
       const pendingBaseline = record.task?.taskId ? baselineWrites.get(record.task.taskId) : undefined;
       if (pendingBaseline) await pendingBaseline;
@@ -526,13 +593,19 @@ export function createScopedTeam({
       } else {
         store.deleteAgentStub?.(record.agentId);
       }
-      store.remove(record, { deliveredReceipt: autoClaimed || autoRetry });
+      if (store.remove(record, { deliveredReceipt: autoClaimed || autoRetry, recheck: current => sameCleanupTarget(record, current) }) === false) {
+        throw worktreeError('cleanup-tree-changed', 'The cleanup target changed.');
+      }
       forgetBackend(record);
       return { name: record.name, deleted: true, sessionDataRemoved: !record.nativeSessionRetained,
         ...(record.nativeSessionRetained !== undefined ? { nativeSessionRetained: record.nativeSessionRetained } : {}) };
     } catch (error) {
       const current = store.get(record.agentId);
-      const retries = current?.cleanupReadRetries ?? 0;
+      if (!current || current.cleanupRosterTicket || !store.stillCurrentTurn(record)
+          || current.parentAgentId !== record.parentAgentId || error.code === 'cleanup-tree-changed') {
+        return { name: record.name, deleted: false, error: { code: 'cleanup-tree-changed' } };
+      }
+      const retries = current.cleanupReadRetries ?? 0;
       const retryBeforeDelete = automatic && targetOf(record) === 'codex-desktop'
         && error.uncertain !== true && error.terminal !== true && isCodexTransientTimeout(error)
         && (checkingHost || error.cleanupNotSent === true) && retries < CODEX_CLEANUP_READ_RETRIES;
@@ -569,38 +642,51 @@ export function createScopedTeam({
     return !route.authorAgentId || Boolean(boardActor(route, rootOwnerId));
   }
 
+  const boardDispatchFailures = new Set(['failed', 'blocked', 'cancelled', 'unknown']);
+
   function finalizeBoardDispatch(record, route, dispatch, action) {
-    if (route.direct) return;
+    if (route.direct) return false;
     if (dispatch.accepted) {
       store.finishBoardRoute(route, { action: route.revived ? "revived" : action,
         ...(route.revived ? { resumedSession: route.resumedSession === true } : {}) }, { taskId: record.task.taskId });
-    } else if (["failed", "blocked", "cancelled", "unknown"].includes(dispatch.state)) {
+    } else if (boardDispatchFailures.has(dispatch.state)) {
       store.finishBoardRoute(route, { action: "failed", error: dispatch.error ?? { code: "board-delivery-unconfirmed" } });
-    }
+    } else return false;
+    return true;
   }
 
-  async function routeBoardLocked(record, route) {
-    if (readOnlyTarget(record)) return false;
-    const staleRoute = { action: 'failed', error: { code: 'board-route-stale' } };
-    if (!route.direct && !store.boardRouteAllowed(record.agentId, route.requestId)) {
+  const staleRoute = { action: 'failed', error: { code: 'board-route-stale' } };
+
+  async function routeBoardLocked(record, route, { checkOnly = false } = {}) {
+    const task = record.task;
+    const migration = task?.preemption;
+    // The wake commits its new task before the first dispatch is persisted.
+    const startedByRoute = task?.boardOnly === true && task.requestId === route.requestId;
+    const prior = task?.dispatches?.find(dispatch => dispatch.requestId === route.requestId);
+    const hasReceipt = prior && (prior.accepted === true || boardDispatchFailures.has(prior.state));
+    if (!route.direct && (record.closed || record.state === 'cleanup_failed' || record.worktreeMerge || readOnlyTarget(record)
+        || !store.boardRouteAllowed(record.agentId, route.requestId)
+        || rootOwnerIdForRecord(record) !== route.rootOwner
+        || (!prior && !startedByRoute && route.taskId && task?.taskId !== route.taskId)
+        || (!route.urgent && !hasReceipt && (route.taskId || startedByRoute || prior)
+          && ['cancelled', 'failed'].includes(terminalRound(record)))
+        || (!prior && route.urgent && migration?.requestId !== route.requestId && (!isBoardAuthority(route, route.rootOwner)
+          || !canRouteMember(route.authorAgentId ? store.get(route.authorAgentId) : null, record, { urgent: true }))))) {
       store.finishBoardRoute(route, staleRoute);
       return false;
     }
-    const task = record.task;
-    const prior = task?.dispatches?.find(dispatch => dispatch.requestId === route.requestId);
+    if (readOnlyTarget(record)) return false;
     if (prior) {
-      finalizeBoardDispatch(record, route, prior, prior.boardAction ?? "woken");
-      return false;
+      const settled = finalizeBoardDispatch(record, route, prior, prior.boardAction ?? (startedByRoute ? task.boardAction : undefined) ?? 'woken');
+      return checkOnly && !settled;
     }
-    const migration = task?.preemption;
+    if (checkOnly) return true;
+    if (!route.direct && startedByRoute) return false;
     if (migration && migration.requestId !== route.requestId) return false;
-    if (!migration && ((route.taskId && task?.taskId !== route.taskId)
+    if (route.direct && !migration && ((route.taskId && task?.taskId !== route.taskId)
         || rootOwnerIdForRecord(record) !== route.rootOwner || record.closed || record.worktreeMerge
         || (route.urgent && (!isBoardAuthority(route, route.rootOwner)
-          || !canRouteMember(route.authorAgentId ? store.get(route.authorAgentId) : null, record, { urgent: true }))))) {
-      if (!route.direct) store.finishBoardRoute(route, { action: "failed", error: { code: "board-route-stale" } });
-      return false;
-    }
+          || !canRouteMember(route.authorAgentId ? store.get(route.authorAgentId) : null, record, { urgent: true }))))) return false;
     if (!record.created) return false;
     if (route.direct && (task?.cancelRequested || !task || terminalRound(record) || record.state === 'idle')) return false;
     const message = route.direct ? (migration?.intent?.text ?? route.text) : boardPrompt(route.author, route.text);
@@ -610,7 +696,7 @@ export function createScopedTeam({
         task: { taskId: uid("task"), requestId: route.requestId, message, mode: "steer", state: "starting",
           priority: route.urgent ? 'high' : record.priority ?? 'normal',
           startedAt: now(), dispatches: [], answers: [], modelSelection: storedModelPin(record) ?? null,
-          ...turnTimeoutFields(record, {}, config), boardOnly: true,
+          boardOnly: true,
           boardAction: route.urgent ? "woken-urgent" : "woken" } };
       invalidateRelease(next);
       if (!store.replaceTask(next, record, task ? { ...task } : undefined, { existingIntake: true, boardRoute: route })) {
@@ -699,8 +785,7 @@ export function createScopedTeam({
       stop ? { ...view, running: false } : view, {
         mode: "steer", priority: route.urgent ? (migration?.intent ?? route).priority ?? 'high' : active.priority ?? 'normal',
         ...(route.direct ? {
-          model: (migration?.intent ?? route).model, timeout: (migration?.intent ?? route).timeout,
-          timeoutMs: (migration?.intent ?? route).timeoutMs, rememberSettings: true,
+          model: (migration?.intent ?? route).model, rememberSettings: true,
         } : { boardAction: action }),
         ...(restartFresh ? { restartFresh: true } : {}),
       }).catch(error => {
@@ -731,7 +816,10 @@ export function createScopedTeam({
             || !canRouteMember(route.authorAgentId ? store.get(route.authorAgentId) : null, stub, { urgent: true })))) {
           return store.finishBoardRoute(route, { action: "failed", error: { code: "board-route-stale" } });
         }
-        const findRevived = () => store.list(stub.ownerId).find(member => !member.closed && member.revivedFrom === agentId);
+        const findRevived = () => {
+          const match = store.listMemberIdentities({ openOnly: true }).find(member => member.ownerId === stub.ownerId && member.revivedFrom === agentId);
+          return match && store.get(match.agentId);
+        };
         let revived = findRevived();
         if (!revived) {
           const parent = stub.parentAgentId && store.get(stub.parentAgentId);
@@ -869,6 +957,11 @@ export function createScopedTeam({
   async function entryDelete({ name, discardWorktree, discard_worktree } = {}, extra) {
     const owner = await context(extra);
     const record = requireWritableTarget(named(owner, name, extra));
+    // An interrupted single-member kick owns this name: only that kick may finish it,
+    // and its surviving children must never be closed by a whole-tree delete.
+    if (record.cleanupSingleOnly) {
+      return { name, deleted: false, queued: false, state: record.state, error: { code: 'cleanup-single-operation-pending' } };
+    }
     const discard = discardWorktree === true || discard_worktree === true;
     const proof = await cleanupProof(record, { discardWorktree: discard });
     if (proof.error) return { name, deleted: false, state: record.state, error: proof.error };
@@ -876,6 +969,9 @@ export function createScopedTeam({
     const queued = store.requestCleanup(record, proof.verified, { discardWorktree: discard });
     if (queued) await ensureWorker(store.get(record.agentId), { wake: true });
     const current = queued ? undefined : store.get(record.agentId);
+    if (!queued && current?.cleanupSingleOnly) {
+      return { name, deleted: false, queued: false, state: current.state, error: { code: 'cleanup-single-operation-pending' } };
+    }
     return { name, deleted: false, queued, state: queued ? 'cleaning' : current?.cleanupRosterTicket ? 'cleanup-claimed' : 'removed',
       ...(isHeadlessCli(targetOf(record)) ? { nativeHistoryPolicy: 'retain' } : {}) };
   }
@@ -893,7 +989,9 @@ export function createScopedTeam({
       const author = callerAgent ? managedPath(callerAgent)
         : (typeof explicitAuthor === "string" && explicitAuthor.trim() ? explicitAuthor.trim() : ownerDisplayName);
       const parsedMentions = extractBoardMentions(message, mentions);
-      const active = visibleRecords(rootOwnerId).all.filter(member => !member.closed);
+      const topology = parsedMentions.length ? teamTopology(store) : undefined;
+      const active = topology?.members.filter(member => !member.closed
+        && topology.ancestry(member).chain.some(ancestor => ancestor.ownerId === rootOwnerId)) ?? [];
       const stubs = store.listAgentStubs(rootOwnerId, { readOnly: true });
       const actor = { authorAgentId: callerAgent?.agentId ?? null,
         authorTaskId: caller ? caller.callerTaskId : callerAgent?.task?.taskId,
@@ -904,7 +1002,7 @@ export function createScopedTeam({
       const seen = new Set();
       for (const mention of parsedMentions) {
         if (!mention) continue;
-        const member = resolveBoardMention(mention, active, managedPath)
+        const member = resolveBoardMention(mention, active, topology.path)
           ?? resolveBoardMention(mention, stubs, stub => stub.agentPath);
         if (!urgent && (member?.agentId && member.agentId === callerAgent?.agentId || !member && mention === "all")) continue;
         if ((urgent || member) && (!member || !canRouteMember(callerAgent, member, { urgent }))) {
@@ -917,7 +1015,7 @@ export function createScopedTeam({
         }
         if (seen.has(member.agentId)) continue;
         seen.add(member.agentId);
-        routed.push({ mention, name: member.name, agentPath: member.agentPath ?? managedPath(member),
+        routed.push({ mention, name: member.name, agentPath: member.agentPath ?? topology.path(member),
           targetAgentId: member.agentId, taskId: member.task?.taskId ?? null, action: "deferred" });
       }
       return { rootOwnerId, author, ...actor, text: message, mentions: parsedMentions, routed, urgent };
@@ -944,6 +1042,38 @@ export function createScopedTeam({
       : result;
   }
 
+  // A confirmed kick can be interrupted after closing its single target and before
+  // promoting the children. Only an explicit kick that keeps the children can select
+  // such a closed row: removing its tree would destroy the members it promised to keep.
+  const singleOperationPending = () => Object.assign(new Error(
+    'An interrupted single-member kick is pending for this name; finish it with keep_children instead of removing its tree.'),
+  { code: 'cleanup-single-operation-pending' });
+  function selectKick(owner, selectors, extra, { keepChildren = true } = {}) {
+    const pending = store.listMemberIdentities().filter(member => member.closed && member.cleanupSingleOnly);
+    if (!pending.length) return resolveMember(owner, selectors, extra, { write: true });
+    let ordinary, previousError;
+    try { ordinary = resolveMember(owner, selectors, extra, { write: true }); }
+    catch (error) {
+      if (!['agent-not-found', 'permission-denied'].includes(error.code)) throw error;
+      previousError = error;
+    }
+    const members = ordinary ? [ordinary.record, ...pending.filter(m => m.agentId !== ordinary.record.agentId)] : pending;
+    let match;
+    try {
+      match = resolveMemberSelector(store, selectors, { members, write: true, pathFor: managedPath,
+        access: member => canAccessMember(owner, extra, member) });
+    } catch (error) {
+      if (previousError && error.code === 'agent-not-found') throw previousError;
+      throw error;
+    }
+    if (match.record === ordinary?.record) return ordinary;
+    if (!keepChildren) throw singleOperationPending();
+    const record = store.get(match.record.agentId);
+    if (!record?.closed || !record.cleanupSingleOnly || !canAccessMember(owner, extra, record)
+        || match.record.task?.taskId !== record.task?.taskId) throw permissionDenied();
+    return { ...match, record, parentChain: memberChain(record) };
+  }
+
   const archiveSelection = Symbol('resume archived member selection');
 
   async function entryManageTeam({
@@ -962,9 +1092,6 @@ export function createScopedTeam({
     message,
     model,
     effort,
-    timeout,
-    timeoutMinutes,
-    timeoutMs,
     priority,
     subtree = false,
     taskKey,
@@ -983,14 +1110,6 @@ export function createScopedTeam({
     }
     const selection = { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }) };
     const hasSelection = Object.keys(selection).length > 0;
-    const timeoutSelection = { timeout, timeoutMinutes, timeoutMs };
-    let requestedTimeout;
-    if (hasTurnTimeout(timeoutSelection)) {
-      if (!['resume', 'adopt'].includes(normalizedAction)) {
-        throw worktreeError('invalid-arguments', 'Use timeout with resume or adopt.');
-      }
-      requestedTimeout = turnTimeoutFields(undefined, timeoutSelection, config);
-    }
     if (hasSelection && normalizedAction !== 'resume') {
       throw worktreeError('invalid-arguments', 'Only resume accepts model or effort.');
     }
@@ -1010,16 +1129,42 @@ export function createScopedTeam({
     const callerWorkspace = owner.workspace ?? config.workspace;
     const normCallerWs = callerWorkspace ? pathKey(callerWorkspace) : null;
     const STRAY_IDLE_MS = 30 * 60 * 1000;
+    const exitRequestId = normalizedAction === 'kick'
+      ? extra?._meta?.['futureaide/exitRequestId'] ?? randomUUID() : undefined;
+    const batch = currentContract && normalizedAction === 'kick' && Array.isArray(name);
+    const readExit = id => store.readExitReceipt(owner.ownerId, id, owner.callerAgentId ?? null);
+    const repeatKick = () => readExit(exitRequestId);
+    const replayKick = receipt => receipt.status === 'completed' ? receipt.result
+      : { action: 'kick', name: receipt.name, ok: false, error: receipt.error ?? { code: 'write-outcome-unknown',
+        message: 'The original exit has no completed receipt. Inspect its recorded disposition before taking further action.' } };
+    if (exitRequestId !== undefined) {
+      if (typeof exitRequestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(exitRequestId)) {
+        throw worktreeError('invalid-arguments', 'Invalid exit request identity.');
+      }
+      const receipt = repeatKick();
+      if (receipt) {
+        if (batch !== Boolean(receipt.batch)) throw worktreeError('invalid-arguments', 'The exit request identity is already in use.');
+        return batch ? receipt.result : replayKick(receipt);
+      }
+    }
 
     const effectiveParent = parent !== undefined ? parent : (reparentTo !== undefined ? reparentTo : reparent_to);
+    if (batch && (effectiveParent !== undefined || target !== undefined || taskKey !== undefined || task_key !== undefined)) {
+      throw worktreeError('invalid-arguments', 'A batch kick only accepts a member name array and kick options.');
+    }
     const managedCallerId = effectiveTrustedCaller(extra)?.source === "managed-cli" ? owner.callerAgentId : undefined;
-    const selected = locateCurrent && resolveMember(owner, selectors, extra, {
-      write: true, revive: normalizedAction === 'resume' && !managedCallerId,
-    });
+    const effectiveKeepChildren = (killTree === true || kill_tree === true)
+      ? false
+      : (keepChildren !== undefined
+        ? keepChildren !== false
+        : (keep_children !== undefined ? keep_children !== false : true));
+    const selected = locateCurrent && !batch && (normalizedAction === 'kick'
+      ? selectKick(owner, selectors, extra, { keepChildren: effectiveKeepChildren })
+      : resolveMember(owner, selectors, extra, { write: true, revive: normalizedAction === 'resume' && !managedCallerId }));
     let parentChain = selected?.parentChain;
-    if (managedCallerId && locateCurrent) {
+    if (managedCallerId && locateCurrent && !batch) {
       const caller = effectiveTrustedCaller(extra);
-      authorizeManagedTool(store, caller, 'futureaide_team', { action: normalizedAction, ...selectors, parent: effectiveParent },
+      authorizeManagedTool(store, caller, 'fac_team', { action: normalizedAction, ...selectors, parent: effectiveParent },
         extra);
     }
     if (normalizedAction === 'priority') {
@@ -1048,12 +1193,13 @@ export function createScopedTeam({
     const withActionLock = (record, action) => currentContract ? store.locked(record.agentId, async () => {
       await queryContext(extra);
       return action(recheckMember(owner, extra, record, { mapping: selected?.mapping, parentChain }));
+    }) : normalizedAction === 'kick' ? store.locked(record.agentId, () => {
+      const current = store.get(record.agentId);
+      if (exitBindingVersion(current) !== exitBindingVersion(record) || !store.stillCurrentTurn(record)) {
+        throw worktreeError('worktree-binding-changed', 'The original exit target changed while waiting.');
+      }
+      return action(current);
     }) : action(record);
-    const effectiveKeepChildren = (killTree === true || kill_tree === true)
-      ? false
-      : (keepChildren !== undefined
-        ? keepChildren !== false
-        : (keep_children !== undefined ? keep_children !== false : true));
 
     const relocateMovedDirs = async movedList => {
       const scopedRoot = path.resolve(config.stateDirectory, 'scoped');
@@ -1076,11 +1222,33 @@ export function createScopedTeam({
       }
     };
 
-    const scanStrays = (nowMs = Date.now()) => {
-      const allOpen = store.list().filter(r => r && !r.cleanupRosterTicket && !r.closed);
+    const reconcileAdoptedDirs = async () => {
+      const scopedRoot = path.resolve(config.stateDirectory, 'scoped');
+      for (const { agentId, adoptedFromOwner } of store.list(rootOwnerId)) {
+        if (!adoptedFromOwner) continue;
+        await store.locked(agentId, async () => {
+          const live = store.get(agentId);
+          if (live?.ownerId !== rootOwnerId || live.adoptedFromOwner !== adoptedFromOwner) return;
+          const source = path.join(scopedRoot, adoptedFromOwner, agentId);
+          const destination = path.join(scopedRoot, rootOwnerId, agentId);
+          try {
+            if (await plainDirectoryPath(scopedRoot, source)) {
+              await mkdir(path.dirname(destination), { recursive: true });
+              if (await plainDirectoryPath(scopedRoot, destination)) return;
+              await rename(source, destination);
+            }
+            forgetBackend({ agentId });
+            store.completeAdoptRelocation(agentId, rootOwnerId, adoptedFromOwner);
+          } catch { /* Leave the binding for the next project adoption to reconcile. */ }
+        }, { waitMs: 0 });
+      }
+    };
+
+    const scanStrays = (graph, nowMs = Date.now()) => {
+      const allOpen = graph.members.filter(r => !r.cleanupRosterTicket && !r.closed);
       const byTeamRoot = new Map();
       for (const rec of allOpen) {
-        const tRoot = rootOwnerIdForRecord(rec);
+        const tRoot = graph.root(rec);
         let arr = byTeamRoot.get(tRoot);
         if (!arr) { arr = []; byTeamRoot.set(tRoot, arr); }
         arr.push(rec);
@@ -1093,12 +1261,20 @@ export function createScopedTeam({
         'host-ownership-mismatch',
       ]);
       const strays = [];
+      // A parent closed by an interrupted single-member kick still owns its children:
+      // that kick promotes them when it is finished. The closed-parent fallback of the
+      // topology carries no lifecycle marks, so the pending set is read from the roster.
+      let pendingSingle;
+      const singleKickPending = parentRec => parentRec.cleanupSingleOnly === true
+        || (pendingSingle ??= new Set(store.listMemberIdentities()
+          .filter(member => member.closed && member.cleanupSingleOnly).map(member => member.agentId))).has(parentRec.agentId);
       for (const rec of allOpen) {
-        const recRoot = rootOwnerIdForRecord(rec);
-        const parentRec = rec.parentAgentId ? store.get(rec.parentAgentId) : undefined;
+        const recRoot = graph.root(rec);
+        const parentRec = graph.get(rec.parentAgentId);
         const brokenParent = Boolean(
           rec.parentAgentId
-          && (!parentRec || parentRec.closed || ['cleaning', 'cleanup_failed'].includes(parentRec.state)),
+          && (!parentRec || parentRec.closed || ['cleaning', 'cleanup_failed'].includes(parentRec.state))
+          && !(parentRec && singleKickPending(parentRec)),
         );
         let staleForeignSession = false;
         if (!brokenParent && recRoot !== rootOwnerId) {
@@ -1117,10 +1293,10 @@ export function createScopedTeam({
           }
         }
         if (brokenParent || staleForeignSession) {
-          strays.push({
+          strays.push({ record: rec, details: {
             agentId: rec.agentId,
             name: rec.name,
-            agentPath: managedPath(rec),
+            agentPath: graph.path(rec),
             ownerId: rec.ownerId,
             rootOwnerId: recRoot,
             parentAgentId: rec.parentAgentId ?? null,
@@ -1130,38 +1306,79 @@ export function createScopedTeam({
             workspace: rec.rootWorkspace ?? rec.workspace ?? null,
             strayReason: brokenParent ? 'broken-parent' : 'stale-session',
             updatedAt: rec.updatedAt ?? rec.createdAt ?? null,
-          });
+          } });
         }
       }
       return strays;
     };
 
     const discard = discardWorktree === true || discard_worktree === true;
-    const forcePurgeSingleRecord = async (rec, explicitDiscard = false, beforePurge) => {
-      if (!rec) return;
-      const fresh = store.get(rec.agentId) ?? rec;
-      const dir = agentDirectory(fresh);
+    const forcePurgeSingleRecord = async (rec, { discard: explicitDiscard = false, beforePurge, exit, validate } = {}) => {
       const signal = extra?.signal;
-      const stopNative = async () => {
+      const disposition = exit?.receipt.members.find(member => member.agentId === rec.agentId);
+      const fresh = store.get(rec.agentId);
+      const check = (current = store.get(rec.agentId)) => {
         signal?.throwIfAborted();
-        const backend = !readOnlyTarget(fresh) && !fresh.nativeDestroyed
-          ? await backendFor(fresh).catch(() => undefined) : undefined;
-        signal?.throwIfAborted();
-        if (typeof backend?.destroy === 'function') await backend.destroy().catch(() => {});
-        else if (typeof backend?.cancel === 'function') await backend.cancel().catch(() => {});
-        await killProcessCage({ pids: [], turnDir: dir, sessionId: fresh.sessionId }).catch(() => {});
+        if (exitBindingVersion(current) !== exitBindingVersion(rec)) {
+          throw worktreeError('worktree-binding-changed', 'The original exit target changed before cleanup.');
+        }
+        if (!store.stillCurrentTurn(rec) || !sameCleanupTarget(fresh, current)) {
+          throw worktreeError('cleanup-tree-changed', 'The cleanup target changed.');
+        }
+        if (exit && !effectiveKeepChildren && current.cleanupSingleOnly) throw singleOperationPending();
+        validate?.(current);
+        store.assertExitMembersAvailable([rec.agentId], exit?.reservation?.holder);
+        exit?.check?.(current);
+        return true;
       };
-      if (fresh.worktreePath) await removeOwnedWorktree(fresh, { force: explicitDiscard, signal, beforeRemove: stopNative });
-      else await stopNative();
-      await beforePurge?.();
-      await removeScopedDirectory(dir).catch(() => {});
-      store.deleteAgentStub?.(fresh.agentId);
-      try {
-        store.remove(fresh, { deliveredReceipt: false });
-      } catch {
-        store.db.prepare('DELETE FROM agents WHERE id=?').run(fresh.agentId);
-        store.touched(fresh.agentId);
+      check();
+      if (!fresh.nativeDestroyed && ['sending', 'unknown'].includes(fresh.cleanupDestroyIntent)) {
+        throw worktreeError('native-outcome-unconfirmed', 'The previous native cleanup has no confirmed receipt.');
       }
+      const dir = agentDirectory(fresh);
+      const save = () => store.saveExitReceipt(exit.ownerId, exit.receipt);
+      const stopNative = async () => {
+        check();
+        if (!fresh.nativeDestroyed) {
+          const backend = exit ? await backendFor(requireWritableTarget(fresh))
+            : !readOnlyTarget(fresh) ? await backendFor(fresh).catch(() => undefined) : undefined;
+          check();
+          if (typeof backend?.destroy === 'function') {
+            if (fresh.cleanupDestroyIntent == null
+                && !store.compareAndSetCleanupIntent(fresh, null, 'ready', { allowOpen: true, singleOnly: !exit || effectiveKeepChildren })) {
+              throw worktreeError('cleanup-tree-changed', 'The cleanup target changed.');
+            }
+            await destroyWithReceipt(fresh, backend);
+          } else if (exit) {
+            throw worktreeError('native-cleanup-unverified', 'The original native session has no confirmed cleanup.');
+          } else if (typeof backend?.cancel === 'function') {
+            await backend.cancel().catch(() => {});
+          }
+        }
+        const cage = killProcessCage({ pids: [], turnDir: dir, sessionId: fresh.sessionId });
+        if (exit) {
+          const outcome = await cage;
+          if (outcome.ok !== true) throw worktreeError(outcome.code ?? 'native-cleanup-unverified', 'The original process tree has no confirmed cleanup.');
+          disposition.process = 'stopped';
+          save();
+        } else await cage.catch(() => {});
+      };
+      if (fresh.worktreePath) {
+        const outcome = await removeOwnedWorktree(fresh, { force: explicitDiscard, signal, beforeRemove: stopNative, recheck: check });
+        if (exit) disposition.worktree = outcome?.missing ? 'absent' : 'removed';
+      } else {
+        await stopNative();
+        if (exit) disposition.worktree = 'none';
+      }
+      if (exit) save();
+      await beforePurge?.();
+      check();
+      if (exit) await removeScopedDirectory(dir);
+      else await removeScopedDirectory(dir).catch(() => {});
+      store.remove(fresh, { exit, deleteStub: true, validate: current => {
+        check(current);
+        exit?.validateRemoval?.(current);
+      } });
       forgetBackend(fresh);
     };
 
@@ -1173,43 +1390,70 @@ export function createScopedTeam({
       return currentContract ? resolveMember(owner, { name: parentSpec }, extra).record : named(owner, String(parentSpec), extra);
     };
     if (normalizedAction === 'strays') {
-      const strays = scanStrays();
+      const strays = scanStrays(teamTopology(store)).map(item => item.details);
       return { action: 'strays', ok: true, strays, total: strays.length };
     }
 
     if (normalizedAction === 'sweep') {
-      const strays = scanStrays().filter(item => item.state !== 'running' && item.state !== 'creating');
-      const strayIds = new Set(strays.map(s => s.agentId));
+      const sweepable = record => !['running', 'creating'].includes(record.state);
+      const graph = teamTopology(store);
+      const strays = scanStrays(graph).map(item => item.record).filter(sweepable);
+      const strayIds = new Set(strays.map(record => record.agentId));
       const depthOf = id => {
         let depth = 0;
-        let cur = store.get(id);
+        let cur = graph.get(id);
         const seen = new Set();
         while (cur?.parentAgentId && !seen.has(cur.agentId)) {
           seen.add(cur.agentId);
           depth += 1;
-          cur = store.get(cur.parentAgentId);
+          cur = graph.get(cur.parentAgentId);
         }
         return depth;
       };
-        const protectedIds = new Set();
-      for (const id of strayIds) {
-        const member = store.get(id);
-        if (!member || !(await cleanupProof(member)).error) continue;
-        protectedIds.add(id);
-        for (const child of store.descendantsOf([id])) protectedIds.add(child.agentId);
-      }
-      const orderedIds = [...strayIds].filter(id => !protectedIds.has(id)).sort((a, b) => depthOf(b) - depthOf(a));
-      const sweptNames = [];
-      for (const id of orderedIds) {
-        const rec = store.get(id);
-        if (!rec || rec.state === 'running' || rec.state === 'creating') continue;
-        if (store.childrenOf(id).some(c => !strayIds.has(c.agentId))) {
-          for (const c of store.childrenOf(id)) {
-            if (!strayIds.has(c.agentId)) store.reparentAgent(c.agentId, rec.parentAgentId ?? null);
-          }
+      const protectedIds = new Set();
+      const preflighted = [];
+      for (const identity of strays) {
+        // The scan selects the session. Preflight may only add its full binding.
+        const original = store.get(identity.agentId);
+        if (!original || original.ownerId !== identity.ownerId
+            || (original.sessionId ?? null) !== identity.sessionId
+            || original.task?.taskId !== identity.task?.taskId) continue;
+        const proof = await cleanupProof(original);
+        if (!proof.error && exitBindingVersion(proof.verified[0]) === exitBindingVersion(original)) {
+          preflighted.push(original);
+          continue;
         }
-        sweptNames.push(rec.name);
-        await forcePurgeSingleRecord(rec);
+        protectedIds.add(original.agentId);
+        for (const child of store.descendantsOf([original.agentId])) protectedIds.add(child.agentId);
+      }
+      const ordered = preflighted.filter(record => !protectedIds.has(record.agentId))
+        .sort((a, b) => depthOf(b.agentId) - depthOf(a.agentId));
+      const sweptNames = [];
+      for (const original of ordered) {
+        const id = original.agentId;
+        const binding = exitBindingVersion(original);
+        const stillStray = current => current && exitBindingVersion(current) === binding && sweepable(current)
+          && scanStrays(teamTopology(store)).some(item => item.record.agentId === id);
+        try {
+          await store.locked(id, async () => {
+            const current = store.get(id);
+            if (!stillStray(current)) return;
+            if ((await cleanupProof(current)).error || !stillStray(store.get(id))) return;
+            const children = store.childrenOf(id);
+            if (children.some(child => strayIds.has(child.agentId))) return;
+            for (const child of children) store.reparentAgent(child.agentId, current.parentAgentId ?? null);
+            await forcePurgeSingleRecord(original, { validate: live => {
+              // Our cleanup fence closes the row and removes it from the live scan.
+              if (!(live.cleanupSingleOnly ? sameCleanupTarget(current, live) : stillStray(live))
+                  || store.childrenOf(id).length) {
+                throw worktreeError('worktree-binding-changed', 'The original member is no longer eligible for sweeping.');
+              }
+            } });
+            sweptNames.push(current.name);
+          }, { waitMs: 0 });
+        } catch (error) {
+          if (!['agent-busy', 'worktree-binding-changed', 'parent-missing', 'worktree-shared'].includes(error.code)) throw error;
+        }
       }
       store.pruneExpiredTaskKeys();
       wakeWaiters();
@@ -1217,72 +1461,49 @@ export function createScopedTeam({
     }
 
     if (normalizedAction === 'adopt') {
+      const graph = teamTopology(store);
       if (name !== undefined && target !== undefined && name.trim() !== target.trim()) {
         throw worktreeError('invalid-arguments', 'Choose one member by name or use the matching legacy target.');
       }
       const requestedTarget = name ?? target;
       const trimmedTarget = typeof requestedTarget === 'string' ? requestedTarget.trim() : '';
       const resolvedParent = resolveOptionalParentRecord(effectiveParent);
-      const updateTimeout = requestedTimeout && (record => {
-        const task = record.task;
-        if (task && ACTIVE.has(record.state) && !terminalRound(record)
-            && task.turnTimeoutMs == null && task.turnTimeoutMinutes == null) {
-          // Older rounds read the member's saved limit until they have one of their own.
-          Object.assign(task, turnTimeoutFields(record, undefined, config));
-        }
-        Object.assign(record, requestedTimeout);
-      });
-      const transfer = (ids, nestedAgentIds) => store.transferAgentsToOwner(ids, rootOwnerId, { updateTimeout, nestedAgentIds });
+      const transfer = (ids, nestedAgentIds) => store.transferAgentsToOwner(ids, rootOwnerId, { nestedAgentIds });
       if (!trimmedTarget || trimmedTarget === 'auto' || trimmedTarget === 'project') {
-        const allOpen = store.list().filter(r => r && !r.cleanupRosterTicket && !r.closed);
-        const byRoot = new Map();
-        for (const rec of allOpen) {
-          const tRoot = rootOwnerIdForRecord(rec);
-          if (tRoot === rootOwnerId) continue;
-          let arr = byRoot.get(tRoot);
-          if (!arr) { arr = []; byRoot.set(tRoot, arr); }
-          arr.push(rec);
-        }
+        const all = store.listMemberIdentities();
+        const ids = new Set(all.map(member => member.agentId));
+        const sameWorkspace = workspace => !normCallerWs || !workspace || pathKey(workspace) === normCallerWs;
         const oldOwnersToAdopt = new Set();
-        const agentIdsToAdopt = [];
-        const allAdoptedTeamMembers = [];
-        const topRootAgents = [];
-        for (const [foreignRoot, members] of byRoot.entries()) {
+        const adoptedNames = [];
+        for (const identity of all) {
+          if (identity.closed || identity.cleanupRosterTicket || ids.has(identity.parentAgentId)
+              || identity.ownerId === rootOwnerId || readOnlyTarget(identity)) continue;
+          const root = store.get(identity.agentId);
+          if (!root || root.ownerId !== identity.ownerId || (root.parentAgentId ?? null) !== (identity.parentAgentId ?? null)) continue;
+          const foreignOwner = root.ownerId;
+          const eligible = (candidate, parent) => candidate.ownerId === foreignOwner
+            && sameWorkspace(store.owner(foreignOwner)?.workspace ?? candidate.rootWorkspace ?? candidate.workspace)
+            && (!parent || rootOwnerIdForRecord(parent) === rootOwnerId);
+          if (!eligible(root)) continue;
+          const members = [root, ...store.descendantsOf([root.agentId])];
           if (members.some(readOnlyTarget)) continue;
-          const anyActivelyRunning = members.some(m => m.state === 'running' || m.state === 'creating');
-          if (anyActivelyRunning) continue;
-          const ownerDoc = store.owner(foreignRoot);
-          const wsCandidate = ownerDoc?.workspace ?? members[0]?.rootWorkspace ?? members[0]?.workspace;
-          if (normCallerWs && wsCandidate && pathKey(wsCandidate) !== normCallerWs) continue;
-          oldOwnersToAdopt.add(foreignRoot);
-          for (const m of members) {
-            allAdoptedTeamMembers.push(m);
-            const isRootMember = !m.parentAgentId || !members.some(p => p.agentId === m.parentAgentId);
-            if (isRootMember) {
-              topRootAgents.push(m.agentId);
-            }
-            if (isRootMember || m.ownerId === foreignRoot) {
-              oldOwnersToAdopt.add(m.ownerId);
-              agentIdsToAdopt.push(m.agentId);
-            }
-          }
+          const { moved } = store.transferAgentsToOwner(members.filter(member => member.ownerId === foreignOwner).map(member => member.agentId),
+            rootOwnerId, { nestedAgentIds: members.map(member => member.agentId),
+              projectTree: { members, parent: resolvedParent, eligible } });
+          if (!moved.length) continue;
+          oldOwnersToAdopt.add(foreignOwner);
+          const names = new Map(moved.map(member => [member.agentId, member.name]));
+          adoptedNames.push(...members.map(member => names.get(member.agentId) ?? member.name));
         }
         for (const ownerDoc of store.listOwners()) {
-          if (!ownerDoc?.ownerId || ownerDoc.ownerId === rootOwnerId) continue;
-          if (normCallerWs && ownerDoc.workspace && pathKey(ownerDoc.workspace) !== normCallerWs) continue;
-          const liveInOwner = allOpen.filter(r => rootOwnerIdForRecord(r) === ownerDoc.ownerId);
-          if (liveInOwner.some(readOnlyTarget)) continue;
-          if (liveInOwner.some(m => m.state === 'running' || m.state === 'creating')) continue;
-          oldOwnersToAdopt.add(ownerDoc.ownerId);
+          if (ownerDoc?.ownerId && ownerDoc.ownerId !== rootOwnerId && sameWorkspace(ownerDoc.workspace)) oldOwnersToAdopt.add(ownerDoc.ownerId);
         }
-        if (resolvedParent) {
-          for (const topId of topRootAgents) store.reparentAgent(topId, resolvedParent.agentId);
-        }
-        const { moved } = transfer(agentIdsToAdopt, allAdoptedTeamMembers.map(member => member.agentId));
-        await relocateMovedDirs(moved);
-        const assets = store.transferOwnerTeamAssets([...oldOwnersToAdopt], rootOwnerId, requestedTimeout);
-        const movedById = new Map(moved.map(item => [item.agentId, item.name]));
-        const adoptedNames = allAdoptedTeamMembers.map(m => movedById.get(m.agentId) ?? m.name);
+        const assets = store.transferOwnerTeamAssets([...oldOwnersToAdopt], rootOwnerId,
+          oldOwner => {
+            const current = teamTopology(store, { openOnly: false });
+            return !current.members.some(member => member.ownerId === oldOwner || current.root(member) === oldOwner);
+          });
+        await reconcileAdoptedDirs();
         wakeWaiters();
         return {
           action: 'adopt',
@@ -1291,7 +1512,7 @@ export function createScopedTeam({
           ownerId: rootOwnerId,
           adoptedCount: adoptedNames.length,
           adoptedNames,
-          transferredOwners: [...oldOwnersToAdopt],
+          transferredOwners: assets.transferredOwners,
           boardMessagesTransferred: assets.boardMoved,
           stubsTransferred: assets.stubsMoved,
         };
@@ -1299,7 +1520,7 @@ export function createScopedTeam({
 
       // Adopt by explicit old ownerId
       if (trimmedTarget.startsWith('owner-') && trimmedTarget !== rootOwnerId) {
-        const foreignMembers = store.list().filter(r => !r.closed && (r.ownerId === trimmedTarget || rootOwnerIdForRecord(r) === trimmedTarget));
+        const foreignMembers = graph.members.filter(r => !r.closed && (r.ownerId === trimmedTarget || graph.root(r) === trimmedTarget));
         if (foreignMembers.length > 0 || store.owner(trimmedTarget)) {
           foreignMembers.forEach(requireWritableTarget);
           if (resolvedParent) {
@@ -1311,7 +1532,7 @@ export function createScopedTeam({
           }
           const { moved } = transfer(foreignMembers.map(m => m.agentId));
           await relocateMovedDirs(moved);
-          const assets = store.transferOwnerTeamAssets([trimmedTarget], rootOwnerId, requestedTimeout);
+          const assets = store.transferOwnerTeamAssets([trimmedTarget], rootOwnerId);
           wakeWaiters();
           return {
             action: 'adopt',
@@ -1327,10 +1548,10 @@ export function createScopedTeam({
       }
 
       // Adopt a specific live stray/foreign agent by agentId, path, or name
-      const allOpen = store.list().filter(r => r && !r.cleanupRosterTicket && !r.closed);
+      const allOpen = graph.members.filter(r => !r.cleanupRosterTicket && !r.closed);
       const candidateRecord = !revival && (allOpen.find(r => r.agentId === trimmedTarget)
-        ?? allOpen.find(r => rootOwnerIdForRecord(r) !== rootOwnerId && (managedPath(r) === trimmedTarget || r.name === trimmedTarget))
-        ?? allOpen.find(r => (managedPath(r) === trimmedTarget || r.name === trimmedTarget) && Boolean(r.parentAgentId && !store.get(r.parentAgentId))));
+        ?? allOpen.find(r => graph.root(r) !== rootOwnerId && (graph.path(r) === trimmedTarget || r.name === trimmedTarget))
+        ?? allOpen.find(r => (graph.path(r) === trimmedTarget || r.name === trimmedTarget) && Boolean(r.parentAgentId && !graph.get(r.parentAgentId))));
       if (candidateRecord) {
         const subtree = [candidateRecord, ...store.descendantsOf([candidateRecord.agentId])];
         subtree.forEach(requireWritableTarget);
@@ -1339,7 +1560,7 @@ export function createScopedTeam({
         const { moved } = transfer(subtree.map(r => r.agentId));
         await relocateMovedDirs(moved);
         for (const oldOw of oldOwnerSet) {
-          if (oldOw !== rootOwnerId && store.list(oldOw).length === 0) {
+          if (oldOw !== rootOwnerId && store.count(oldOw) === 0) {
             store.transferOwnerTeamAssets([oldOw], rootOwnerId);
           }
         }
@@ -1381,7 +1602,7 @@ export function createScopedTeam({
           name: stub.name,
           lifetime: 'persistent',
           target: stub.target,
-          _revivedSettings: { ...stub, modelPin: storedModelPin(stub), ...requestedTimeout },
+          _revivedSettings: { ...stub, modelPin: storedModelPin(stub) },
           ...revival?.selection,
           _revivedSessionId: resumeSessionId,
         }, createExtra);
@@ -1437,20 +1658,41 @@ export function createScopedTeam({
     }
 
     if (normalizedAction === 'kick') {
-      if (!selected && (typeof target !== 'string' || !target.trim())) {
-        throw Object.assign(new Error('kick requires target.'), { code: 'invalid-arguments' });
-      }
-      const initial = selected?.record ?? named(owner, target.trim(), extra);
-      return withActionLock(initial, async record => {
-        const proof = await cleanupProof(record, { discardWorktree: discard });
-        if (proof.error) return { action: "kick", name: record.name, ok: false, error: proof.error };
-        if (currentContract) recheckMember(owner, extra, record, selected);
+      const kickRecord = async (record, { requestId = exitRequestId, proof: checkedProof, authorize,
+        promotion, reservation, verifyTopology, checkPromotion } = {}) => {
+        const original = readExit(requestId);
+        if (original?.batch) throw worktreeError('invalid-arguments', 'The exit request identity is already in use.');
+        if (original) return replayKick(original);
+        const descendants = checkedProof?.verified.slice(1) ?? store.descendantsOf([record.agentId]);
+        if (!effectiveKeepChildren && [record, ...descendants].some(member => member.cleanupSingleOnly)) {
+          throw singleOperationPending();
+        }
+        store.assertExitMembersAvailable([record.agentId, ...descendants.map(member => member.agentId)], reservation?.holder);
+        const receipt = store.beginExitReceipt(owner, requestId, record,
+          effectiveKeepChildren ? [record] : [record, ...descendants],
+          { keepChildren: effectiveKeepChildren, discardWorktree: discard, parent: effectiveParent ?? null });
+        if (!receipt) throw worktreeError('write-outcome-unknown', 'The original exit reservation is already in use.');
+        const exit = { ownerId: owner.ownerId, receipt, reservation, check: authorize };
+        const start = () => {
+          receipt.status = 'unknown';
+          store.saveExitReceipt(exit.ownerId, receipt);
+        };
+        const finish = () => {
+          wakeWaiters();
+          return receipt.result;
+        };
+        const proof = checkedProof ?? await cleanupProof(record, { discardWorktree: discard });
+        if (proof.error) {
+          receipt.error = batch ? proof.error : { code: proof.error.code };
+          store.saveExitReceipt(exit.ownerId, receipt);
+          return { action: "kick", name: record.name, ok: false, error: proof.error };
+        }
+        if (currentContract && !batch) recheckMember(owner, extra, record, selected);
 
         if (effectiveKeepChildren) {
-          const explicitNewParent = effectiveParent !== undefined ? resolveOptionalParentRecord(effectiveParent) : undefined;
-          const promotedParentId = explicitNewParent !== undefined
-            ? (explicitNewParent ? explicitNewParent.agentId : null)
-            : (record.parentAgentId ?? null);
+          const explicitNewParent = !batch && effectiveParent !== undefined ? resolveOptionalParentRecord(effectiveParent) : undefined;
+          const promotedParentId = batch ? promotion?.agentId ?? null : explicitNewParent !== undefined
+            ? explicitNewParent?.agentId ?? null : record.parentAgentId ?? null;
           if (promotedParentId) {
             const descendantsSet = new Set(store.descendantsOf([record.agentId]).map(d => d.agentId));
             if (promotedParentId === record.agentId || descendantsSet.has(promotedParentId)) {
@@ -1458,36 +1700,46 @@ export function createScopedTeam({
             }
           }
           const directChildren = store.childrenOf(record.agentId);
-          const survivingSubtree = [...directChildren, ...store.descendantsOf(directChildren.map(c => c.agentId))];
-          await forcePurgeSingleRecord(record, discard, async () => {
-            for (const child of directChildren) store.reparentAgent(child.agentId, promotedParentId);
-            if (survivingSubtree.length > 0) {
-              const { moved } = store.transferAgentsToOwner(survivingSubtree.map(s => s.agentId), rootOwnerId);
-              await relocateMovedDirs(moved);
+          const survivingSubtree = reservation ? descendants
+            : [...directChildren, ...store.descendantsOf(directChildren.map(c => c.agentId))];
+          exit.validateRemoval = () => {
+            reservation?.assertHeld();
+            if (store.childrenOf(record.agentId).length || (survivingSubtree.length && promotion
+                && exitBindingVersion(store.get(promotion.agentId)) !== exitBindingVersion(promotion))) {
+              throw worktreeError('worktree-binding-changed', 'The original parent binding changed before removal.');
             }
-          });
-          const promotedChildren = directChildren.map(c => store.get(c.agentId)?.name ?? c.name);
-          wakeWaiters();
-          return {
+          };
+          exit.finalResult = () => ({
             action: 'kick',
             ok: true,
             name: record.name,
             agentId: record.agentId,
             keepChildren: true,
             newParentAgentId: promotedParentId,
-            promotedChildren,
+            promotedChildren: directChildren.map(c => store.get(c.agentId)?.name ?? c.name),
             removedNames: [record.name],
-          };
+          });
+          start();
+          await forcePurgeSingleRecord(record, { discard, exit, beforePurge: async () => {
+            await checkPromotion?.();
+            if (!reservation) {
+              for (const child of directChildren) store.reparentAgent(child.agentId, promotedParentId);
+            }
+            if (survivingSubtree.length > 0) {
+              const { moved } = store.transferAgentsToOwner(survivingSubtree.map(s => s.agentId), rootOwnerId, {
+                exitHolder: reservation?.holder,
+                ...(reservation ? { promotion: { parentId: promotedParentId,
+                  children: directChildren.map(child => child.agentId), verify: verifyTopology } } : {}),
+              });
+              await relocateMovedDirs(moved);
+              await checkPromotion?.();
+            }
+          } });
+          return finish();
         }
 
-        const descendants = store.descendantsOf([record.agentId]);
         const removedNames = [...descendants.map(d => d.name), record.name];
-        for (const child of [...descendants].reverse()) {
-          await forcePurgeSingleRecord(child, discard);
-        }
-        await forcePurgeSingleRecord(record, discard);
-        wakeWaiters();
-        return {
+        exit.finalResult = () => ({
           action: 'kick',
           ok: true,
           name: record.name,
@@ -1495,8 +1747,169 @@ export function createScopedTeam({
           keepChildren: false,
           promotedChildren: [],
           removedNames,
+        });
+        start();
+        exit.validateRemoval = current => {
+          reservation?.assertHeld();
+          if (store.childrenOf(current.agentId).length) {
+            throw worktreeError('worktree-binding-changed', 'The original subtree changed before member removal.');
+          }
         };
+        for (const child of [...descendants].reverse()) {
+          await store.locked(child.agentId, () => forcePurgeSingleRecord(child, { discard, exit }),
+            { waitMs: 0, exitHolder: reservation?.holder });
+        }
+        await forcePurgeSingleRecord(record, { discard, exit });
+        return finish();
+      };
+      if (!batch) {
+        if (!selected && (typeof target !== 'string' || !target.trim())) {
+          throw worktreeError('invalid-arguments', 'kick requires target.');
+        }
+        const initial = selected?.record ?? named(owner, target.trim(), extra);
+        return withActionLock(initial, kickRecord);
+      }
+
+      const caller = effectiveTrustedCaller(extra);
+      const authorize = (args, currentOwner = owner) => {
+        if (currentOwner.ownerId !== owner.ownerId || currentOwner.callerAgentId !== owner.callerAgentId
+            || resolveTeamRootOwnerId(currentOwner, extra) !== rootOwnerId) throw permissionDenied();
+        if (args && caller?.source === 'managed-cli') {
+          authorizeManagedTool(store, caller, 'fac_team', { action: 'kick', ...args }, extra);
+        }
+      };
+      const requireMember = (record, currentOwner = owner) => {
+        if (!canAccessMember(currentOwner, extra, record)) throw permissionDenied();
+        return requireWritableTarget(record);
+      };
+      const itemError = (error, inputName) => ({ action: 'kick', name: inputName, ok: false, error: safeError(error) });
+      const itemIds = new Map();
+      const freeze = inputName => {
+        try {
+          authorize({ name: inputName });
+          const { record } = selectKick(owner, { name: inputName }, extra, { keepChildren: effectiveKeepChildren });
+          requireMember(record);
+          if (!itemIds.has(record.agentId)) itemIds.set(record.agentId, randomUUID());
+          return { inputName, requestId: itemIds.get(record.agentId), ...exitIdentity(record) };
+        } catch (error) {
+          return { inputName, error: safeError(error) };
+        }
+      };
+      const frozenByName = new Map();
+      const entries = name.map(inputName => {
+        if (!frozenByName.has(inputName)) frozenByName.set(inputName, freeze(inputName));
+        return frozenByName.get(inputName);
       });
+      // The batch reserves only the original identities. Each member reserves its own exit after the locked check.
+      const batchReceipt = store.beginBatchExitReceipt(owner, exitRequestId, entries);
+      if (!batchReceipt) {
+        const existing = repeatKick();
+        if (existing?.batch) return existing.result;
+        throw worktreeError('write-outcome-unknown', 'The original batch exit reservation is already in use.');
+      }
+
+      const changed = () => worktreeError('worktree-binding-changed', 'The original exit target changed before cleanup.');
+      const frozenRecord = identity => {
+        const current = store.get(identity.agentId);
+        if (!sameExitIdentity(identity, current)) throw changed();
+        return current;
+      };
+      const promotionFor = record => {
+        if (!effectiveKeepChildren || !record.parentAgentId) return null;
+        const parent = store.get(record.parentAgentId);
+        if (!parent) throw changed();
+        return parent;
+      };
+      const pathsFor = member => [...new Set([member.workspace, member.repoRoot, member.worktreePath,
+        member.worktreeMerge?.target, member.worktreeMerge?.isolation?.tree,
+        hasWorktreeEvidence(member) ? member.repoRoot ?? member.rootWorkspace ?? config.workspace : undefined].filter(Boolean))];
+      const readRepo = async workspace => {
+        try { return worktreePathKey(await commonDir(workspace)); } catch { return null; }
+      };
+      const snapshot = async (members, promotion) => {
+        const carry = promotion && members.length > 1 ? promotion : null;
+        const affected = carry ? [...members, carry] : members;
+        const affectedPaths = affected.map(pathsFor);
+        const paths = [...new Set(affectedPaths.flat())];
+        const repos = await Promise.all(paths.map(readRepo));
+        const byPath = new Map(paths.map((workspace, index) => [workspace, repos[index]]));
+        const promotionRepos = carry ? pathsFor(carry).map(workspace => byPath.get(workspace)) : [];
+        return { affected, members: affected.map(member => member.agentId), promotionRepos,
+          topology: JSON.stringify([exitTopologyVersion(affected), promotionRepos]),
+          commonDirs: [...new Set(repos.filter(Boolean))],
+          verified: affectedPaths.every(memberPaths => memberPaths.length) && repos.every(Boolean) };
+      };
+      const inspectTarget = async identity => {
+        const currentOwner = await queryContext(extra);
+        authorize(undefined, currentOwner);
+        const result = store.readBatchExitItem(owner, batchReceipt, identity.index);
+        if (result) return { result };
+        const record = requireMember(frozenRecord(identity), currentOwner);
+        const promotion = promotionFor(record);
+        authorize({ target: record.agentId }, currentOwner);
+        const members = [record, ...store.descendantsOf([record.agentId])];
+        for (const member of members) requireMember(member, currentOwner);
+        return { record, members, promotion };
+      };
+      const result = await batchKick(name, {
+        resolve(_inputName, index) {
+          const entry = entries[index];
+          if (entry.error) throw Object.assign(new Error(entry.error.message), entry.error);
+          return { ...entry, index };
+        },
+        async inspect(identity) {
+          const plan = await inspectTarget(identity);
+          return plan.result ? plan : snapshot(plan.members, plan.promotion);
+        },
+        execute(identity, { check }) {
+          return store.locked(identity.agentId, async lockHolder => {
+            const { record, promotion, result: alreadyExited } = await inspectTarget(identity);
+            if (alreadyExited) return alreadyExited;
+            const proof = await cleanupProof(record, { discardWorktree: discard });
+            const resources = await snapshot(proof.verified, promotion);
+            const carry = proof.verified.length > 1 ? promotion : null;
+            const reauthorize = member => {
+              const current = requireMember(member);
+              if (caller?.source === 'managed-cli' && current.closed && current.cleanupDestroyIntent && !current.cleanupSingleOnly) {
+                // The original selection is fenced by its exit reservation. Once it closes, verify
+                // the caller directly and keep the subtree check in requireMember above.
+                const verified = verifyManagedCaller(store, { agentId: caller.callerAgentId, taskId: caller.callerTaskId,
+                  requestId: caller.callerRequestId, target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace });
+                if (verified.rootOwnerId !== rootOwnerId) throw permissionDenied();
+              } else authorize({ target: current.agentId });
+              return current;
+            };
+            const version = exitTopologyVersion(proof.verified);
+            const verifyTopology = () => {
+              const current = [frozenRecord(identity), ...store.descendantsOf([record.agentId])];
+              if (current.some(member => member.cleanupRosterTicket || member.task?.preemption)
+                  || exitTopologyVersion(current) !== version || (carry
+                    && exitBindingVersion(store.get(carry.agentId)) !== exitBindingVersion(carry))) return false;
+              current.forEach(reauthorize);
+              return true;
+            };
+            const reservation = await check(resources, () => store.reserveExitPlan(resources.affected, resources.commonDirs,
+              { lockHolder, verify: verifyTopology, verified: resources.verified }));
+            const checkPromotion = carry && (async () => {
+              const repos = await Promise.all(pathsFor(carry).map(readRepo));
+              reservation.assertHeld();
+              if (exitBindingVersion(store.get(carry.agentId)) !== exitBindingVersion(carry)
+                  || repos.some((repo, index) => repo !== resources.promotionRepos[index])) throw changed();
+            });
+            try {
+              return await kickRecord(record, { requestId: identity.requestId, proof, promotion, reservation, verifyTopology,
+                checkPromotion, authorize: member => { reservation.assertHeld(); return reauthorize(member); } });
+            } finally {
+              reservation.release();
+            }
+          });
+        },
+        onError: itemError,
+      });
+      batchReceipt.status = 'completed';
+      batchReceipt.result = result;
+      store.saveExitReceipt(owner.ownerId, batchReceipt);
+      return result;
     }
 
     // action === 'resume'
@@ -1509,7 +1922,7 @@ export function createScopedTeam({
     const authorizeResume = () => {
       if (caller?.source !== 'managed-cli') return;
       if (!managedCallerId) throw permissionDenied();
-      authorizeManagedTool(store, { ...caller, callerAgentId: managedCallerId }, 'futureaide_team',
+      authorizeManagedTool(store, { ...caller, callerAgentId: managedCallerId }, 'fac_team',
         { action: 'resume', ...(selected ? { target: selected.record.agentId } : { target: trimmedTarget }), ...selection }, extra);
     };
     authorizeResume();
@@ -1630,7 +2043,7 @@ export function createScopedTeam({
     };
 
     const resumeMovedOn = () => Object.assign(new Error('This member changed while it was being resumed.'), { code: 'round-finished' });
-    const resetStoppedRecordForNextTurn = (previous, { newAccount = false } = {}) => {
+    const resetStoppedRecordForNextTurn = async (previous, { newAccount = false } = {}) => {
       const publicError = previous.task && publicResult(previous).error;
       const snapshot = previous.task && {
         ...previous.task,
@@ -1639,11 +2052,13 @@ export function createScopedTeam({
         coverage: treeCoverage(previous, previous.observation ?? {}),
         tree: publicTree(previous, previous.observation ?? {}),
       };
-      const archivedUsage = sumTwoUsages(previous.historicalUsage, previous.task?.usage);
+      const target = targetOf(previous);
+      const agy = target === 'agy-cli';
+      const archivedUsage = agy ? undefined : sumTwoUsages(previous.historicalUsage, previous.task?.usage);
+      const nativeUsage = agy && !newAccount ? (await observeOwn(previous).catch(() => undefined))?.agentUsage : undefined;
       const cleaned = {
         ...previous,
-        ...turnTimeoutFields(previous, {}, config),
-        modelPin: isHeadlessCli(targetOf(previous)) ? storedModelPin(previous) : previous.modelPin,
+        modelPin: isHeadlessCli(target) ? storedModelPin(previous) : previous.modelPin,
         state: 'idle',
         closed: false,
         error: undefined,
@@ -1651,7 +2066,8 @@ export function createScopedTeam({
         nextAttemptAt: undefined,
         retryAttempts: 0,
         task: undefined,
-        ...(archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
+        ...(agy ? { historicalUsage: undefined, usage: nativeUsage }
+          : archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
         updatedAt: now(),
         ...(newAccount ? { sessionId: uid('session-codex'), created: false, host: undefined,
           profileId: currentRoute?.profileId } : {}),
@@ -1721,7 +2137,7 @@ export function createScopedTeam({
           });
         }
         if (expected.workdirBinding) await checkWorkdirBinding(expected, owner);
-        const cleaned = resetStoppedRecordForNextTurn(expected, { newAccount: true });
+        const cleaned = await resetStoppedRecordForNextTurn(expected, { newAccount: true });
         await prepare(cleaned);
         if (store.get(cleaned.agentId)?.sessionId !== cleaned.sessionId || !store.stillCurrentTurn(cleaned)) throw resumeMovedOn();
         if (currentRoute?.profileId || currentRoute?.codexHome) {
@@ -1735,7 +2151,7 @@ export function createScopedTeam({
         return cleaned;
       });
       const addr = managedPath(freshRec);
-      const sent = await callSend({ name: addr, message: handoffPrompt, ...selection, ...timeoutSelection, ...(surface ? { surface } : {}) },
+      const sent = await callSend({ name: addr, message: handoffPrompt, ...selection, ...(surface ? { surface } : {}) },
         currentContract ? { ...extra, [expectedMemberTurn]: { record: freshRec, parentChain } } : extra);
       const wakeCmd = buildWakeCmd(owner, sent.taskKey);
       return {
@@ -1759,14 +2175,14 @@ export function createScopedTeam({
       if (terminalRound(fresh) || fresh.state === 'running' || fresh.state === 'reconnecting' || fresh.error) {
         authorizeResume();
         if (fresh.workdirBinding) await checkWorkdirBinding(fresh, owner);
-        fresh = resetStoppedRecordForNextTurn(fresh);
+        fresh = await resetStoppedRecordForNextTurn(fresh);
       }
       if (!fresh.created) await prepare(fresh);
       return fresh;
     });
     try {
       const addr = managedPath(record);
-      const sent = await callSend({ name: addr, message: continuationMessage, ...selection, ...timeoutSelection, ...(surface ? { surface } : {}) },
+      const sent = await callSend({ name: addr, message: continuationMessage, ...selection, ...(surface ? { surface } : {}) },
         currentContract ? { ...extra, [expectedMemberTurn]: { record, parentChain } } : extra);
       if (sent?.error && mismatchCodes.has(sent.error.code)) {
         return executeAccountHandoff(snapshotBeforeNative, record);

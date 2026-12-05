@@ -86,28 +86,18 @@ const repositoryOverrides = new Set([
   'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH',
 ]);
 const longPaths = windows ? ['-c', 'core.longpaths=true'] : [];
-export function git(cwd, args, { env = process.env, indexFile, objectDirectory, alternate, input, beforeRemove, ...options } = {}) {
+export function git(cwd, args, { env = process.env, indexFile, objectDirectory, alternate, input, ...options } = {}) {
   const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !repositoryOverrides.has(key.toUpperCase())));
   if (indexFile) childEnv.GIT_INDEX_FILE = indexFile;
   if (objectDirectory) childEnv.GIT_OBJECT_DIRECTORY = objectDirectory;
   if (alternate) childEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = alternate;
-  const start = () => {
-    const result = run('git', ['-C', cwd, ...longPaths, ...args],
-      { windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options, env: childEnv });
-    if (input !== undefined) {
-      result.child.stdin.on('error', () => {}); // Git's exit status carries the failure.
-      result.child.stdin.end(input);
-    }
-    return result;
-  };
-  // Git for Windows can unregister a tree while leaving a junction behind.
-  if (args[0] === 'worktree' && args[1] === 'remove' && args[2] === '--force') {
-    return assertPlainDiscardTree(path.resolve(cwd, args.at(-1))).then(async () => {
-      await beforeRemove?.();
-      return start();
-    });
+  const result = run('git', ['-C', cwd, ...longPaths, ...args],
+    { windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options, env: childEnv });
+  if (input !== undefined) {
+    result.child.stdin.on('error', () => {}); // Git's exit status carries the failure.
+    result.child.stdin.end(input);
   }
-  return start();
+  return result;
 }
 const gitValue = async (cwd, args) => (await git(cwd, args)).stdout.trim();
 export const gitRoot = async cwd => realpath(await gitValue(cwd, ['rev-parse', '--show-toplevel']));
@@ -125,21 +115,154 @@ const exists = filename => lstat(filename, { bigint: true }).catch(error => {
 const present = meta => [String(meta.dev), String(meta.ino)];
 const samePath = (a, b) => worktreePathKey(a) === worktreePathKey(b);
 const append = (root, relative) => path.join(root, ...relative.split('/'));
+const feedbackDatabase = /(?:^|\/)\.runtime\/feedback\/inbox\.sqlite(?:-wal|-shm)?$/i;
 
-async function assertPlainDiscardTree(tree) {
+export function assertUnprotectedPath(relative) {
+  if (feedbackDatabase.test(relative)) throw retained('The worktree contains a protected feedback database or sidecar.');
+}
+
+async function scanDiscardTree(tree, expectedId, fs, junctions, parents = []) {
   const linked = () => worktreeError('worktree-unverified', 'The worktree contains a link or reparse point. Remove the link itself, then retry discard.');
   if (!await plainDirectoryPath(tree, tree)) throw linked();
-  await withWorktreeFilesystem(async fs => {
-    const visit = async directory => {
-      const entries = await readdir(directory, { withFileTypes: true });
-      if (entries.some(entry => !entry.isDirectory() && !entry.isFile())) throw linked();
-      await fs.plain(entries.map(entry => path.join(directory, entry.name)));
-      for (const entry of entries) {
-        if (entry.isDirectory()) await visit(path.join(directory, entry.name));
+  const entries = [];
+  const visit = async (name, relative, ancestors) => {
+    assertUnprotectedPath(relative);
+    const meta = await exists(name);
+    if (!meta || meta.isSymbolicLink() || (!meta.isDirectory() && !meta.isFile())) throw linked();
+    const [volume, id] = present(meta);
+    if (volume !== expectedId[0] || meta.ino === 0n || (!relative && id !== expectedId[1])) {
+      throw retained('The discard path no longer has its verified file identity.');
+    }
+    await fs.plain([name]);
+    const directory = meta.isDirectory();
+    if (directory) {
+      const next = [...ancestors, name, volume, id];
+      for (const leaf of await readdir(name)) {
+        const child = path.join(name, leaf);
+        if (!junctions?.has(worktreePathKey(child))) await visit(child, relative ? relative + '/' + leaf : leaf, next);
       }
-    };
-    await fs.plain([tree]);
-    await visit(tree);
+    }
+    entries.push({ name, directory, volume, id, parents: ancestors });
+  };
+  await visit(tree, '', parents);
+  return entries;
+}
+
+export const withoutNodeModulesJunctions = junctions => junctions?.size
+  ? ['--', ...Array.from(junctions.values(), link => `:(top,exclude,literal,icase)${link.relative}`)] : [];
+
+async function dependencyJunctionCandidates(identity) {
+  if (!windows) return [];
+  const root = identity.worktreePath;
+  const manifests = await gitRecords(root, ['ls-files', '--stage', '-z', '--', ':(top,glob,icase)**/package.json']);
+  const directories = new Set(['']);
+  for (const entry of manifests) {
+    const match = /^100(?:644|755) [0-9a-f]+ 0\t([\s\S]+)\/package\.json$/i.exec(entry);
+    if (!match || match[1].split('/').some(part => part.toLowerCase() === 'node_modules')) continue;
+    try { verifyPath(match[1]); } catch { continue; }
+    directories.add(match[1]);
+  }
+  const candidates = [];
+  for (const directory of directories) {
+    const parent = directory ? append(root, directory) : root;
+    if (directory && !await plainDirectoryPath(root, parent)) continue;
+    const relative = directory ? `${directory}/node_modules` : 'node_modules';
+    const name = path.join(parent, 'node_modules');
+    const meta = await exists(name);
+    if (!meta?.isSymbolicLink()) continue;
+    const manifest = directory && path.join(parent, 'package.json');
+    if (manifest && !(await exists(manifest))?.isFile()) continue;
+    if ((await gitRecords(root, ['ls-files', '-z', '--', `:(top,literal,icase)${relative}`])).length) {
+      throw retained('The linked dependency path contains Git-tracked files.');
+    }
+    const [volume, id] = present(meta);
+    const parents = [root, ...identity.rootId];
+    let ancestor = root;
+    for (const part of directory.split('/').filter(Boolean)) {
+      ancestor = path.join(ancestor, part);
+      parents.push(ancestor, ...present(await lstat(ancestor, { bigint: true })));
+    }
+    candidates.push({ name, relative, volume, id, parents, manifest });
+  }
+  return candidates;
+}
+
+async function proveDependencyJunctions(candidates, fs) {
+  const junctions = new Map();
+  for (const candidate of candidates) {
+    if (candidate.manifest) await fs.plain([candidate.manifest]);
+    const target = await fs.reclaim('junction-probe', candidate);
+    junctions.set(worktreePathKey(candidate.name), { ...candidate, target });
+  }
+  return junctions;
+}
+
+export async function identifyNodeModulesJunctions(identity, fs) {
+  const candidates = await dependencyJunctionCandidates(identity);
+  if (!candidates.length) return new Map();
+  return fs ? proveDependencyJunctions(candidates, fs)
+    : withWorktreeFilesystem(helper => proveDependencyJunctions(candidates, helper));
+}
+
+export async function verifyNodeModulesJunctions(junctions, fs) {
+  for (const junction of junctions?.values() ?? []) await fs.reclaim('junction-probe', junction);
+}
+
+export async function dropNodeModulesJunctions(junctions, fs, recheck) {
+  await verifyNodeModulesJunctions(junctions, fs);
+  for (const junction of junctions.values()) {
+    await recheck();
+    await fs.reclaim('junction-drop', junction);
+    await recheck();
+    if (await exists(junction.name)) throw retained('The dependency junction was replaced during removal.');
+  }
+}
+
+export async function reclaimForcedWorktree(identity, verifyOriginal, recheck = () => {}) {
+  if (!windows) throw retained('Exclusive file reclamation is unavailable on this platform.');
+  const { root, worktreePath: original, rootId, adminId, registration: { admin, common, ids } } = identity;
+  const unlocked = async () => {
+    if (await exists(path.join(admin, 'locked'))) throw retained('The Git worktree is locked.');
+  };
+  await withWorktreeFilesystem(async fs => {
+    const junctions = await identifyNodeModulesJunctions(identity, fs);
+    await scanDiscardTree(original, rootId, fs, junctions);
+    const parent = path.dirname(admin);
+    const registrationParents = [common, ...ids[2], parent, ...present(await lstat(parent, { bigint: true }))];
+    const metadata = await scanDiscardTree(admin, adminId, fs, undefined, registrationParents);
+    await unlocked();
+    await dropNodeModulesJunctions(junctions, fs, verifyOriginal);
+    const lane = path.join(common, 'fa-discard-' + randomUUID());
+    await fs.private(lane);
+    const laneId = present(await lstat(lane, { bigint: true }));
+    const isolated = path.join(lane, 'tree');
+    await verifyOriginal();
+    await unlocked();
+    try {
+      // Claim the open original object without ever giving Git its pathname for removal.
+      await fs.reclaim('claim', { name: original, claim: isolated, directory: true, volume: rootId[0], id: rootId[1],
+        parents: [common, ...ids[2], lane, ...laneId] });
+      const files = await scanDiscardTree(isolated, rootId, fs, undefined, [common, ...ids[2], lane, ...laneId]);
+      const { bytes: dotGit } = await plainFile(path.join(isolated, '.git'), fs);
+      const pointer = /^gitdir: ([^\r\n]+)\r?\n$/.exec(decode.decode(dotGit));
+      const { bytes: backlink } = await plainFile(path.join(admin, 'gitdir'), fs);
+      const originalPointer = decode.decode(backlink).replace(/\r?\n$/, '');
+      const adminMeta = await exists(admin);
+      if (!pointer || !samePath(path.resolve(original, pointer[1]), admin)
+          || !originalPointer || /[\r\n]/.test(originalPointer) || !samePath(path.resolve(admin, originalPointer), path.join(original, '.git'))
+          || !adminMeta || digest(present(adminMeta)) !== digest(adminId) || !await registered(root, original)) {
+        throw retained('The isolated worktree no longer matches its original Git registration.');
+      }
+      for (const item of [...files, ...metadata]) {
+        await recheck(isolated);
+        await unlocked();
+        await fs.reclaim('drop', item);
+      }
+      await fs.reclaim('drop', { name: lane, directory: true, volume: laneId[0], id: laneId[1], parents: [common, ...ids[2]] });
+    } catch (error) {
+      error.recoveryPath = isolated;
+      throw error;
+    }
   });
 }
 
@@ -629,10 +752,20 @@ export async function createWorktree(cwd, leaf, baseSha, options = {}) {
       throw worktreeError('worktree-exists', 'The new worktree path is already occupied.');
     }
     options.signal?.throwIfAborted();
+    // Bind Git's add and any later rollback to a directory this call created.
+    await mkdir(worktreePath).catch(error => {
+      if (error.code === 'EEXIST') throw worktreeError('worktree-exists', 'The new worktree path is already occupied.');
+      throw error;
+    });
+    const createdId = present(await lstat(worktreePath, { bigint: true }));
     let worktreeRegistration;
     try {
       await git(anchor, ['worktree', 'add', '--no-checkout', '--detach', worktreePath, base], { timeout: 60000 });
-      worktreeRegistration = await checkoutInfo(worktreePath);
+      const registration = await checkoutInfo(worktreePath);
+      if (digest(registration.ids[0]) !== digest(createdId)) {
+        throw worktreeError('worktree-binding-changed', 'The newly created worktree directory changed during registration.');
+      }
+      worktreeRegistration = registration;
       options.signal?.throwIfAborted();
       await git(worktreePath, ['checkout', '--detach', '--force', base], { timeout: 60000 });
       if (await commitSha(worktreePath, 'HEAD') !== base) throw worktreeError('worktree-base-mismatch', 'The new worktree did not check out the requested base.');
@@ -643,8 +776,9 @@ export async function createWorktree(cwd, leaf, baseSha, options = {}) {
       return isolated;
     } catch (error) {
       if (worktreeRegistration && await registered(anchor, worktreePath)) {
-        await worktreeIdentity({ repoRoot: anchor, worktreePath, worktreeRegistration }, { requireIdentity: true });
-        await git(anchor, ['worktree', 'remove', '--force', worktreePath], { timeout: 10000 });
+        const record = { repoRoot: anchor, worktreePath, worktreeRegistration };
+        const verify = () => worktreeIdentity(record, { requireIdentity: true, expected: worktreeRegistration });
+        await reclaimForcedWorktree(await verify(), verify);
       }
       throw error;
     }
@@ -703,7 +837,7 @@ async function legacyWorktreeMatches(record, tree, locations) {
     .then(() => true, error => { if (error.code === 1) return false; throw error; });
 }
 
-export async function worktreeIdentity(record, { workspace, shared = () => false, requireIdentity = false, expected } = {}) {
+export async function worktreeIdentity(record, { workspace, shared = () => false, requireIdentity = false, expected, legacyAbsent = false } = {}) {
   const worktreePath = record.worktreePath && path.resolve(record.worktreePath);
   if (!worktreePath) throw worktreeError('worktree-unverified', 'The roster has no verified worktree path.');
   const anchor = record.repoRoot ?? record.rootWorkspace ?? workspace;
@@ -711,6 +845,11 @@ export async function worktreeIdentity(record, { workspace, shared = () => false
   // Older rows may anchor the managed directory under the original project subdirectory.
   const allowed = [...new Set([root, path.resolve(anchor)])]
     .find(base => childPath(path.join(base, '.work', 'worktrees'), worktreePath));
+  if (!allowed && legacyAbsent && !expected && !Object.hasOwn(record, 'worktreeRegistration') && !record.worktreeMerge
+      && !record.unmergedWorktree && !await registered(root, worktreePath) && !await shared(worktreePath)) {
+    const meta = await lstat(worktreePath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (!meta) return { root, worktreePath, missing: true };
+  }
   if (!allowed || await shared(worktreePath)) {
     throw worktreeError('worktree-unverified', 'The worktree is outside the managed directory or shares another roster reference.');
   }
@@ -737,7 +876,7 @@ export async function worktreeIdentity(record, { workspace, shared = () => false
   return { root, worktreePath, missing: false, rootId: locations.ids[0], adminId: locations.ids[1], registration: locations };
 }
 
-export async function inspectWorktree(record, options) {
+export async function inspectWorktree(record, options, fs) {
   if (!hasWorktreeEvidence(record)) return { state: 'clean' };
   try {
     const identity = await worktreeIdentity(record, options);
@@ -754,10 +893,14 @@ export async function inspectWorktree(record, options) {
     if (base.toLowerCase() !== record.worktreeBaseHead.toLowerCase()) return { ...identity, state: 'unknown' };
     const head = await commitSha(identity.worktreePath, 'HEAD');
     const root = identity.worktreePath;
-    const status = await gitRecords(root, ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'],
+    const junctions = await identifyNodeModulesJunctions(identity, fs);
+    const ignoreJunction = withoutNodeModulesJunctions(junctions);
+    const status = await gitRecords(root, ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', ...ignoreJunction],
       { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
     if (head !== base || status.length) return { ...identity, state: 'retained' };
-    const ignored = await gitRecords(root, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
+    const ignored = await gitRecords(root, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', ...ignoreJunction]);
+    const indexedFeedback = await gitRecords(root, ['ls-files', '-z', '--', ':(top,glob,icase)**/.runtime/feedback/inbox.sqlite*']);
+    if ([...ignored, ...indexedFeedback].some(name => feedbackDatabase.test(name))) return { ...identity, state: 'retained' };
     const allowed = new Map(record.worktreeArtifacts);
     for (const name of ignored) {
       const proof = allowed.get(name);
@@ -814,7 +957,6 @@ export async function workspaceEvidence(root, files, { gitRoot: indexRoot = root
 // handle to claim and delete the exact verified file, including across renames.
 const windowsReclaimer = String.raw`
 $ErrorActionPreference = 'Stop'
-[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -833,12 +975,26 @@ public static class WorktreeReclaimer {
     public uint Volume, SizeHigh, SizeLow, Links, IdHigh, IdLow;
   }
 
+  [StructLayout(LayoutKind.Sequential)]
+  struct SecurityAttributes {
+    public uint Length;
+    public IntPtr Descriptor;
+    [MarshalAs(UnmanagedType.Bool)] public bool InheritHandle;
+  }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateDirectoryW(string name, ref SecurityAttributes security);
+
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
     IntPtr security, uint disposition, uint flags, IntPtr template);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation info);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool DeviceIoControl(SafeFileHandle file, uint code, IntPtr input, uint inputSize,
+    byte[] output, uint outputSize, out uint returned, IntPtr overlapped);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, IntPtr data, uint size);
@@ -862,6 +1018,16 @@ public static class WorktreeReclaimer {
     if ((attributes & 0x400) != 0) throw new IOException("A pathname is a reparse point.");
   }
 
+  public static void CreatePrivateDirectory(string name, byte[] descriptor) {
+    GCHandle pinned = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+    try {
+      SecurityAttributes security = new SecurityAttributes();
+      security.Length = (uint)Marshal.SizeOf(typeof(SecurityAttributes));
+      security.Descriptor = pinned.AddrOfPinnedObject();
+      Require(CreateDirectoryW(Extended(name), ref security));
+    } finally { pinned.Free(); }
+  }
+
   public static void ProbeDirectory(string name, string volume, string id) {
     using (SafeFileHandle handle = CreateFileW(Extended(name), 0x80010080u,
       0, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
@@ -881,30 +1047,89 @@ public static class WorktreeReclaimer {
     return info;
   }
 
+  static SafeFileHandle[] PinDirectories(string[] parents) {
+    if (parents == null) return new SafeFileHandle[0];
+    SafeFileHandle[] roots = new SafeFileHandle[parents.Length / 3];
+    try {
+      for (int i = 0; i < roots.Length; ++i) {
+        roots[i] = CreateFileW(Extended(parents[i * 3]), 0x80u, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        Require(!roots[i].IsInvalid);
+        CheckIdentity(roots[i], true, parents[i * 3 + 1], parents[i * 3 + 2]);
+      }
+      return roots;
+    } catch {
+      ReleaseDirectories(roots);
+      throw;
+    }
+  }
+
+  static void ReleaseDirectories(SafeFileHandle[] roots) {
+    for (int i = roots.Length - 1; i >= 0; --i) if (roots[i] != null) roots[i].Dispose();
+  }
+
+  public static string Junction(string name, string volume, string id, string[] parents, string expected, bool drop) {
+    SafeFileHandle[] roots = PinDirectories(parents);
+    try {
+      using (SafeFileHandle link = CreateFileW(Extended(name), drop ? 0x10080u : 0x80u,
+        0, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+        Require(!link.IsInvalid);
+        FileInformation info;
+        Require(GetFileInformationByHandle(link, out info));
+        ulong index = ((ulong)info.IdHigh << 32) | info.IdLow;
+        if ((info.Attributes & 0x410) != 0x410 || info.Volume.ToString(CultureInfo.InvariantCulture) != volume
+            || index.ToString(CultureInfo.InvariantCulture) != id)
+          throw new IOException("The dependency junction has a different identity.");
+        byte[] data = new byte[16384];
+        uint size;
+        Require(DeviceIoControl(link, 0x900A8u, IntPtr.Zero, 0, data, (uint)data.Length, out size, IntPtr.Zero));
+        if (size < 16 || BitConverter.ToUInt32(data, 0) != 0xA0000003u)
+          throw new IOException("The dependency link is not a junction.");
+        int start = 16 + BitConverter.ToUInt16(data, 8);
+        int length = BitConverter.ToUInt16(data, 10);
+        if (start + length > size || length < 14) throw new IOException("Invalid junction target.");
+        string target = Encoding.Unicode.GetString(data, start, length);
+        if (!target.StartsWith(@"\??\", StringComparison.Ordinal) || !Char.IsLetter(target[4])
+            || target[5] != ':' || target[6] != '\\') throw new IOException("The junction does not point to a local directory path.");
+        if ((drop || !String.IsNullOrEmpty(expected)) && !String.Equals(target, expected, StringComparison.Ordinal))
+          throw new IOException("The dependency junction was retargeted.");
+        if (drop) Delete(link);
+        return target;
+      }
+    } finally {
+      ReleaseDirectories(roots);
+    }
+  }
+
   public static void Reclaim(string name, string claim, bool directory, string volume, string id,
-    string mtime, string digest, bool drop) {
+    string mtime, string digest, bool drop, string[] parents) {
     // DELETE | FILE_READ_ATTRIBUTES, plus GENERIC_READ for the byte check.
     // OPEN_EXISTING | OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
-    using (SafeFileHandle handle = CreateFileW(Extended(name), directory ? 0x10080u : 0x80010080u,
-      0, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
-      Require(!handle.IsInvalid);
-      FileInformation info = CheckIdentity(handle, directory, volume, id);
+    bool verifyBytes = !directory && !String.IsNullOrEmpty(digest);
+    SafeFileHandle[] roots = PinDirectories(parents);
+    try {
+      using (SafeFileHandle handle = CreateFileW(Extended(name), verifyBytes ? 0x80010080u : 0x10080u,
+        0, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+        Require(!handle.IsInvalid);
+        FileInformation info = CheckIdentity(handle, directory, volume, id);
 
-      if (directory) {
-        if (claim != null && claim.Length != 0) Rename(handle, claim);
-        if (drop) Delete(handle);
-      } else {
-        long stamp = ((long)info.Written.dwHighDateTime << 32) | (uint)info.Written.dwLowDateTime;
-        if (((stamp - 116444736000000000L) * 100).ToString(CultureInfo.InvariantCulture) != mtime)
-          throw new IOException("The claimed file has a different timestamp.");
-        using (FileStream stream = new FileStream(handle, FileAccess.Read))
-        using (SHA256 sha = SHA256.Create()) {
-          string actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
-          if (actual != digest) throw new IOException("The claimed file has different bytes.");
+        if (verifyBytes) {
+          long stamp = ((long)info.Written.dwHighDateTime << 32) | (uint)info.Written.dwLowDateTime;
+          if (((stamp - 116444736000000000L) * 100).ToString(CultureInfo.InvariantCulture) != mtime)
+            throw new IOException("The claimed file has a different timestamp.");
+          using (FileStream stream = new FileStream(handle, FileAccess.Read))
+          using (SHA256 sha = SHA256.Create()) {
+            string actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+            if (actual != digest) throw new IOException("The claimed file has different bytes.");
+            if (claim != null && claim.Length != 0) Rename(handle, claim);
+            if (drop) Delete(handle);
+          }
+        } else {
           if (claim != null && claim.Length != 0) Rename(handle, claim);
           if (drop) Delete(handle);
         }
       }
+    } finally {
+      ReleaseDirectories(roots);
     }
   }
 
@@ -964,14 +1189,17 @@ function Assert-Private([string]$name, $sealed) {
 while ($null -ne ($line = [Console]::ReadLine())) {
   try {
     $request = ConvertFrom-Json -InputObject $line
+    $value = $null
     switch ($request.action) {
       'plain' { Assert-Plain $request.names }
       'create' {
-        $null = [IO.Directory]::CreateDirectory($request.name, (Get-PrivateAcl $false))
+        [WorktreeReclaimer]::CreatePrivateDirectory($request.name, (Get-PrivateAcl $false).GetSecurityDescriptorBinaryForm())
         Assert-Private $request.name $false
       }
       'private' { Assert-Private $request.name $request.sealed }
       'probe' { [WorktreeReclaimer]::ProbeDirectory($request.name, $request.volume, $request.id) }
+      'junction-probe' { $value = [WorktreeReclaimer]::Junction($request.name, $request.volume, $request.id, $request.parents, $request.target, $false) }
+      'junction-drop' { $null = [WorktreeReclaimer]::Junction($request.name, $request.volume, $request.id, $request.parents, $request.target, $true) }
       'seal' {
         Assert-Private $request.name $false
         [IO.Directory]::SetAccessControl($request.name, (Get-PrivateAcl $true))
@@ -979,15 +1207,16 @@ while ($null -ne ($line = [Console]::ReadLine())) {
       }
       'drop' {
         [WorktreeReclaimer]::Reclaim($request.name, $request.claim, $request.directory, $request.volume,
-          $request.id, $request.mtime, $request.digest, $true)
+          $request.id, $request.mtime, $request.digest, $true, $request.parents)
       }
       'claim' {
         [WorktreeReclaimer]::Reclaim($request.name, $request.claim, $request.directory, $request.volume,
-          $request.id, $request.mtime, $request.digest, $false)
+          $request.id, $request.mtime, $request.digest, $false, $request.parents)
       }
       default { throw 'Unknown reclamation operation.' }
     }
-    [Console]::WriteLine('{"ok":true}')
+    if ($null -eq $value) { [Console]::WriteLine('{"ok":true}') }
+    else { [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;value=$value} -Compress)) }
   } catch {
     $reply = @{ ok = $false; code = $_.Exception.GetBaseException().HResult }
     [Console]::WriteLine((ConvertTo-Json -InputObject $reply -Compress))
@@ -1003,7 +1232,9 @@ export async function withWorktreeFilesystem(fn) {
       reclaim: () => { throw worktreeError('worktree-retained', 'Exclusive file reclamation is unavailable on this platform.'); },
     });
   }
-  const command = Buffer.from(windowsReclaimer, 'utf16le').toString('base64');
+  const bootstrap = '[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
+    + '& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine()))))';
+  const command = Buffer.from(bootstrap, 'utf16le').toString('base64');
   const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', command],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const replies = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -1013,6 +1244,7 @@ export async function withWorktreeFilesystem(fn) {
     child.once('error', resolve);
   });
   child.stdin.on('error', () => {}); // A failed helper supplies no reply.
+  child.stdin.write(Buffer.from(windowsReclaimer, 'utf8').toString('base64') + '\n');
   const request = async args => {
     child.stdin.write(JSON.stringify(args) + '\n');
     const { value } = await lines.next();
@@ -1021,6 +1253,7 @@ export async function withWorktreeFilesystem(fn) {
       throw worktreeError('worktree-retained', 'The filesystem could not prove exclusive, plain access for this operation.',
         { operation: args.action, nativeCode: reply?.code });
     }
+    return reply.value;
   };
   try {
     return await fn({

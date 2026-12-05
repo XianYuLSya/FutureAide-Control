@@ -26,12 +26,13 @@ const isAnswer = message => Boolean(message) && typeof message === 'object'
  * @param {object} options
  * @param {{send: Function}} options.transport Server transport, connected or about to be.
  * @param {Function} [options.close] Releases the server or bridge; awaited before exit.
+ * @param {() => boolean | Promise<boolean>} [options.enabled] Reads the setting on close.
  * @param {number} [options.graceMs] Longest wait for answers already received. The
  *   plugin's own DSH probes answer within a few seconds even when the host is
  *   unreachable, so this bounds a dead handler rather than a slow one; it is not a
  *   fixed delay, and the wait ends as soon as the last answer is written.
  */
-export function exitWhenInputCloses({ transport, close = async () => {}, graceMs = 10000 } = {}) {
+export function exitWhenInputCloses({ transport, close = async () => {}, graceMs = 10000, enabled } = {}) {
   const unanswered = new Set();
   let writing = 0;
   let closed = false;
@@ -100,13 +101,22 @@ export function exitWhenInputCloses({ transport, close = async () => {}, graceMs
     process.exit(0);
   };
 
-  const onInputClosed = () => { void shutdown(); };
+  let enabledOnClose;
+  const shouldExit = () => enabledOnClose ??= enabled?.() ?? true;
+  const onInputClosed = () => {
+    if (!enabled) { void shutdown(); return; }
+    void Promise.resolve(shouldExit()).then(active => { if (active) return shutdown(); });
+  };
   process.stdin.on('end', onInputClosed);
   process.stdin.on('close', onInputClosed);
   // A host that dies without closing the pipe surfaces as a failed write instead.
   process.stdout.on('error', error => {
-    if (error?.code === 'EPIPE') void shutdown({ wait: false });
-    else throw error;
+    if (error?.code !== 'EPIPE') throw error;
+    if (!enabled) { void shutdown({ wait: false }); return; }
+    void Promise.resolve(shouldExit()).then(active => {
+      if (active) return shutdown({ wait: false });
+      throw error;
+    });
   });
 }
 // Event waits belong to the input connection even when idle-process cleanup is off.

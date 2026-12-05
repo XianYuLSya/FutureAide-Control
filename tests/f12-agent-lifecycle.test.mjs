@@ -192,13 +192,13 @@ test('H01 explicit answers gate ordinary sends, a reused run and a durable board
   }
   const board = f.delivered.filter(entry => entry.kind === 'board');
   assert.equal(board.length, 1);
-  assert.match(board[0].message, /\bfutureaide_board\b/);
+  assert.match(board[0].message, /\bfac_board\b/);
   assert.doesNotMatch(board[0].message, /futureaide_board_post|report_parent/);
 });
 
 test('H03 every descendant pointer protects the tree, including a closed foreign-owner grandchild', async t => {
   const f = await fixture(t);
-  const parent = await f.run('parent', { role: '团队长' });
+  const parent = await f.run('parent', { role: '\u56e2\u961f\u957f' });
   const child = await f.run('child', {}, f.caller(parent));
   const grandchild = await f.run('grandchild', { worktree: true }, f.boss('f12-foreign-row'));
   // Reproduce an adopted older row whose owner is separate from its current branch.
@@ -306,15 +306,16 @@ test('H07 actual role rows govern dispatch and slash aliases resolve before name
   const member = await f.run('team-lead1', { lifetime: 'persistent', timeout: 'medium' });
   assert.equal(member.name, 'team-lead1');
   assert.equal(member.lifetime, 'persistent');
-  assert.equal(member.turnTimeoutMs, 120 * 60_000);
+  assert.equal(Object.hasOwn(member, 'turnTimeoutMs'), false);
+  assert.equal(Object.hasOwn(f.get(member.name).task, 'turnTimeoutMs'), false);
   assert.equal(member.role, undefined);
   assert.equal((await loadConfig(path.join(f.dir, 'config.json'))).teamConfigPath, undefined);
 });
 
 test('H08 managed callers are confined to their descendants and Git locks span processes', async t => {
   const f = await fixture(t);
-  const a = await f.run('lead-a', { role: '团队长' });
-  const b = await f.run('lead-b', { role: '团队长' });
+  const a = await f.run('lead-a', { role: '\u56e2\u961f\u957f' });
+  const b = await f.run('lead-b', { role: '\u56e2\u961f\u957f' });
   const x = await f.run('child-a', { worktree: true }, f.caller(a));
   const y = await f.run('child-b', { worktree: true }, f.caller(b));
   assert.deepEqual((await f.service.list(f.caller(a), { scope: 'all' })).items.map(item => item.name), [x.name]);
@@ -423,8 +424,8 @@ test('H10 explicit commit and canonical monorepo cwd survive a moving caller HEA
 
 test('H11 urgent dispatch fences the old request, preserves questions and preflights every mention', async t => {
   const f = await fixture(t);
-  const lead = await f.run('lead', { role: '团队长' });
-  const sibling = await f.run('sibling', { role: '团队长' });
+  const lead = await f.run('lead', { role: '\u56e2\u961f\u957f' });
+  const sibling = await f.run('sibling', { role: '\u56e2\u961f\u957f' });
   const foreign = await f.run('foreign', {}, f.caller(sibling));
   for (const [index, target] of targets.entries()) {
     const name = 'worker-' + index;

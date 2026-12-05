@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawnSync, execFileSync, fork } from 'node:child_process';
+import { execFile, spawnSync, execFileSync, fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { DEFAULT_TARGET, normalizeTarget, resolveBackend, targetOf, TARGETS } from '../src/agent-backend.mjs';
@@ -26,7 +27,8 @@ import { runMonitorHandover } from '../src/monitor-handover.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { ensureSharedMonitor, monitorHandoverBinding, monitorProcess, processAlive, recordMonitorPid } from '../src/shared-monitor.mjs';
 import { git, plainDirectoryPath } from '../src/worktree-guard.mjs';
-import { installCliShims, installPlugin } from '../scripts/install-plugin.mjs';
+import { PARENT_TOOLS, PUBLIC_TOOLS } from '../src/tool-contract.mjs';
+import { installCliShims, installPlugin, runClaudeCommand } from '../scripts/install-plugin.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const repoRoot = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', windowsHide: true }).trim();
@@ -43,7 +45,7 @@ const retiredTests = ['test/assembly/dsh.mjs', 'test/claude-dsh-assembly.test.mj
   ...'agent-callback agent-project agents-peer-suppress agents connect control desktop discovery dispatch dsh-compat dsh-default-model-only dsh-plugin history managed-dispatch managed-host managed-tree peer-lifecycle-mcp peers-mcp peers-worker peers session-capabilities watch-worker'.split(' ')
     .map(name => 'tests/' + name + '.test.mjs')];
 const retiredAssets = 'dsh-plugin/index.mjs dsh-plugin/package.json dsh-plugin/cordis.patch.yml scripts/connect-desktop.ps1 scripts/dsh-runtime-smoke.mjs scripts/host-runtime-smoke.mjs tools/temporary/prepare-validation.mjs'.split(' ');
-const sensitive = /^(?:FUTUREAIDE_|DSH_|WORK_WORKFLOW_|ANTIGRAVITY_|AGY_|CLAUDE_|CODEX_|GIT_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|FASWITCH_|MCP_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$|NODE_OPTIONS$)/i;
+const sensitive = /^(?:FUTUREAIDE_|DSH_|WORK_WORKFLOW_|ANTIGRAVITY_|AGY_|CLAUDE_|CODEX_|GIT_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|MCP_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$|NODE_OPTIONS$)/i;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const exists = async file => stat(file).then(() => true, error => {
   if (error.code === 'ENOENT') return false;
@@ -227,7 +229,7 @@ test('D02 legacy config values are inert in the three actual registrations and m
   });
   f.cleanup(() => listening.close());
   const legacy = { target: 'dsh', dshDataRoot: blocked, hostBridgeFile: blocked, managedStateDirectory: { old: true },
-    dshDefaultModelOnly: 'old', reportPort: listening.port, agentAutoCleanup: false, autoWakeFaswitch: false, teamBoard: true,
+    dshDefaultModelOnly: 'old', reportPort: listening.port, agentAutoCleanup: false, teamBoard: true,
     cliRoutes: { 'codex-cli': { proxy: 'direct' } },
     disabledTargets: ['dsh', 'old', null, ' CODEX-CLI ', 'codex-cli'], unknown: { deep: [1, false] } };
   const raw = JSON.stringify(legacy, null, 2) + '\n';
@@ -256,7 +258,7 @@ test('D02 legacy config values are inert in the three actual registrations and m
     if (script === 'antigravity-caller-bootstrap') args.push('--no-cold-start', '--token-file', f.desktopToken);
     const client = await stdio(f, process.execPath, args, { FUTUREAIDE_CONFIG: f.configFile, FUTUREAIDE_REPORT_PORT: String(listening.port),
       ANTIGRAVITY_CONVERSATION_ID: 'd1-config-owner', ANTIGRAVITY_WORKSPACE: f.workspace });
-    assert.ok((await tools(client)).some(name => name === 'futureaide_status'), script);
+    assert.ok((await tools(client)).some(name => name === 'fac_status'), script);
   }
   assert.equal(await readFile(f.configFile, 'utf8'), raw);
   await updateCliRoutes(config, { targets: ['claude-cli'], value: 'direct' });
@@ -330,7 +332,7 @@ test('D05 the frozen retirement list removes exactly 15 sources, 25 dedicated te
     assert.ok(gone.every(file => frozenPaths.split(/\r?\n/).includes(prefix ? prefix + '/' + file : file)));
   }
   const spec = await json(path.join(root, 'package.json'));
-  assert.equal(spec.version, '2.7.1');
+  assert.equal(spec.version, '3.0.0');
   assert.ok(spec.files.every(item => !item.includes('dsh-plugin')));
   assert.ok((await readFile(path.join(root, 'src/scoped-agents.mjs'), 'utf8')).split('\n').length <= 1400);
   if (orphanPublicBaselineMissing) t.skip(ORPHAN_BASELINE_SKIP);
@@ -362,7 +364,7 @@ test('D07 the launcher reads an isolated user configuration without touching wor
   const original = [sha(await readFile(workflow)), sha(await readFile(roles))];
   const config = await loadConfig(f.configFile);
   assert.equal(config.teamConfigPath, undefined);
-  assert.equal(config.timeoutTiers.low, 45);
+  assert.equal(config.timeoutTiers, undefined);
   const result = run(f, 'src/cli.mjs', ['profiles', '--config', f.configFile]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).defaultProfile.workspace, f.workspace);
@@ -377,10 +379,14 @@ async function packageFixture(f) {
     await cp(path.join(root, folder), path.join(sourceRoot, folder), { recursive: true });
   }
   await cp(path.join(root, 'package.json'), path.join(sourceRoot, 'package.json'));
+  await cp(path.join(root, 'install.ps1'), path.join(sourceRoot, 'install.ps1'));
   await cp(path.join(root, 'src'), path.join(sourceRoot, 'src'), { recursive: true });
   await mkdir(path.join(sourceRoot, 'scripts'));
   await cp(path.join(root, 'scripts', 'install-plugin.mjs'), path.join(sourceRoot, 'scripts', 'install-plugin.mjs'));
-  await symlink(path.join(root, 'node_modules'), path.join(sourceRoot, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  const deps = path.join(sourceRoot, 'node_modules');
+  const windows = process.platform === 'win32';
+  await symlink(path.join(root, 'node_modules'), deps, windows ? 'junction' : 'dir');
+  f.cleanup(() => windows ? rmdir(deps) : unlink(deps));
   const probe = path.join(sourceRoot, 'src', 'cli.mjs');
   await writeFile(probe, "console.log(JSON.stringify({ executable:process.execPath, config:process.env.FUTUREAIDE_CONFIG, argv:process.argv.slice(2), warnings:process.execArgv.includes('--no-warnings') })); process.exitCode=Number(process.argv.at(-1))||0;");
   return sourceRoot;
@@ -396,15 +402,67 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   await mkdir(codexHome);
   await writeFile(path.join(codexHome, 'config.toml'), codexConfig);
   const calls = [];
-  const runClaude = async (_cli, args) => { calls.push(args); return { newVersion: '2.7.1' }; };
+  const fakeClaude = path.join(f.home, 'fake-claude.mjs');
+  const fakeClaudeRegistration = path.join(f.home, 'claude-user-plugin.json');
+  await writeFile(fakeClaudeRegistration, 'futureaide-control@futureaide');
+  await writeFile(fakeClaude, `
+    import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+    const [group, operation, id] = process.argv.slice(2);
+    if (group !== 'plugin' || !['marketplace', 'update', 'uninstall', 'install', 'list'].includes(operation)) process.exit(2);
+    const registration = ${JSON.stringify(fakeClaudeRegistration)};
+    if (operation === 'update' && !existsSync(registration)) {
+      console.log(JSON.stringify({ outcome: 'failed', failureCode: 'not_installed' }));
+      process.exit(1);
+    }
+    if (operation === 'install') writeFileSync(registration, id);
+    if (operation === 'uninstall') unlinkSync(registration);
+    const receipt = operation === 'list' ? [{ id: readFileSync(registration, 'utf8'), scope: 'user', version: '3.0.0' }]
+      : { outcome: 'ok', ...(operation === 'update' ? { newVersion: '3.0.0' } : {}) };
+    console.log(JSON.stringify(receipt));
+  `);
+  const execute = promisify(execFile);
+  const runClaude = (cli, args) => runClaudeCommand(cli, args, {
+    exec: (executable, argv, options) => {
+      calls.push(argv);
+      return execute(process.execPath, [executable, ...argv], { ...options, env: f.env, timeout: 5000 });
+    },
+  });
   const install = () => installPlugin({ sourceRoot, codexHome, configFile: f.configFile, antigravityPluginDir, binDir,
-    claudeCli: { command: 'offline-fixture' }, runClaude });
+    claudeCli: fakeClaude, runClaude });
   const installed = await install();
   assert.ok(installed.codex.registered && installed.claude.registered && installed.antigravity.registered && installed.shims.registered);
-  assert.equal(installed.claude.version, '2.7.1');
-  assert.equal(installed.antigravity.version, '2.7.1');
+  assert.equal(installed.claude.version, '3.0.0');
+  assert.equal(installed.antigravity.version, '3.0.0');
+  const launcherNames = ['fac', 'fac-wait', 'futureaide', 'futureaide-wait'];
+  const windows = process.platform === 'win32';
+  const launcherFiles = [...launcherNames, ...(windows ? launcherNames.map(name => name + '.cmd') : [])].sort();
+  assert.deepEqual(installed.shims.files.map(file => path.basename(file)).sort(), launcherFiles);
+  const claudePluginRoot = path.join(installed.claude.marketplaceRoot, 'plugins', 'futureaide-control');
+  for (const [plugin, manifest, entry, script] of [
+    [installed.codex.cacheRoot, '.mcp.json', 'futureaide', 'mcp-server.mjs'],
+    [claudePluginRoot, '.mcp.json', 'futureaide-report', 'claude-report-bootstrap.mjs'],
+    [antigravityPluginDir, 'mcp_config.json', 'futureaide', 'antigravity-caller-bootstrap.mjs'],
+  ]) {
+    const { mcpServers } = await json(path.join(plugin, manifest));
+    const binding = mcpServers[entry];
+    assert.equal(binding.command, process.execPath);
+    assert.equal(binding.args[0], path.join(sourceRoot, 'src', script));
+    assert.equal(binding.env.FUTUREAIDE_CONFIG, f.configFile);
+    if (plugin === antigravityPluginDir) assert.deepEqual(binding.tools,
+      Object.fromEntries([...PUBLIC_TOOLS, ...PARENT_TOOLS].map(name => [name, { eager: true }])));
+    for (const doc of ['SKILL.md', 'REFERENCE.md']) {
+      const relative = path.join('skills', 'futureaide-control', doc);
+      assert.deepEqual(await readFile(path.join(plugin, relative)), await readFile(path.join(sourceRoot, relative)));
+    }
+  }
+  const oldLaunchers = installed.shims.files.filter(file => path.basename(file).startsWith('futureaide'));
+  for (const file of oldLaunchers) await writeFile(file, 'previous version launcher\n');
   await writeFile(f.configFile, JSON.stringify({ reportPort: 0, agentAutoCleanup: false, idleSessionCleanup: false }));
-  await install();
+  assert.deepEqual((await install()).shims.files, installed.shims.files);
+  for (const file of oldLaunchers) {
+    const current = path.join(binDir, path.basename(file).replace(/^futureaide/, 'fac'));
+    assert.deepEqual(await readFile(file), await readFile(current));
+  }
   assert.ok(calls.every(args => args[1] !== 'install'));
   assert.match(await readFile(path.join(codexHome, 'config.toml'), 'utf8'), /enabled = false[\s\S]*kept = true/);
   const otherConfig = path.join(f.home, 'alternate \u00E9.json');
@@ -412,12 +470,16 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   const nodeExe = path.join(f.home, path.basename(process.execPath));
   await cp(process.execPath, nodeExe);
   const bindings = await installCliShims({ sourceRoot, configFile: f.configFile, binDir, nodeExecutable: nodeExe });
-  if (process.platform === 'win32') {
-    for (const [file, expectedConfig, actualArgs] of [['futureaide.cmd', f.configFile, args], ['futureaide-wait.cmd', otherConfig, ['wait', ...args]]]) {
+  if (windows) {
+    for (const name of launcherNames) {
+      const isWait = name.endsWith('-wait');
+      const file = name + '.cmd';
+      const expectedConfig = isWait ? otherConfig : f.configFile;
+      const actualArgs = isWait ? ['wait', ...args] : args;
       const shim = path.join(binDir, file);
       assert.ok(bindings.files.includes(shim));
       const cmdline = '"' + [shim, ...args].map(arg => '"' + arg + '"').join(' ') + '"';
-      const env = { ...f.env, ...(file.includes('-wait') ? { FUTUREAIDE_CONFIG: otherConfig } : {}) };
+      const env = { ...f.env, ...(isWait ? { FUTUREAIDE_CONFIG: otherConfig } : {}) };
       const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', cmdline],
         { env, windowsVerbatimArguments: true, encoding: 'utf8', timeout: 15000, windowsHide: true });
       assert.equal(result.stderr, '');
@@ -442,7 +504,7 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   assert.equal(result.stderr, '');
   assert.equal(result.status, 19, result.stdout);
   assert.deepEqual(JSON.parse(result.stdout), { executable: nodeExe, config: f.configFile, argv: ['wait', ...args], warnings: true });
-  if (process.platform === 'win32') {
+  if (windows) {
     await cp(path.join(root, 'src', 'cli.mjs'), path.join(sourceRoot, 'src', 'cli.mjs'));
     const wait = path.join(binDir, 'futureaide-wait.cmd');
     const actualWait = (conv, taskKey) => spawnSync(process.env.ComSpec ?? 'cmd.exe',
@@ -469,10 +531,61 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
     assert.equal(payload.done, true, accepted.stdout);
     assert.equal(payload.results[0].message, 'real wait receipt');
   }
-  const retired = run(f, path.join(sourceRoot, 'scripts', 'install-plugin.mjs'), ['--skip-host', '--dsh-home', path.join(f.home, 'forbidden'),
-    '--skip-claude', '--skip-antigravity', '--skip-shims', '--config', f.configFile, '--codex-home', codexHome]);
+  const installer = path.join(sourceRoot, 'scripts', 'install-plugin.mjs');
+  const installerArgs = ['--skip-claude', '--skip-antigravity', '--skip-shims', '--config', f.configFile, '--codex-home', codexHome];
+  const retired = run(f, installer, ['--skip-host', '--dsh-home', path.join(f.home, 'forbidden'), ...installerArgs]);
   assert.equal(retired.status, 0, retired.stderr);
+  const current = run(f, installer, installerArgs);
+  assert.deepEqual([retired.status, retired.stdout, retired.stderr], [current.status, current.stdout, current.stderr]);
   assert.equal(await exists(path.join(f.home, 'forbidden')), false);
+  if (windows) {
+    const powershell = path.join(f.env.SystemRoot ?? f.env.SYSTEMROOT, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const setup = extra => spawnSync(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(sourceRoot, 'install.ps1'), '-SkipClaude', '-SkipAntigravity', '-Config', f.configFile,
+      '-CodexHome', codexHome, ...extra],
+    { cwd: f.workspace, env: f.env, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    const result = setup(['-SkipHost', '-DshHome', path.join(f.home, 'forbidden')]);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).installed, true);
+    const receipt = setup([]);
+    assert.ifError(receipt.error);
+    const withoutPid = stderr => stderr.replace(/^\(node:\d+\) /gm, '');
+    assert.deepEqual([result.status, result.stdout, withoutPid(result.stderr)],
+      [receipt.status, receipt.stdout, withoutPid(receipt.stderr)]);
+    assert.equal(await exists(path.join(f.home, 'forbidden')), false);
+  }
+
+  const configBeforeRemoval = await readFile(f.configFile);
+  const codexConfigFile = path.join(codexHome, 'config.toml');
+  const unrelatedConfig = '[unrelated]\nkept = true\n';
+  const codexContents = await readFile(codexConfigFile, 'utf8');
+  await writeFile(codexConfigFile, codexContents
+    .replace(/^\[plugins\."futureaide-control@futureaide-control"\]\r?\n[^[]*/m, '')
+    .replace(/^\["marketplaces"\."futureaide-control"\]\r?\n[^[]*/m, '').trimEnd() + '\n');
+  await rm(installed.codex.cacheRoot, { recursive: true });
+  assert.equal(await readFile(fakeClaudeRegistration, 'utf8'), installed.claude.pluginId);
+  await runClaude(fakeClaude, ['plugin', 'uninstall', installed.claude.pluginId, '--scope', 'user', '--json']);
+  await rm(antigravityPluginDir, { recursive: true });
+  const unrelatedLauncher = path.join(binDir, 'other-tool');
+  await writeFile(unrelatedLauncher, 'keep');
+  for (const file of bindings.files) await unlink(file);
+  assert.equal(await readFile(codexConfigFile, 'utf8'), unrelatedConfig);
+  assert.equal(await exists(installed.codex.cacheRoot), false);
+  assert.equal(await exists(fakeClaudeRegistration), false);
+  assert.equal(await exists(antigravityPluginDir), false);
+  assert.deepEqual(readdirSync(binDir), ['other-tool']);
+  assert.deepEqual(await readFile(f.configFile), configBeforeRemoval);
+  if (windows) assert.equal(await exists(f.roster), true);
+
+  const callsBeforeReinstall = calls.length;
+  const reinstalled = await install();
+  assert.ok(reinstalled.codex.registered && reinstalled.claude.registered && reinstalled.antigravity.registered);
+  assert.deepEqual(calls.slice(callsBeforeReinstall).map(args => args[1]), ['marketplace', 'update', 'install', 'list']);
+  assert.deepEqual(readdirSync(binDir).sort(), [...launcherFiles, 'other-tool'].sort());
+  assert.match(await readFile(codexConfigFile, 'utf8'), /kept = true[\s\S]*enabled = true/);
+  assert.deepEqual(await readFile(f.configFile), configBeforeRemoval);
+  if (windows) assert.equal(await exists(f.roster), true);
 });
 
 async function predecessorListener(f) {

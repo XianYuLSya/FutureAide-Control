@@ -144,9 +144,9 @@ async function fixture(t, { delayFirstCapture = false } = {}) {
       'x-antigravity-workspace-b64': Buffer.from(realScope).toString('base64') };
     const response = await fetch(server.url, { method: 'POST', signal: AbortSignal.timeout(60000),
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...identity,
-        'x-futureaide-surface': 'v2.5', authorization: 'Bearer ' + await token(actor ? tokenFile : desktopTokenFile) },
+        'x-futureaide-surface': 'fac-v3', 'x-futureaide-contract': '2.6', authorization: 'Bearer ' + await token(actor ? tokenFile : desktopTokenFile) },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name: 'futureaide_' + name, arguments: args } }) });
+        params: { name: 'fac_' + name, arguments: args } }) });
     const json = await response.json();
     return json.result ? unpack(json.result) : { error: json.error };
   };
@@ -155,7 +155,7 @@ async function fixture(t, { delayFirstCapture = false } = {}) {
       requestId: activeManagedRequestId(actor.task), target: actor.target, port: new URL(server.url).port,
       token: await token(tokenFile), env: { FUTUREAIDE_MANAGED_CLI: '1' } });
     bridges.push(callback);
-    return async (name, args) => unpack(await callback.callTool('futureaide_' + name, args));
+    return async (name, args) => unpack(await callback.callTool('fac_' + name, args));
   };
   const poll = async name => {
     const { agentId } = store.named(ownerId, name);
@@ -443,7 +443,7 @@ test('forwarding checks the published field at its requested location on the cur
     { name: 'futureaide_board' }, publicTool('futureaide_run', '', run), publicTool('futureaide_team', '', team),
   ];
   const previous = listing(legacyRunSchema, legacyTeamSchema);
-  const current = listing(runSchema, teamSchema);
+  const current = listing(runSchema, teamSchema).map(tool => ({ ...tool, _meta: { 'futureaide/unlimited': true } }));
   const cases = [
     ['futureaide_run', { name: 'worker', message: 'task', workdir: 'src' }],
     ['futureaide_run', { tasks: [{ name: 'worker', message: 'task', workdir: 'src' }] }],
@@ -452,8 +452,8 @@ test('forwarding checks the published field at its requested location on the cur
   ];
   for (const [name, args] of cases) {
     assert.throws(() => forwardCall(name, args, previous), { code: 'surface-upgrade-required' });
-    assert.deepEqual(forwardCall(name, args, current), { name, arguments: args });
+    assert.deepEqual(forwardCall(name.replace(/^futureaide_/, 'fac_'), args, current), { name, arguments: args });
   }
-  assert.deepEqual(forwardCall('futureaide_run', { name: 'worker', message: 'task' }, previous),
-    { name: 'futureaide_run', arguments: { name: 'worker', message: 'task' } });
+  assert.throws(() => forwardCall('fac_run', { name: 'worker', message: 'task' }, previous),
+    { code: 'surface-upgrade-required' });
 });

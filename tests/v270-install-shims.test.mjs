@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,8 +8,9 @@ import { installCliShims } from '../scripts/install-plugin.mjs';
 
 const windows = process.platform === 'win32';
 
-test('S01 installed launchers forward the same arguments and status from Node in shell and native Windows', async () => {
+test('S01 installed launchers forward the same arguments and status from Node in shell and native Windows', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'fa-shims-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const home = path.join(root, 'home');
   const sourceRoot = path.join(root, "runtime Ci \u4e2d 'quote %kept%");
   const binDir = path.join(home, 'bin \u4e2d');
@@ -26,7 +27,7 @@ test('S01 installed launchers forward the same arguments and status from Node in
   ].join('\n'));
 
   const installed = await installCliShims({ sourceRoot, binDir, configFile, nodeExecutable });
-  const names = ['futureaide', 'futureaide-wait'];
+  const names = ['fac', 'fac-wait', 'futureaide', 'futureaide-wait'];
   const expectedFiles = [...names, ...(windows ? names.map(name => name + '.cmd') : [])].sort();
   assert.deepEqual(installed.files.map(file => path.basename(file)).sort(), expectedFiles);
   const vars = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -36,6 +37,7 @@ test('S01 installed launchers forward the same arguments and status from Node in
     HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home,
     TEMP: root, TMP: root, TMPDIR: root, CODEX_HOME: path.join(home, '.codex'),
     CLAUDE_CONFIG_DIR: path.join(home, '.claude'), GEMINI_CLI_HOME: home, AGY_HOME: path.join(home, '.agy'),
+    FUTUREAIDE_TEST_ADMISSION_BASE: root,
   };
   const args = ['--names', 'one/\u4e2d\u6587 with space', '/slash-prefix', "one'quote", 'two"quotes', '', 'folder\\', '19'];
   let shell = 'sh';
@@ -45,7 +47,7 @@ test('S01 installed launchers forward the same arguments and status from Node in
     shell = path.resolve(path.dirname(where.stdout.split(/\r?\n/)[0]), '..', 'bin', 'bash.exe');
   }
   for (const name of names) {
-    const prefix = name === 'futureaide' ? [] : ['wait'];
+    const prefix = name.endsWith('-wait') ? ['wait'] : [];
     const expectedConfig = prefix.length ? customConfig : configFile;
     const runEnv = { ...env, ...(prefix.length ? { FUTUREAIDE_CONFIG: customConfig } : {}) };
     const options = { env: runEnv, cwd: root, encoding: 'utf8', timeout: 15000, windowsHide: true };

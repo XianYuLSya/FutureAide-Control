@@ -1384,7 +1384,7 @@ test('an MCP approval card is recognised by its own template, even without a sou
   // The built-in approval template: fixed header and the four fixed choices, delivered
   // through the same method (`core\src\mcp_tool_approval_templates.rs`).
   const approvalQuestion = { id: 'mcp-approval', header: 'Approve app tool call?',
-    question: 'Allow 团队长 to read the repository?', isOther: false, isSecret: false,
+    question: 'Allow \u56e2\u961f\u957f to read the repository?', isOther: false, isSecret: false,
     options: [
       { label: 'Allow', description: 'Run the tool and continue.' },
       { label: 'Allow for this session', description: 'Run the tool and remember this choice for this session.' },

@@ -465,7 +465,8 @@ export function monitorSpawn(configFile, lease, spawnOrOptions = spawn, configOr
  * an attempt, as it always did.
  */
 export async function ensureSharedMonitor(config, store, { spawnProcess = spawn, isProcessAlive = processAlive, startTime = processStartTime,
-  idleSessionCleanup = lifecycleEnabled(config), env, invokeWmi } = {}) {
+  idleSessionCleanup = lifecycleEnabled(config), env, invokeWmi, signal } = {}) {
+  signal?.throwIfAborted();
   if (!config.configFile) return false;
   const confirmBeforeClaim = process.platform === 'win32' && spawnProcess === spawn;
   const roster = confirmBeforeClaim ? monitorLaunchBinding(config, store) : undefined;
@@ -475,6 +476,7 @@ export async function ensureSharedMonitor(config, store, { spawnProcess = spawn,
     }
   };
   const state = await monitorState(store, Date.now(), { isProcessAlive, startTime, idleSessionCleanup });
+  signal?.throwIfAborted();
   if (state.alive) return true;
   assertMonitorCanLaunch(env);
   if (inManagedWorker(process.env) || (env && inManagedWorker(env))) return false;
@@ -515,19 +517,21 @@ export async function ensureSharedMonitor(config, store, { spawnProcess = spawn,
     const deadline = performance.now() + 25000;
     try {
       for (;;) {
+        signal?.throwIfAborted();
         const confirmed = currentOwner();
         if (confirmed !== undefined) return confirmed;
         try { launchLock.exec('BEGIN IMMEDIATE'); break; }
         catch (error) {
           if (![5, 6].includes(error.errcode & 0xff)) throw error;
           if (performance.now() >= deadline) return false;
-          await delay(25);
+          await delay(25, undefined, { signal });
         }
       }
       const confirmed = currentOwner();
       if (confirmed !== undefined) return confirmed;
       if (store.intakeSealed?.()) return false;
       checkBinding();
+      signal?.throwIfAborted();
       try { await monitorSpawn(config.configFile, holder, { config, env, invokeWmi, roster }); }
       catch (error) {
         if (currentOwner() === true) return true;
@@ -537,6 +541,7 @@ export async function ensureSharedMonitor(config, store, { spawnProcess = spawn,
       return store.claimLease(MONITOR_LEASE, holder, 30000) || currentOwner() === true;
     } finally { launchLock.close(); }
   }
+  signal?.throwIfAborted();
   if (!store.claimLease(MONITOR_LEASE, holder, 30000)) return currentOwner() === true;
   try { await monitorSpawn(config.configFile, holder, spawnProcess, env ? { config, env } : config); }
   catch (error) { store.releaseLease(MONITOR_LEASE, holder); throw error; }

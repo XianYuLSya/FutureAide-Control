@@ -23,7 +23,7 @@ function build({ removeTree, onPollComplete } = {}) {
 }
 
 const sleeping = () => ({
-  agentId: 'agent-a', ownerId: 'owner-a', name: 'worker', sessionId: 'session-a', state: 'awaiting_report',
+  agentId: 'agent-a', ownerId: 'owner-a', name: 'worker', sessionId: 'session-a', state: 'awaiting_report', target: 'codex-cli',
   task: { taskId: 'task-a', dispatches: [], answers: [], reports: [] },
   sleep: { taskId: 'task-a', sessionId: 'session-a', signal: 'baseline' },
 });
@@ -48,7 +48,7 @@ test('a hint for a name whose poll is still running is handed back, not dropped'
     // parks inside the delete until the test lets it go.
     mkdirSync(path.join(stateDirectory, 'scoped', 'owner-a', 'agent-c'), { recursive: true });
     store.insert({ agentId: 'agent-c', ownerId: 'owner-a', name: 'cleaning', sessionId: 'session-c',
-      state: 'cleaning', closed: true, nativeDestroyed: true });
+      state: 'cleaning', target: 'codex-cli', closed: true, nativeDestroyed: true });
     const first = agents.monitorScan();
     await started;
     const deferred = [];
@@ -65,7 +65,7 @@ test('a reconnecting name in backoff is skipped before its body is read', async 
   const { store, agents } = build();
   try {
     store.insert({ agentId: 'agent-backoff', ownerId: 'owner-a', name: 'backoff', sessionId: 's-b',
-      state: 'reconnecting', nextAttemptAt: Date.now() + 60000,
+      state: 'reconnecting', target: 'codex-cli', nextAttemptAt: Date.now() + 60000,
       task: { taskId: 't-b', dispatches: [], answers: [], reports: [] } });
     const original = store.get.bind(store);
     let reads = 0;
@@ -79,7 +79,7 @@ test('a poll completion alone does not signal another round', async () => {
   let signals = 0;
   const { store, agents } = build({ onPollComplete: () => { signals += 1; } });
   try {
-    store.insert({ agentId: 'agent-q', ownerId: 'owner-a', name: 'q', sessionId: 's-q', state: 'idle', closed: true });
+    store.insert({ agentId: 'agent-q', ownerId: 'owner-a', name: 'q', sessionId: 's-q', state: 'idle', target: 'codex-cli', closed: true });
     await agents.poll('agent-q');
     assert.equal(signals, 0);
   } finally { agents.close(); }
@@ -87,7 +87,7 @@ test('a poll completion alone does not signal another round', async () => {
 
 test('only names that owe time-critical work are polled every second', async () => {
   const { store, agents } = build();
-  const owed = delivery => ({ ownerId: 'owner-a', sessionId: `s-${delivery}`, state: 'running', lifetime: 'persistent',
+  const owed = delivery => ({ ownerId: 'owner-a', sessionId: `s-${delivery}`, state: 'running', target: 'codex-cli', lifetime: 'persistent',
     // A future attempt keeps the host out of this test: the fast set is decided before
     // any poll starts, and no poll is started while an attempt is not yet due.
     nextAttemptAt: Date.now() + 60000,
@@ -107,7 +107,7 @@ test('a poll that finds a new report is polled again at once, not at the next sw
   const { store, agents } = build();
   const polls = [];
   try {
-    store.insert({ agentId: 'agent-x', ownerId: 'owner-a', name: 'x', sessionId: 's-x', state: 'awaiting_report',
+    store.insert({ agentId: 'agent-x', ownerId: 'owner-a', name: 'x', sessionId: 's-x', state: 'awaiting_report', target: 'codex-cli',
       task: { taskId: 't-x', message: 'm', state: 'awaiting_report', dispatches: [], answers: [], reports: [] } });
     // The poll is what finds the report: it writes it and resolves, and from then on the
     // host writes nothing more for this name.
@@ -136,7 +136,7 @@ test('a name that only owes fast work is still polled at most once a second', as
   const { store, agents } = build();
   const polls = [];
   try {
-    store.insert({ agentId: 'agent-f', ownerId: 'owner-a', name: 'f', sessionId: 's-f', state: 'delivery_pending',
+    store.insert({ agentId: 'agent-f', ownerId: 'owner-a', name: 'f', sessionId: 's-f', state: 'delivery_pending', target: 'codex-cli',
       task: { taskId: 't-f', message: 'm', state: 'delivery_pending', dispatches: [], answers: [], reports: [{ id: 'r', final: true, message: 'm', delivery: { state: 'pending' } }] } });
     agents.poll = async agentId => { polls.push(agentId); return { state: 'delivery_pending' }; };
     // The fast set is how a name gets polled without a sweep; it is not a licence to
@@ -158,7 +158,7 @@ test('a poll that found nothing does not wake the loop, one that found work does
   const { store, agents } = build({ onPollComplete: () => signals.push(Date.now()) });
   const polls = [];
   try {
-    store.insert({ agentId: 'agent-q', ownerId: 'owner-a', name: 'q', sessionId: 's-q', state: 'awaiting_report',
+    store.insert({ agentId: 'agent-q', ownerId: 'owner-a', name: 'q', sessionId: 's-q', state: 'awaiting_report', target: 'codex-cli',
       task: { taskId: 't-q', message: 'm', state: 'awaiting_report', dispatches: [], answers: [], reports: [] } });
     agents.poll = async agentId => { polls.push(agentId); return { state: 'awaiting_report' }; };
     await agents.monitorScan();

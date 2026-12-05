@@ -7,15 +7,18 @@
 //   2. forward this session's tool traffic to that existing service unchanged.
 //
 // It is a forwarder, not a second surface: no tool schemas live here, no task or
-// notification state, no second database. The roster is opened only to read and
-// claim the monitor lease, the same way the plugin does. Identity is the chain the
+// notification state, no second database. The writable roster is opened only to start the shared
+// monitor, the same way the plugin does. Identity is the chain the
 // service already applies: the TCP peer is this Node process, whose parent is the
 // Claude session, so the verified native record checks still decide who the caller
 // is. A tool argument can never name a session.
+import { once } from 'node:events';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { transferableAbortController } from 'node:util';
+import { parentPort, Worker, workerData } from 'node:worker_threads';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -23,13 +26,65 @@ import { loadConfig } from './config.mjs';
 import { readReportStatus, reportPort, reportUrl, rosterIdentity } from './report-endpoint.mjs';
 import { ensureSharedMonitor } from './shared-monitor.mjs';
 import { RosterStore } from './roster-store.mjs';
+import { exitRequestFor, inspectLostExit, rosterIdentityFromPath } from './cli-callback-bridge.mjs';
+import { readRosterIdentity } from './readonly-roster-identity.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
-import { currentContractHeaders, PUBLIC_TOOLS, forwardCall, isForwardedFeedback,
-  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
+import { discoveryBudget, discoveryUnavailable, idleCleanupEnabled, observeDiscovery, pollDiscovery,
+  shareDiscovery, untilAborted, verifiedTools } from './bootstrap-discovery.mjs';
+import { currentContractHeaders, v25ContractHeaders, isPublicTool, projectPublicTools, needsV25Directory, forwardCall, isForwardedFeedback,
+  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs,
+  SERVER_INSTRUCTIONS, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
 
 export const BOOTSTRAP_NAME = 'futureaide-report';
 export const BOOTSTRAP_VERSION = SERVER_VERSION;
+// Leave time to send the MCP error before the host's ten-second deadline.
+export const DEFAULT_DISCOVERY_WAIT_MS = 9900;
 const HEALTH_CONFIRM_TIMEOUT_MS = 5000;
+const rosterPath = config => path.join(config.stateDirectory, 'roster.sqlite');
+
+// Opening or writing a roster can block in SQLite. Keep the whole monitor
+// operation off the bridge's event loop, including the lease claim.
+export async function ensureBootstrapMonitor(config, store, { signal }) {
+  if (store) return ensureSharedMonitor(config, store, { signal });
+  signal.throwIfAborted();
+  if (!config?.configFile) return false;
+  const { configFile, stateDirectory, profile, idleSessionCleanup } = config;
+  const cancellation = transferableAbortController();
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { monitorConfig: { configFile, stateDirectory, profile, idleSessionCleanup }, signal: cancellation.signal },
+    transferList: [cancellation.signal],
+  });
+  const abort = () => {
+    cancellation.abort();
+    worker.unref();
+  };
+  signal.addEventListener('abort', abort, { once: true });
+  const result = new Promise((resolve, reject) => {
+    worker.on('message', message => {
+      if (message === 'roster-open') worker.postMessage(!signal.aborted);
+      else if (message.error) reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
+      else resolve(message.started);
+    });
+    worker.once('error', reject);
+    worker.once('exit', code => reject(new Error(`Monitor wake worker exited before responding (${code}).`)));
+  });
+  try { return await untilAborted(signal, () => result); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+async function ensureInWorker(config, signal) {
+  signal.throwIfAborted();
+  const store = new RosterStore(rosterPath(config));
+  try {
+    // Check with the bridge after the synchronous open in case it expired
+    // while the worker could not receive the abort signal.
+    const approval = once(parentPort, 'message');
+    parentPort.postMessage('roster-open');
+    const [active] = await approval;
+    if (active) return await ensureSharedMonitor(config, store, { signal });
+    return false;
+  } finally { store.close(); }
+}
 // Never faster than this: the comparison lists the service's tools over the loopback
 // transport, and a tight loop would poll the monitor for nothing.
 export const TOOL_CHECK_MIN_MS = 30000;
@@ -75,7 +130,7 @@ export function createForwardServer({ fetchTools, callTool, instructions, listCh
     // instead of needing a new chat to see it.
     { capabilities: { tools: listChanged ? { listChanged: true } : {} },
       ...(typeof instructions === 'string' && instructions ? { instructions } : {}) });
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await fetchTools() }));
+  server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => ({ tools: await fetchTools(extra) }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const result = await callTool(request.params.name, request.params.arguments ?? {}, extra);
     return {
@@ -88,18 +143,17 @@ export function createForwardServer({ fetchTools, callTool, instructions, listCh
 }
 
 /**
- * Start the bridge. Returns `{ server, ready, close }`; `ready:false` means the
- * loopback service could not be reached and the session is served no tools instead
- * of tools that always fail.
+ * Construct the stdio bridge. The first list owns the discovery budget.
  */
 export async function startColdStartBridge({ configPath = process.env.DSH_CONTROL_CONFIG, env = process.env, inputSignal,
-  waitMs = 10000, pollMs = 250, toolCheckMs = 45000, log = message => process.stderr.write(`[futureaide-report] ${message}\n`),
-  load = loadConfig, status = readReportStatus, ensure = ensureSharedMonitor,
-  storeFor = config => new RosterStore(path.join(config.stateDirectory, 'roster.sqlite')),
-  connect = async (url, { signal, onStreamEnd } = {}) => {
+  coldStartMonitor = true,
+  waitMs = DEFAULT_DISCOVERY_WAIT_MS, pollMs = 250, toolCheckMs = 45000, log = message => process.stderr.write(`[futureaide-report] ${message}\n`),
+  load = loadConfig, status = readReportStatus, ensure = ensureBootstrapMonitor,
+  storeFor,
+  connect = async (url, { signal, onStreamEnd, headers = currentContractHeaders } = {}) => {
     const client = new Client({ name: 'futureaide-report-bootstrap', version: '1.0.0' });
-    await client.connect(new StreamableHTTPClientTransport(new URL(url), {
-      requestInit: { headers: currentContractHeaders },
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers },
       ...(signal ? { fetch: async (input, init = {}) => {
         const response = await fetch(input, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
         let isWait = false;
@@ -108,33 +162,48 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         const body = response.body.pipeThrough(new TransformStream({ flush() { setTimeout(() => onStreamEnd?.(), 0); } }));
         return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
       } } : {}),
-    }));
-    return client;
+    });
+    try {
+      await client.connect(transport, { signal });
+      return client;
+    } catch (error) {
+      await transport.close();
+      throw error;
+    }
   } } = {}) {
-  const state = { config: undefined, store: undefined, client: undefined, port: undefined, url: undefined };
-
-  try {
-    state.config = await load(configPath);
-    state.store = storeFor(state.config);
-    state.port = reportPort(state.config, env);
-    state.url = reportUrl(state.port);
-  } catch (error) {
-    log(`no usable configuration (${error?.code ?? error?.message ?? error})`);
-  }
-  let expectedRoster;
-  try { expectedRoster = rosterIdentity(state.store); } catch { expectedRoster = undefined; }
-
+  const state = {};
+  const lifetime = new AbortController();
+  const discoverySignal = AbortSignal.any([lifetime.signal, inputSignal].filter(Boolean));
+  const shareList = shareDiscovery();
+  const shareWake = shareDiscovery();
   const coded = (code, message, cause) => Object.assign(new Error(message), { code, ...(cause ? { cause } : {}) });
-  const probeHealth = async timeoutMs => {
-    if (!state.config) return undefined;
-    try { return await status({ port: state.port, expectedRoster, timeoutMs }) ?? { ready: false }; }
+  const getStore = () => state.store ??= storeFor?.(state.config);
+  const configure = async (signal, observe = false) => {
+    if (!state.config) {
+      const config = await load(configPath);
+      signal.throwIfAborted();
+      if (!state.config) {
+        const expectedRoster = rosterIdentityFromPath(rosterPath(config));
+        const port = reportPort(config, env);
+        Object.assign(state, { config, expectedRoster, port, url: reportUrl(port) });
+      }
+    }
+    if (!observe && !state.checkedRoster) {
+      const expectedRoster = storeFor ? rosterIdentity(getStore()) : await readRosterIdentity(rosterPath(state.config), signal);
+      signal.throwIfAborted();
+      Object.assign(state, { expectedRoster, checkedRoster: true });
+    }
+  };
+  const scope = () => JSON.stringify([state.url, state.expectedRoster]);
+  const probeHealth = async (timeoutMs, signal) => {
+    try {
+      return await status({ port: state.port, expectedRoster: state.expectedRoster, timeoutMs, signal }) ?? { ready: false };
+    }
     catch { return { ready: false, reason: { code: 'report-service-unavailable' } }; }
   };
-  const serviceReady = async () => (await probeHealth())?.ready === true;
   const connectClient = async () => {
     if (state.client) { try { await state.client.close(); } catch { /* already gone */ } state.client = undefined; }
-    state.client = await connect(state.url);
-    state.advertised = undefined;
+    state.client = await connect(state.url, { signal: lifetime.signal });
   };
   // The loopback transport is stateless: no session id, one transport per POST, so
   // a restarted monitor needs no session migration and a fresh request works. What
@@ -149,14 +218,17 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
   // Health, then the one existing monitor, then a live client. Called before every
   // forward, so a monitor that went quiet is brought back instead of failing.
   const prepare = async () => {
-    if (!state.config) {
+    const configBudget = discoveryBudget(waitMs || 10000, lifetime.signal);
+    try { await untilAborted(configBudget.signal, () => configure(configBudget.signal)); }
+    catch (error) {
+      log(`no usable configuration (${error?.code ?? error?.message ?? error})`);
       throw coded('configuration-unavailable',
         'This session has no FutureAide configuration, so the tool service cannot be located.');
-    }
+    } finally { configBudget.close(); }
     // The final probe belongs to this prepare call alone: two concurrent forwards
     // must never report the other request's last health reason.
     let health;
-    const readyNow = async timeoutMs => { health = await probeHealth(timeoutMs); return health?.ready === true; };
+    const readyNow = async timeoutMs => { health = await probeHealth(timeoutMs, lifetime.signal); return health?.ready === true; };
     let ready = await readyNow();
     let waitLeft = waitMs;
     if (!ready && health?.reason?.code === 'report-service-health-timeout' && waitMs > 0) {
@@ -168,14 +240,16 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
       if (!state.client) await connectClient();
       return;
     }
-    try {
-      const started = await ensure(state.config, state.store);
+    if (coldStartMonitor && state.config.antigravityColdStartMonitor !== false
+      && health?.reason?.code !== 'report-service-foreign-roster') try {
+      const started = await ensure(state.config, getStore(), { signal: lifetime.signal });
       if (started === false) log('this build cannot start the shared monitor here');
     } catch (error) {
       log(`the shared monitor did not start (${error?.code ?? error?.message ?? error})`);
     }
     const deadline = Date.now() + waitLeft;
     while (!(await readyNow())) {
+      lifetime.signal.throwIfAborted();
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         const cause = HEALTH_REASON_CODES.has(health?.reason?.code) ? health.reason.code : 'report-service-unavailable';
@@ -187,35 +261,116 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
     await connectClient();
   };
 
-  // The thirteen tools stay the service's own: nothing is defined here.
-  const fetchTools = async () => {
-    await prepare();
+  const listWithHeaders = async (budget, headers) => {
+    const clientPromise = Promise.resolve().then(() => connect(state.url, { signal: budget.signal, headers }));
+    let client;
     try {
-      const { tools } = await state.client.listTools();
-      const list = Array.isArray(tools) ? tools : [];
-      state.advertised = list;
-      return list;
-    } catch (error) {
-      // A listing carries nothing durable, so one rebuild-and-retry is safe.
-      await discardClient();
-      await prepare();
-      try {
-        const { tools } = await state.client.listTools();
-        const list = Array.isArray(tools) ? tools : [];
-        state.advertised = list;
-        return list;
-      } catch (retryError) {
-        await discardClient();
-        throw coded('report-service-unavailable',
-          `The loopback tool service stopped answering (${retryError?.message ?? retryError}).`);
-      }
+      client = await untilAborted(budget.signal, () => clientPromise);
+      const { tools } = await untilAborted(budget.signal,
+        () => client.listTools({}, { signal: budget.signal, timeout: budget.remaining() }));
+      return verifiedTools(tools);
+    } finally {
+      if (client) await client.close().catch(() => {});
+      else void clientPromise.then(late => late.close()).catch(() => {});
     }
   };
+  const listAt = async budget => {
+    let tools = await listWithHeaders(budget, currentContractHeaders);
+    let headers;
+    if (tools && needsV25Directory(tools)) {
+      headers = v25ContractHeaders;
+      tools = await listWithHeaders(budget, headers);
+    }
+    const published = tools && verifiedTools(projectPublicTools(tools));
+    if (published) return { tools, published, headers };
+  };
+  let signature;
+  const publish = list => {
+    const next = JSON.stringify(list.published);
+    const changed = next !== signature;
+    signature = next;
+    state.advertisedScope = scope();
+    state.advertised = list;
+    return changed;
+  };
+  let server;
+  const announce = async list => {
+    if (publish(list)) await server.sendToolListChanged();
+  };
+  let initialized = false;
+  const observer = observeDiscovery({ signal: discoverySignal, pollMs, notify: announce });
+  const probeList = async (budget, wake) => {
+    await configure(budget.signal, !wake);
+    let health = await probeHealth(Math.min(1500, budget.remaining()), budget.signal);
+    if (wake && health?.reason?.code === 'report-service-health-timeout') {
+      health = await probeHealth(Math.min(HEALTH_CONFIRM_TIMEOUT_MS, budget.remaining()), budget.signal);
+    }
+    budget.signal.throwIfAborted();
+    if (health?.reason?.code === 'report-service-foreign-roster') {
+      state.advertised = undefined;
+      return;
+    }
+    if (!health?.ready) {
+      if (wake && state.advertisedScope === scope() && state.advertised) return state.advertised;
+      if (wake && coldStartMonitor && state.config.antigravityColdStartMonitor !== false) await wake();
+      return;
+    }
+    const cached = wake && state.advertisedScope === scope() ? state.advertised : undefined;
+    const attempt = cached ? discoveryBudget(Math.min(1000, budget.remaining()), budget.signal) : budget;
+    try {
+      const list = await listAt(attempt);
+      if (!list) state.advertised = undefined;
+      return list;
+    } catch (error) {
+      budget.signal.throwIfAborted();
+      const statusCode = error instanceof StreamableHTTPError ? error.code : undefined;
+      if (statusCode === 401 || statusCode === 403) state.advertised = undefined;
+      else if (cached && (statusCode === undefined || statusCode >= 500)) return cached;
+      throw error;
+    } finally { if (cached) attempt.close(); }
+  };
+  const fetchTools = async (signal, observeLate = false) => {
+    // A half-closed input can still receive replies to requests already accepted.
+    const budget = discoveryBudget(waitMs, lifetime.signal, signal);
+    try {
+      await untilAborted(budget.signal, () => configure(budget.signal));
+      const key = scope();
+      const list = await shareList(key, budget, async shared => {
+        let woke = false;
+        const wake = async () => {
+          if (woke) return;
+          woke = true;
+          await shareWake(key, shared, wakeBudget => ensure(state.config, getStore(), { signal: wakeBudget.signal }))
+            .catch(error => log(`the shared monitor did not start (${error?.code ?? 'unavailable'})`));
+        };
+        return pollDiscovery(async () => {
+          try { return await probeList(shared, wake); }
+          catch (error) {
+            shared.signal.throwIfAborted();
+            log(`tool list check failed (${error?.code ?? 'unavailable'})`);
+          }
+        }, shared, pollMs);
+      });
+      observer.stop();
+      publish(list);
+      return list;
+    } catch (error) {
+      if (lifetime.signal.aborted || signal?.aborted) throw error;
+      if (initialized && observeLate) observer.start('claude', probeList);
+      throw discoveryUnavailable();
+    } finally { budget.close(); }
+  };
   const activeWaits = new Set();
-  const routeCall = async (name, args) => {
-    if (name === 'futureaide_status') return { name, arguments: args };
-    if (PUBLIC_TOOLS.includes(name) && (!state.advertised || requiresContractDiscovery(name, args))) await fetchTools();
-    return forwardCall(name, args, state.advertised);
+  const routeCall = async (name, args, signal) => {
+    if ((isPublicTool(name) && !state.advertised) || requiresContractDiscovery(name, args)) await fetchTools(signal);
+    const directory = state.advertised;
+    return { input: forwardCall(name, args, directory?.tools), headers: directory?.headers };
+  };
+  const invoke = async ({ input, headers }, options) => {
+    if (!headers) return state.client.callTool(input, undefined, options);
+    const client = await connect(state.url, { signal: lifetime.signal, headers });
+    try { return await client.callTool(input, undefined, options); }
+    finally { await client.close(); }
   };
   const callTool = async (name, args = {}, extra = {}) => {
     try { args = validateCurrentToolArgs(name, args); }
@@ -239,10 +394,10 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
       const work = (async () => {
         try {
           await prepare();
-          const input = await routeCall(name, args);
+          const input = await routeCall(name, args, extra.signal);
           if (expired) return;
           sent = true;
-          return await state.client.callTool(input);
+          return await invoke(input);
         } catch (error) {
           if (error?.code === 'invalid-arguments' || error?.code === 'surface-upgrade-required') return failure(error.code, error.message, { operation: name });
           return sent ? unknown() : unavailable();
@@ -259,13 +414,13 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         error?.message ?? 'The tool service could not be prepared.',
         cause ? { cause } : {});
     }
-    let input;
-    try { input = await routeCall(name, args); }
+    let routed;
+    const callerSignal = AbortSignal.any([extra.signal, isWaitTool(name) ? inputSignal : undefined].filter(Boolean));
+    try { routed = await routeCall(name, args, callerSignal); }
     catch (error) { return failure(error.code ?? 'report-service-unavailable', error.message, { operation: name }); }
     if (isWaitTool(name)) {
       const controller = new AbortController();
       activeWaits.add(controller);
-      const callerSignal = AbortSignal.any([extra.signal, inputSignal].filter(Boolean));
       const abort = () => controller.abort(callerSignal.reason);
       if (callerSignal.aborted) abort();
       else callerSignal.addEventListener('abort', abort, { once: true });
@@ -274,13 +429,13 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         if (controller.signal.aborted) throw controller.signal.reason ?? new Error('Cancelled');
         let streamEnded;
         const ended = new Promise((_, reject) => { streamEnded = () => reject(new Error('Loopback response stream ended')); });
-        client = await connect(state.url, { signal: controller.signal, onStreamEnd: streamEnded });
+        client = await connect(state.url, { signal: controller.signal, onStreamEnd: streamEnded, headers: routed.headers });
         const lost = new Promise((_, reject) => {
           client.onerror = error => reject(error);
           client.onclose = () => reject(new Error('Loopback transport closed'));
         });
         const token = extra._meta?.progressToken;
-        return await Promise.race([client.callTool(input, undefined, {
+        return await Promise.race([client.callTool(routed.input, undefined, {
           signal: controller.signal, timeout: MCP_WAIT_TRANSPORT_MS, maxTotalTimeout: MCP_WAIT_TRANSPORT_MS,
           resetTimeoutOnProgress: true,
           onprogress: progress => {
@@ -301,21 +456,29 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         try { await client?.close(); } catch { /* already closed */ }
       }
     }
+    const exitRequestId = exitRequestFor(name, args);
     try {
-      return await state.client.callTool(input);
+      if (exitRequestId) routed.input._meta = { 'futureaide/exitRequestId': exitRequestId };
+      return await invoke(routed);
     } catch (error) {
       // The client is dead from here on, whatever the tool was.
       await discardClient();
       // A write may already have been applied before the answer was lost. Never
       // replay it: say so plainly and let the caller inspect the operation.
       if (!mayRetry(name, args)) {
-        return failure('write-outcome-unknown',
+        const recovered = await inspectLostExit(exitRequestId, args, async inspection => {
+          extra.signal?.throwIfAborted();
+          await prepare();
+          const routed = await routeCall(inspection.name, inspection.arguments, extra.signal);
+          return invoke({ ...routed, input: { ...routed.input, _meta: inspection._meta } });
+        });
+        return recovered ?? failure('write-outcome-unknown',
           'This call may already have been applied and its answer was lost. Do not resend it; '
           + 'check the operation with status, list or inspect first.', { operation: name });
       }
       try {
         await prepare();
-        return await state.client.callTool(await routeCall(name, args));
+        return await invoke(await routeCall(name, args, extra.signal));
       } catch (retryError) {
         await discardClient();
         return failure('report-service-unavailable',
@@ -324,60 +487,33 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
     }
   };
 
-  // One bounded attempt so the first list is usually ready; a failure is not
-  // cached: every later list or call prepares again and can recover.
-  let ready = false;
-  try { await prepare(); ready = true; } catch (error) { log(`${error?.code ?? 'unavailable'}: ${error.message}`); }
-  const initialTools = ready ? await fetchTools().catch(() => []) : [];
-  const tools = initialTools.length;
-  // The service own usage rules ride along, so a bridged session keeps the same
-  // reporting guidance it would get over HTTP. Nothing is copied or rewritten here.
-  let instructions;
-  try { instructions = state.client?.getInstructions?.(); } catch { instructions = undefined; }
-  const server = createForwardServer({ fetchTools, callTool, instructions });
-
-  // A tool name or schema that changed since the last look is announced, so a
-  // session that is already open picks the new table up without a restart.
-  const signatureOf = list => JSON.stringify(list.map(tool => [tool.name, tool.description ?? '', tool.inputSchema ?? null]));
-  let signature = signatureOf(initialTools);
-  // The comparison must never start anything: every Claude chat holds one of these
-  // timers, and a check that woke the monitor would keep an otherwise idle install
-  // from ever returning to zero background processes. It reads only a service that
-  // is already serving; a real call is what brings the monitor back, and this then
-  // resumes by itself.
-  // The comparison opens its own short-lived connection: borrowing the session's
-  // client would let a failed list discard it in the middle of a real write and turn
-  // that write into write-outcome-unknown. The transport is stateless, so the extra
-  // connection costs nothing.
-  const listWhileServing = async () => {
-    if (!(await serviceReady())) return undefined;
-    const client = await connect(state.url);
-    try {
-      const { tools: listed } = await client.listTools();
-      return Array.isArray(listed) ? listed : [];
-    } finally {
-      try { await client.close(); } catch { /* the check owns nothing durable */ }
-    }
-  };
+  server = createForwardServer({
+    fetchTools: async extra => (await fetchTools(extra?.signal, true)).published,
+    callTool, instructions: SERVER_INSTRUCTIONS,
+  });
   const checkToolList = async () => {
-    const list = await listWhileServing();
-    if (list === undefined) return false;
-    const next = signatureOf(list);
-    const changed = next !== signature;
-    signature = next;
-    // Awaited so a broken transport rejects this promise instead of escaping as an
-    // unhandled rejection that would take the bridge down.
-    if (changed) await server.sendToolListChanged();
-    return changed;
+    if (!initialized || discoverySignal.aborted) return false;
+    const budget = discoveryBudget(Math.max(1500, waitMs), discoverySignal);
+    try {
+      const list = await untilAborted(budget.signal, () => probeList(budget));
+      if (!list || !publish(list)) return false;
+      observer.stop();
+      await server.sendToolListChanged();
+      return true;
+    } finally { budget.close(); }
   };
-  // A failed comparison is logged and nothing else: the tool calls it rides beside
-  // keep working, and the next round tries again.
-  const timer = setInterval(() => { void checkToolList().catch(error => log(`tool list check failed (${error?.code ?? error?.message ?? error})`)); },
-    Math.max(TOOL_CHECK_MIN_MS, toolCheckMs));
-  timer.unref?.();
-
-  if (ready) log(`bridging ${tools} tool(s) to ${state.url}`);
+  let timer;
+  server.oninitialized = () => {
+    if (initialized) return;
+    initialized = true;
+    timer = setInterval(() => { void checkToolList().catch(error => log(`tool list check failed (${error?.code ?? 'unavailable'})`)); },
+      Math.max(TOOL_CHECK_MIN_MS, toolCheckMs));
+    timer.unref?.();
+  };
   const close = async () => {
+    if (lifetime.signal.aborted) return;
+    lifetime.abort();
+    observer.stop();
     clearInterval(timer);
     for (const controller of activeWaits) controller.abort();
     const client = state.client; state.client = undefined;
@@ -385,10 +521,14 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
     const store = state.store; state.store = undefined;
     try { store?.close?.(); } catch { /* ignore */ }
   };
-  // The switch rides on the configuration load this bridge already did: the stdio entry
-  // must not read the file a second time to learn it.
-  return { server, ready, tools, port: state.port, url: state.url,
-    idleSessionCleanup: state.config?.idleSessionCleanup !== false, close, checkToolList };
+  server.onclose = () => { void close(); };
+  return { server, get ready() { return Boolean(state.advertised); },
+    get tools() { return state.advertised?.published.length ?? 0; },
+    get port() { return state.port; }, get url() { return state.url; },
+    get idleSessionCleanup() { return state.config?.idleSessionCleanup !== false; },
+    inputCleanupEnabled: () => state.config
+      ? state.config.idleSessionCleanup !== false : idleCleanupEnabled(load, configPath),
+    close, checkToolList };
 }
 
 async function main() {
@@ -401,7 +541,7 @@ async function main() {
   // message. A forwarded call that is already being answered still goes out before the
   // bridge closes its loopback client and roster handle. When idleSessionCleanup is off
   // this does nothing at all, which leaves the previous behaviour untouched.
-  if (bridge.idleSessionCleanup) exitWhenInputCloses({ transport, close: () => bridge.close() });
+  exitWhenInputCloses({ transport, close: () => bridge.close(), enabled: bridge.inputCleanupEnabled });
   // Signals keep their original meaning whatever the switch says.
   const stop = async () => { await bridge.close(); process.exit(0); };
   process.once('SIGINT', stop);
@@ -409,7 +549,14 @@ async function main() {
   await bridge.server.connect(transport);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (parentPort && workerData?.monitorConfig) {
+  try {
+    const started = await ensureInWorker(workerData.monitorConfig, workerData.signal);
+    parentPort.postMessage({ started });
+  } catch (error) {
+    parentPort.postMessage({ error: { message: error.message, code: error.code } });
+  } finally { parentPort.close(); }
+} else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main().catch(error => {
     process.stderr.write(`[futureaide-report] bootstrap failed: ${error?.message ?? error}\n`);
     process.exitCode = 1;

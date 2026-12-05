@@ -9,9 +9,10 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { mayRetry, READ_ONLY_TOOLS, startColdStartBridge } from '../src/claude-report-bootstrap.mjs';
 import { readReportStatus } from '../src/report-endpoint.mjs';
+import { SERVER_INSTRUCTIONS } from '../src/tool-contract.mjs';
 
 const config = { configFile: 'D:\\c\\config.json', stateDirectory: 'D:\\c\\state' };
-const TOOLS = [{ name: 'futureaide_status', inputSchema: { type: 'object' } },
+const TOOLS = [{ name: 'fac_status', inputSchema: { type: 'object' } },
   { name: 'ask_parent', inputSchema: { type: 'object' } }];
 
 function remote({ tools = TOOLS, onCall, onList, instructions = 'Report only through these tools.' } = {}) {
@@ -65,14 +66,15 @@ const roundTrip = async server => {
 
 test('a healthy service is bridged without starting anything', async () => {
   const { bridge, remotes, events } = await bridgeWith();
-  assert.equal(bridge.ready, true);
-  assert.equal(bridge.tools, 2);
+  assert.equal(bridge.ready, false);
   assert.deepEqual(events.filter(event => event === 'ensure'), [], 'a healthy monitor is left alone');
 
   const { client, close } = await roundTrip(bridge.server);
   try {
     assert.deepEqual((await client.listTools()).tools.map(tool => tool.name),
-      ['futureaide_status', 'ask_parent']);
+      ['fac_status', 'ask_parent']);
+    assert.equal(bridge.ready, true);
+    assert.equal(bridge.tools, 2);
     const result = await client.callTool({ name: 'ask_parent', arguments: { message: 'hi' } });
     assert.notEqual(result.isError, true);
     assert.deepEqual(remotes[0].calls.map(call => call.name), ['ask_parent']);
@@ -121,18 +123,19 @@ test('the confirmation can wait for a 4.8-second response without waking the mon
       } });
     },
   });
+  const { client, close } = await roundTrip(bridge.server);
   try {
+    await client.listTools();
     assert.equal(bridge.ready, true);
-    assert.deepEqual(budgets.slice(0, 2), [undefined, 5000]);
+    assert.deepEqual(budgets.slice(0, 2), [1500, 5000]);
     assert.equal(events.includes('ensure'), false);
-  } finally { await bridge.close(); }
+  } finally { await close(); await bridge.close(); }
 });
 
 test('only an explicit timeout gets one confirmation before asking for the monitor', async () => {
   for (const [reason, expectedChecks] of [
     ['report-service-health-timeout', 2],
     ['report-service-connect-failed', 1],
-    ['report-service-foreign-roster', 1],
   ]) {
     let probes = 0, atEnsure;
     const { bridge } = await bridgeWith({
@@ -142,10 +145,12 @@ test('only an explicit timeout gets one confirmation before asking for the monit
       },
       ensure: () => { atEnsure = probes; return true; },
     });
+    const { client, close } = await roundTrip(bridge.server);
     try {
+      await client.listTools();
       assert.equal(bridge.ready, true);
       assert.equal(atEnsure, expectedChecks, reason);
-    } finally { await bridge.close(); }
+    } finally { await close(); await bridge.close(); }
   }
 });
 
@@ -173,7 +178,7 @@ test('the service own instructions ride along into the bridge', async () => {
   const { bridge } = await bridgeWith();
   const { client, close } = await roundTrip(bridge.server);
   try {
-    assert.equal(client.getInstructions(), 'Report only through these tools.');
+    assert.equal(client.getInstructions(), SERVER_INSTRUCTIONS);
   } finally { await close(); await bridge.close(); }
 });
 
@@ -182,9 +187,13 @@ test('a cold start asks for the one shared monitor and waits for it', async () =
   const { bridge, events } = await bridgeWith({
     status: async () => { checks += 1; return { ready: checks > 2 }; },
   });
-  assert.equal(bridge.ready, true);
-  assert.equal(events.filter(event => event === 'ensure').length, 1);
-  await bridge.close();
+  const { client, close } = await roundTrip(bridge.server);
+  try {
+    assert.equal(checks, 0);
+    await client.listTools();
+    assert.equal(bridge.ready, true);
+    assert.equal(events.filter(event => event === 'ensure').length, 1);
+  } finally { await close(); await bridge.close(); }
 });
 
 test('an unreachable service is an explicit error that a later attempt recovers from', async () => {
@@ -198,33 +207,35 @@ test('an unreachable service is an explicit error that a later attempt recovers 
 
   const { client, close } = await roundTrip(bridge.server);
   try {
-    await assert.rejects(client.listTools(), /not reachable|report-service-unavailable/);
-    const failed = await client.callTool({ name: 'futureaide_status', arguments: {} });
+    await assert.rejects(client.listTools(), { code: -32002 });
+    const failed = await client.callTool({ name: 'fac_status', arguments: {} });
     assert.equal(failed.isError, true);
     assert.equal(JSON.parse(failed.content[0].text).error.code, 'report-service-unavailable');
 
     healthy = true;
     assert.deepEqual((await client.listTools()).tools.map(tool => tool.name),
-      ['futureaide_status', 'ask_parent']);
+      ['fac_status', 'ask_parent']);
     assert.equal(events.filter(event => event === 'ensure').length >= 1, true);
   } finally { await close(); await bridge.close(); }
 });
 
 test('a write whose answer was lost is never replayed, and the next call rebuilds', async () => {
   const dead = remote({ onCall: async () => { throw new Error('socket closed after the write'); } });
+  const directory = remote({ tools: [...TOOLS, { name: 'fac_run', inputSchema: { type: 'object' }, _meta: { 'futureaide/unlimited': true } }] });
   const fresh = remote();
-  const { bridge, connects } = await bridgeWith({ remotes: [dead, fresh] });
+  const { bridge, connects } = await bridgeWith({ remotes: [dead, directory, fresh] });
   const { client, close } = await roundTrip(bridge.server);
   try {
-    const result = await client.callTool({ name: 'futureaide_send_agent', arguments: { name: 'a', message: 'go' } });
+    const result = await client.callTool({ name: 'fac_run', arguments: { name: 'a', message: 'go' } });
     assert.equal(dead.calls.length, 1, 'exactly one attempt reaches the service');
-    assert.equal(connects(), 1, 'the write itself never reconnects');
+    assert.equal(connects(), 2, 'the write opens one call connection and one separate discovery connection');
+    assert.equal(directory.calls.length, 0);
     assert.equal(JSON.parse(result.content[0].text).error.code, 'write-outcome-unknown');
 
     // The dead client was discarded, so this later read goes over a new client.
     const listed = await client.callTool({ name: 'futureaide_list_agents', arguments: {} });
     assert.notEqual(listed.isError, true);
-    assert.equal(connects(), 2);
+    assert.equal(connects(), 3);
     assert.equal(dead.calls.length, 1, 'the old client is never used again');
     assert.equal(fresh.calls.length, 1);
   } finally { await close(); await bridge.close(); }
@@ -248,16 +259,15 @@ test('a listing that fails rebuilds the client once before giving up', async () 
   const dead = remote({ onList: async () => { throw new Error('session expired'); } });
   const fresh = remote();
   const { bridge, connects } = await bridgeWith({ remotes: [dead, fresh] });
-  // The startup probe already listed once and had to rebuild.
-  assert.equal(bridge.ready, true);
-  assert.equal(dead.lists.length, 1);
-  assert.equal(connects(), 2);
+  assert.equal(connects(), 0);
 
   const { client, close } = await roundTrip(bridge.server);
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name), ['futureaide_status', 'ask_parent']);
-    assert.equal(fresh.lists.length, 2, 'served by the rebuilt client, never by the dead one');
+    assert.deepEqual(tools.map(tool => tool.name), ['fac_status', 'ask_parent']);
+    assert.equal(bridge.ready, true);
+    assert.equal(connects(), 2);
+    assert.equal(fresh.lists.length, 1, 'served by the rebuilt client, never by the dead one');
     assert.equal(dead.lists.length, 1);
   } finally { await close(); await bridge.close(); }
 });
@@ -282,18 +292,19 @@ test('a changed tool list is announced to a session that is already open', async
     });
     assert.equal(client.getServerCapabilities().tools.listChanged, true,
       'the session knows this bridge can announce a new tool');
+    await client.listTools();
     assert.equal(await bridge.checkToolList(), false, 'an unchanged list says nothing');
-    changing.client.listTools = async () => ({ tools: [...TOOLS, { name: 'futureaide_run_agent', inputSchema: { type: 'object' } }] });
+    changing.client.listTools = async () => ({ tools: [...TOOLS, { name: 'fac_run', inputSchema: { type: 'object' } }] });
     assert.equal(await bridge.checkToolList(), true);
     await heard;
     assert.equal(announced, 1);
     const { tools } = await client.listTools();
-    assert.ok(tools.some(tool => tool.name === 'futureaide_run_agent'), 'the new tool is listed without a new session');
+    assert.ok(tools.some(tool => tool.name === 'fac_run'), 'the new tool is listed without a new session');
 
     // A comparison that fails is only a comparison that failed.
     changing.client.listTools = async () => { throw new Error('service down'); };
     await assert.rejects(bridge.checkToolList(), /service down/);
-    const status = await client.callTool({ name: 'futureaide_status', arguments: {} });
+    const status = await client.callTool({ name: 'fac_status', arguments: {} });
     assert.notEqual(status.isError, true, 'tool calls keep working when the comparison cannot run');
   } finally { await close(); await bridge.close(); }
 });
@@ -324,7 +335,7 @@ test('the tool list check never starts the monitor', async () => {
 
     ready = true;
     assert.equal(await bridge.checkToolList(), true, 'a table that appeared while the service was down is announced');
-    changing.client.listTools = async () => ({ tools: [...TOOLS, { name: 'futureaide_run_agent', inputSchema: { type: 'object' } }] });
+    changing.client.listTools = async () => ({ tools: [...TOOLS, { name: 'fac_run', inputSchema: { type: 'object' } }] });
     const announced = new Promise(resolve => client.setNotificationHandler(ToolListChangedNotificationSchema, resolve));
     assert.equal(await bridge.checkToolList(), true, 'a serving service is compared, once a real call is up');
     await announced;
@@ -339,8 +350,9 @@ test('a refused list_changed notification is handled, never left unhandled', asy
   const onUnhandled = reason => unhandled.push(reason);
   process.on('unhandledRejection', onUnhandled);
   try {
+    await client.listTools();
     bridge.server.sendToolListChanged = async () => { throw new Error('transport closed'); };
-    changing.client.listTools = async () => ({ tools: [...TOOLS, { name: 'futureaide_run_agent', inputSchema: { type: 'object' } }] });
+    changing.client.listTools = async () => ({ tools: [...TOOLS, { name: 'fac_run', inputSchema: { type: 'object' } }] });
     const error = await bridge.checkToolList().then(() => null, reason => reason);
     assert.match(error?.message ?? '', /transport closed/, 'the refusal surfaces to whoever awaits the comparison');
     // The timer awaits the same promise, so nothing is ever left unhandled.
@@ -360,7 +372,7 @@ test('the tool list comparison never borrows the client a real call is using', a
     const connection = remote();
     connections.push(connection);
     // The comparison's own connection is the one that fails here.
-    if (connections.length === 2) connection.client.listTools = async () => { throw new Error('dead comparison'); };
+    if (connections.length === 4) connection.client.listTools = async () => { throw new Error('dead comparison'); };
     return connection.client;
   };
   const bridge = await startColdStartBridge({
@@ -370,27 +382,31 @@ test('the tool list comparison never borrows the client a real call is using', a
     status: async () => ({ ready: true }),
     ensure: async () => true,
     connect, log: () => {},
-    waitMs: 0, pollMs: 0,
+    waitMs: 60, pollMs: 0,
   });
   const { client, close } = await roundTrip(bridge.server);
   try {
-    assert.equal(connections.length, 1, 'startup opened one connection for the session');
+    assert.equal(connections.length, 0, 'initialization leaves the endpoint alone');
+    await client.callTool({ name: 'fac_status' });
     await client.listTools();
-    const sharedLists = connections[0].lists.length;
+    assert.equal(connections[0].lists.length, 0);
     await assert.rejects(bridge.checkToolList(), /dead comparison/);
-    assert.equal(connections.length, 2, 'the comparison opened a connection of its own');
-    assert.equal(connections[0].lists.length, sharedLists, 'the session client was never asked to list');
-    const status = await client.callTool({ name: 'futureaide_status', arguments: {} });
+    assert.equal(connections.length, 4, 'the comparison opened a connection of its own');
+    assert.equal(connections[0].lists.length, 0, 'the session client was never asked to list');
+    const status = await client.callTool({ name: 'fac_status', arguments: {} });
     assert.notEqual(status.isError, true, 'a failed comparison leaves tool calls working');
-    assert.equal(connections[0].calls.length, 1, 'and still on the session client, not a rebuilt one');
-    assert.equal(connections.length, 2, 'nothing was discarded');
+    assert.equal(connections[0].calls.length, 2, 'and still on the session client, not a rebuilt one');
+    assert.equal(connections.length, 4, 'nothing was discarded');
   } finally { await close(); await bridge.close(); }
 });
 
 test('closing the bridge closes both the client and the roster handle', async () => {
   const { bridge, store } = await bridgeWith();
+  const { client } = await roundTrip(bridge.server);
+  await client.listTools();
   await bridge.close();
   assert.equal(store.closed, 1);
+  await client.close();
 });
 
 test('a bridge without configuration reports that instead of serving silence', async () => {
@@ -401,11 +417,11 @@ test('a bridge without configuration reports that instead of serving silence', a
     log: message => events.push(message),
   });
   assert.equal(bridge.ready, false);
-  assert.match(events.join('\n'), /config-missing/);
   const { client, close } = await roundTrip(bridge.server);
   try {
-    await assert.rejects(client.listTools(), /configuration|unavailable/);
-    const result = await client.callTool({ name: 'futureaide_status', arguments: {} });
+    await assert.rejects(client.listTools(), { code: -32002 });
+    const result = await client.callTool({ name: 'fac_status', arguments: {} });
     assert.equal(JSON.parse(result.content[0].text).error.code, 'configuration-unavailable');
+    assert.match(events.join('\n'), /config-missing/);
   } finally { await close(); await bridge.close(); }
 });

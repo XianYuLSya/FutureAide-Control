@@ -20,9 +20,10 @@ import {
   permissionSupportFromHelp, probeClaudeCli, readClaudeTurn, startClaudeTurn, WORKER_HEARTBEAT_MS,
 } from '../src/claude-cli-runner.mjs';
 
-import { LEGACY_TOOLS, MANAGED_TOOLS } from '../src/tool-contract.mjs';
+import { LEGACY_TOOLS, MANAGED_TOOLS, V25_TOOLS } from '../src/tool-contract.mjs';
 
-const expectedManagedTools = [...new Set([...MANAGED_TOOLS, ...LEGACY_TOOLS])]
+const directConfig = { cliRoutes: { 'claude-cli': 'direct' } };
+const expectedManagedTools = [...new Set([...MANAGED_TOOLS, ...V25_TOOLS, ...LEGACY_TOOLS])]
   .map(name => 'mcp__futureaide__' + name);
 const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixture = path.join(projectRoot, 'fixtures', 'claude-cli.mjs');
@@ -65,7 +66,7 @@ function run(directory, { scenario = 'ok', message = 'Do the task.', spawnWorker
   if (scenario === 'hang') hanging.push(directory);
   process.env.FAKE_CLAUDE_SCENARIO = scenario;
   process.env.FAKE_CLAUDE_RECEIPT_DIR = path.join(directory, 'receipts');
-  return startClaudeTurn({ directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
+  return startClaudeTurn({ config: directConfig, directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
     message, mcpConfig: MCP_CONFIG, ...rest }, { spawnWorker }).then(async started => {
     // The detached worker reads FAKE_CLAUDE_SCENARIO when it spawns. Do not let the
     // next case replace that environment before this worker has really started.
@@ -114,7 +115,7 @@ function stubCli({ status = { loggedIn: true, authMethod: 'claude.ai', subscript
 
 test('probeClaudeCli returns the CLI and its auth status without reading credentials', async () => {
   const { exec, calls } = stubCli();
-  const probe = await probeClaudeCli({ findCli: async () => 'D:\\tools\\claude.exe', exec });
+  const probe = await probeClaudeCli({ config: directConfig, findCli: async () => 'D:\\tools\\claude.exe', exec });
   assert.equal(probe.cli, 'D:\\tools\\claude.exe');
   assert.equal(probe.auth.subscriptionType, 'max');
   assert.equal(probe.auth.authMethod, 'claude.ai');
@@ -129,7 +130,7 @@ test('probeClaudeCli reads the pretty-printed status the real CLI prints', async
   // The installed CLI indents its JSON over many lines; a line-only reader misses it.
   const { exec } = stubCli({ status: { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max',
     configDirectory: 'C:\\Users\\x\\.claude' } });
-  const probe = await probeClaudeCli({ findCli: async () => 'claude.exe', exec });
+  const probe = await probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe', exec });
   assert.equal(probe.auth.loggedIn, true);
   assert.equal(probe.auth.subscriptionType, 'max');
 });
@@ -139,53 +140,45 @@ test('a nonzero auth probe or a host-only prompt target is not ready', async () 
   const exec = async () => { throw Object.assign(new Error('status failed'), {
     code: 2, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }),
   }); };
-  await assert.rejects(probeClaudeCli({ findCli, exec }), { code: 'claude-cli-probe-failed' });
-  await assert.rejects(probeClaudeCli({ findCli, exec: stubCli({ help: HELP_OK.replace(' or "none"', '') }).exec }),
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli, exec }), { code: 'claude-cli-probe-failed' });
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli, exec: stubCli({ help: HELP_OK.replace(' or "none"', '') }).exec }),
     { code: 'claude-cli-permission-prompts-unavailable' });
 });
 
 test('probeClaudeCli refuses an API-key or cloud sign-in instead of billing another route', async () => {
   for (const authMethod of ['apiKey', 'api_key', 'bedrock', 'vertex', 'gateway', 'cloud', 'weird-unknown']) {
-    await assert.rejects(probeClaudeCli({
-      findCli: async () => 'claude.exe', exec: stubCli({ status: { loggedIn: true, authMethod } }).exec,
+    await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe', exec: stubCli({ status: { loggedIn: true, authMethod } }).exec,
     }), error => error.code === 'claude-cli-auth-unsupported', authMethod);
   }
   for (const authMethod of ['claude.ai', 'oauth', 'claude.ai (subscription)']) {
-    const probe = await probeClaudeCli({
-      findCli: async () => 'claude.exe', exec: stubCli({ status: { loggedIn: true, authMethod } }).exec,
+    const probe = await probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe', exec: stubCli({ status: { loggedIn: true, authMethod } }).exec,
     });
     assert.equal(probe.auth.authMethod, authMethod);
   }
 });
 
 test('probeClaudeCli refuses a missing CLI with a concrete code', async () => {
-  await assert.rejects(probeClaudeCli({ findCli: async () => undefined, exec: async () => { throw new Error('unused'); } }),
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => undefined, exec: async () => { throw new Error('unused'); } }),
     error => error.code === 'claude-cli-not-found');
 });
 
 test('probeClaudeCli reports a signed-out CLI and an unreadable one separately', async () => {
-  await assert.rejects(probeClaudeCli({
-    findCli: async () => 'claude.exe', exec: stubCli({ status: { loggedIn: false } }).exec,
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe', exec: stubCli({ status: { loggedIn: false } }).exec,
   }), error => error.code === 'claude-cli-auth-required');
-  await assert.rejects(probeClaudeCli({
-    findCli: async () => 'claude.exe', exec: stubCli({ statusText: 'not json at all' }).exec,
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe', exec: stubCli({ statusText: 'not json at all' }).exec,
   }), error => error.code === 'claude-cli-probe-failed');
-  await assert.rejects(probeClaudeCli({
-    findCli: async () => 'claude.exe', exec: stubCli({ helpCode: 1 }).exec,
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe', exec: stubCli({ helpCode: 1 }).exec,
   }), error => error.code === 'claude-cli-probe-failed');
 });
 
 test('probeClaudeCli refuses a CLI that cannot do auto without prompts', async () => {
-  await assert.rejects(probeClaudeCli({
-    findCli: async () => 'claude.exe',
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe',
     exec: stubCli({ help: '--permission-mode <mode>  Permission mode (choices: "manual", "plan")\n--permission-prompts <target>  Who answers' }).exec,
   }), error => error.code === 'claude-cli-permission-mode-unavailable');
-  await assert.rejects(probeClaudeCli({
-    findCli: async () => 'claude.exe',
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe',
     exec: stubCli({ help: '--permission-mode <mode>  Permission mode (choices: "manual", "auto")' }).exec,
   }), error => error.code === 'claude-cli-permission-prompts-unavailable');
-  await assert.rejects(probeClaudeCli({
-    findCli: async () => 'claude.exe',
+  await assert.rejects(probeClaudeCli({ config: directConfig, findCli: async () => 'claude.exe',
     exec: stubCli({ help: '--permission-prompts <target>  Who answers permission prompts' }).exec,
   }), error => error.code === 'claude-cli-permission-mode-unavailable');
 });
@@ -806,7 +799,7 @@ test('one accepted request spawns exactly one worker and writes the private file
   const directory = await scratch('files');
   let spawned = 0;
   const spawnWorker = async () => { spawned += 1; return { pid: process.pid }; };
-  const started = await startClaudeTurn({ directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
+  const started = await startClaudeTurn({ config: directConfig, directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
     message: 'hello', mcpConfig: MCP_CONFIG }, { spawnWorker });
   assert.equal(spawned, 1);
   assert.equal(started.duplicate, false);
@@ -824,7 +817,7 @@ test('one accepted request spawns exactly one worker and writes the private file
 test('a refused preparation never spawns a worker and leaves a terminal claim', async () => {
   const directory = await scratch('write-blocked');
   let spawned = 0, asked = 0;
-  await assert.rejects(startClaudeTurn({ directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
+  await assert.rejects(startClaudeTurn({ config: directConfig, directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
     message: 'hello', mcpConfig: MCP_CONFIG,
     writeBlockReason: () => { asked += 1; return 'dispatch-expired'; } },
   { spawnWorker: async () => { spawned += 1; return { pid: process.pid }; } }),
@@ -837,7 +830,7 @@ test('a refused preparation never spawns a worker and leaves a terminal claim', 
   assert.equal(turn.error.notSent, true);
   // The prepared files are the record of a turn that never began: a re-dispatch of the
   // same content reports that refusal instead of starting anything.
-  const replay = await startClaudeTurn({ directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
+  const replay = await startClaudeTurn({ config: directConfig, directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
     message: 'hello', mcpConfig: MCP_CONFIG }, { spawnWorker: async () => { spawned += 1; return { pid: process.pid }; } });
   assert.deepEqual([replay.accepted, replay.duplicate, replay.state], [false, true, 'failed']);
   assert.equal(spawned, 0, 'a refused turn is never retried as a new process');
@@ -845,7 +838,7 @@ test('a refused preparation never spawns a worker and leaves a terminal claim', 
 
 test('a worker that cannot be started is recorded failed, not left running', async () => {
   const directory = await scratch('spawn-fail');
-  await assert.rejects(startClaudeTurn({ directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
+  await assert.rejects(startClaudeTurn({ config: directConfig, directory, cli: fixtureCli, workspace: directory, sessionId: SESSION,
     message: 'hello' }, { spawnWorker: async () => { throw new Error('spawn refused'); } }),
   error => error.code === 'claude-cli-spawn-failed');
   const turn = await readClaudeTurn(directory);

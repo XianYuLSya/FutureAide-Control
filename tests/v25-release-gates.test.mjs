@@ -176,7 +176,7 @@ test('R04 scans the Git public projection, isolated tests and the actual unpacke
     publicFiles.filter(file => packagePaths.has(file) || /^(assets|fixtures|scripts|src)\//.test(file)).sort(),
     'The actual npm archive must contain exactly the approved distribution files');
   const readJson = (root, file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
-  assert.equal(manifest.version, '2.7.1');
+  assert.equal(manifest.version, '3.0.0');
   for (const file of ['package.json', '.codex-plugin/plugin.json', '.claude-plugin/plugin.json']) {
     assert.equal(readJson(packRoot, file).version, manifest.version, file);
   }

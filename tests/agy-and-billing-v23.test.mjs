@@ -12,17 +12,17 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import { TARGETS, resolveBackend } from '../src/agent-backend.mjs';
+import { createAgyCliBackend } from '../src/agy-cli-backend.mjs';
 import {
   AGY_CLI_FALLBACK_MODELS,
-  DEFAULT_TURN_TIMEOUT_MS,
   applyAgyLine,
   buildAgyCliArgs,
   createAgyTurnState,
   findAgyCli,
   parseAgyModelsOutput,
+  probeAgyCli,
   processAlive,
   readAgyCliModels,
-  resolveTurnTimeoutMs,
 } from '../src/agy-cli-runner.mjs';
 import {
   resolveConversationId,
@@ -73,7 +73,7 @@ async function ownerWait(t, service, extra) {
   await server.connect(left);
   await client.connect(right);
   return async selection => {
-    const result = await client.callTool({ name: 'futureaide_wait', arguments: { ...selection, timeout_seconds: 0 } });
+    const result = await client.callTool({ name: 'fac_wait', arguments: { ...selection, timeout_seconds: 0 } });
     const payload = JSON.parse(result.content[0].text);
     assert.notEqual(result.isError, true, JSON.stringify(payload));
     return payload;
@@ -112,11 +112,6 @@ test('agy-cli: discovery precedence, real `agy models` parsing and tier-aware ar
   const root = await makeTempDir(t, 'catalog-');
 
   assert.ok(TARGETS.includes('agy-cli'), 'TARGETS must include agy-cli');
-  assert.equal(DEFAULT_TURN_TIMEOUT_MS, 30 * 60 * 1000);
-  assert.equal(resolveTurnTimeoutMs({}), 30 * 60 * 1000);
-  assert.equal(resolveTurnTimeoutMs({ config: { turnTimeoutMinutes: 10 } }), 10 * 60 * 1000);
-  assert.equal(resolveTurnTimeoutMs({ timeoutMinutes: 2, config: { turnTimeoutMinutes: 10 } }), 2 * 60 * 1000);
-  assert.equal(resolveTurnTimeoutMs({ timeoutMs: 450, timeoutMinutes: 2 }), 450);
 
   // Discovery precedence: explicitPath -> env.AGY_CLI -> PATH -> %LOCALAPPDATA%\agy\bin\agy.exe -> ~/.local/bin/agy
   const fakeLocalAppData = path.join(root, 'LocalAppData');
@@ -146,6 +141,30 @@ test('agy-cli: discovery precedence, real `agy models` parsing and tier-aware ar
   );
   // Ensure homedir() fallback works without hardcoded usernames
   assert.ok(typeof homedir() === 'string' && homedir().length > 0);
+
+  const fakeVersionCli = path.join(root, 'version.mjs');
+  await writeFile(fakeVersionCli, `
+if (process.argv.slice(2).join(' ') !== '--version') process.exit(64);
+console.log('agy 1.5.24');
+`, 'utf8');
+  const probeDeps = {
+    config: { agyCliPath: fakeVersionCli },
+    resolveRoute: async () => ({ ok: true, mode: 'direct' }),
+  };
+  const version = await probeAgyCli(probeDeps);
+  const backend = await createAgyCliBackend({}, probeDeps).probe();
+  const legacy = await createAgyCliBackend({}, { runner: {
+    probeAgyCli: async () => ({ ok: true, auth: { loggedIn: true } }),
+  } }).probe();
+  assert.equal(version.ok, true);
+  assert.equal(version.version, 'agy 1.5.24');
+  assert.equal(backend.identity.application, 'agy-cli');
+  assert.deepEqual([version.authReady, backend.authReady, legacy.authReady], [null, null, null]);
+  assert.equal(version.auth.loggedIn, null);
+  const blockedDeps = { ...probeDeps, resolveRoute: async () => ({ ok: false, code: 'proxy-required' }) };
+  const blocked = await probeAgyCli(blockedDeps);
+  assert.deepEqual([blocked.ok, blocked.code, blocked.authReady], [false, 'proxy-required', null]);
+  await assert.rejects(() => createAgyCliBackend({}, blockedDeps).probe(), { code: 'proxy-required', authReady: null });
 
   // Parse real `agy models` <id>\t<Display Name> output and sort `-high` first per family
   const sampleModelsStdout = [
@@ -370,7 +389,7 @@ process.stdout.write(JSON.stringify({
     conversation_id: convId,
     status: 'SUCCESS',
     response: convIn ? 'Turn 2 done' : 'Asked parent',
-    duration_seconds: convIn ? 1.75 : 1.25,
+    duration_seconds: convIn ? 901.75 : 1.25,
     usage: convIn
       ? { input_tokens: 300, output_tokens: 120, cache_read_tokens: 50, total_tokens: 470 }
       : { input_tokens: 200, output_tokens: 60, cache_read_tokens: 40, total_tokens: 300 },
@@ -481,13 +500,16 @@ process.stdout.write(JSON.stringify({
   assert.ok(convFlagIdx >= 0);
   assert.equal(argvEntries[1].args[convFlagIdx + 1], 'agy-conv-session-777');
 
-  // Verify cumulative usage across Turn 1 (300 total, 1.25s) + Turn 2 (470 total, 1.75s) = 770 total, 3.0s
+  const usageSnapshots = Object.values(service.store.backendState(leadRecord.agentId).requests);
+  const wallMs = usageSnapshots.reduce((total, { usageSample }) => total +
+    Date.parse(usageSample.executionEndedAt) - Date.parse(usageSample.executionStartedAt), 0);
+  assert.ok(wallMs > 0);
   assert.deepEqual(completedLead.task.usage, {
-    inputTokens: 500,
-    outputTokens: 180,
-    cachedTokens: 90,
-    totalTokens: 770,
-    durationSec: 3,
+    inputTokens: 300,
+    outputTokens: 120,
+    cachedTokens: 50,
+    totalTokens: 470,
+    durationSec: Math.round(wallMs / 10) / 100,
   });
 
   // Verify offline fallback in antigravity-caller-bootstrap when HTTP server is closed!
@@ -550,10 +572,10 @@ process.stdout.write(JSON.stringify({
 });
 
 // ---------------------------------------------------------------------------
-// 3. Unified 3-CLI usage billing + boardSnapshot + millisecond turn-timeout fuse
+// 3. Unified 3-CLI usage billing + boardSnapshot + explicit stop
 // ---------------------------------------------------------------------------
 
-test('billing & turn-timeout: codex-cli, claude-cli, and agy-cli extract unified usage, accumulate across tasks, and trip turn-timeout fuse', async t => {
+test('billing and unlimited turns: codex-cli, claude-cli, and agy-cli accumulate usage and stop live process trees', async t => {
   const root = await makeTempDir(t, 'billing-timeout-');
   const workspace = path.join(root, 'workspace');
   const stateDir = path.join(root, 'state');
@@ -778,6 +800,7 @@ if (prompt.includes('HANG_FOREVER:')) {
   setInterval(() => {}, 1000);
   await new Promise(() => {});
 } else {
+  const resumed = args.includes('--conversation');
   process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'agy-bill-1', init: { model: 'gemini-4-neon-high' } }) + '\\n');
   await submitCliCallback({
     roster: process.env.FUTUREAIDE_ROSTER_PATH,
@@ -796,8 +819,10 @@ if (prompt.includes('HANG_FOREVER:')) {
       conversation_id: 'agy-bill-1',
       status: 'SUCCESS',
       response: 'agy ok',
-      duration_seconds: 1.8,
-      usage: { input_tokens: 180, output_tokens: 70, cache_read_tokens: 50, total_tokens: 300 },
+      duration_seconds: resumed ? 901.8 : 1.8,
+      usage: resumed
+        ? { input_tokens: 340, output_tokens: 145, cache_read_tokens: 125, total_tokens: 485 }
+        : { input_tokens: 180, output_tokens: 70, cache_read_tokens: 50, total_tokens: 300 },
     },
   }) + '\\n');
 }
@@ -868,7 +893,9 @@ if (prompt.includes('HANG_FOREVER:')) {
 
   assert.deepEqual(codexRec.usage, { inputTokens: 120, outputTokens: 45, cachedTokens: 35, totalTokens: 165, durationSec: 1.4 });
   assert.deepEqual(claudeRec.usage, { inputTokens: 150, outputTokens: 60, cachedTokens: 40, totalTokens: 260, durationSec: 2.15 });
-  assert.deepEqual(agyRec.usage, { inputTokens: 180, outputTokens: 70, cachedTokens: 50, totalTokens: 300, durationSec: 1.8 });
+  const { durationSec: firstAgyWall, ...firstAgyTokens } = agyRec.usage;
+  assert.deepEqual(firstAgyTokens, { inputTokens: 180, outputTokens: 70, cachedTokens: 50, totalTokens: 300 });
+  assert.ok(firstAgyWall > 0);
 
   // Run a 2nd task on persistent `c-agy` and verify `record.usage` accumulates Task 1 + Task 2!
   const rAgy2 = await service.send({ name: 'c-agy', message: 'Bill task 2' }, extra);
@@ -878,16 +905,14 @@ if (prompt.includes('HANG_FOREVER:')) {
     await service.flushSettlements?.();
     await service.poll(agyRec.agentId);
     const cur = service.store.get(agyRec.agentId);
-    return cur?.state === 'idle' && cur?.usage?.totalTokens === 600 ? cur : null;
+    return cur?.state === 'idle' && cur?.usage?.totalTokens === 485 ? cur : null;
   }, { label: 'c-agy task 2 cumulative usage' });
 
-  assert.deepEqual(agyAfterTask2.usage, {
-    inputTokens: 360,
-    outputTokens: 140,
-    cachedTokens: 100,
-    totalTokens: 600,
-    durationSec: 3.6,
-  });
+  const { durationSec: allAgyWall, ...allAgyTokens } = agyAfterTask2.usage;
+  const { durationSec: secondAgyWall, ...secondAgyTokens } = agyAfterTask2.task.usage;
+  assert.deepEqual(allAgyTokens, { inputTokens: 340, outputTokens: 145, cachedTokens: 125, totalTokens: 485 });
+  assert.deepEqual(secondAgyTokens, { inputTokens: 160, outputTokens: 75, cachedTokens: 75, totalTokens: 185 });
+  assert.ok(secondAgyWall > 0 && Math.abs(allAgyWall - (firstAgyWall + secondAgyWall)) <= 0.011);
 
   // Verify publicResult (`list`) and `boardSnapshot()` expose normalized usage
   const listed = await service.list(extra, { scope: 'all', state: 'idle' });
@@ -899,39 +924,36 @@ if (prompt.includes('HANG_FOREVER:')) {
   assert.deepEqual(boardMembers.find(m => m.name === 'c-claude')?.usage, claudeRec.usage);
   assert.deepEqual(boardMembers.find(m => m.name === 'c-agy')?.usage, agyAfterTask2.usage);
 
-  // Millisecond turn-timeout fuse across all 3 CLIs: kills process tree + grandchild and marks state='failed', error.code='turn-timeout'
+  // Exercise old inputs against real fake CLI process trees, then stop each explicitly.
   for (const target of ['codex-cli', 'claude-cli', 'agy-cli']) {
-    const pidFile = path.join(root, `hang-${target}.pid`);
-    const agentName = `timeout-${target}`;
+    const pidFile = path.join(root, 'hang-' + target + '.pid');
+    const agentName = 'timeout-' + target;
     await service.run({
-      name: agentName,
-      target,
-      lifetime: 'persistent',
-      timeoutMs: 350,
-      message: `HANG_FOREVER:${pidFile}`,
+      name: agentName, target, lifetime: 'persistent', timeoutMs: 350,
+      message: 'HANG_FOREVER:' + pidFile,
     }, extra);
 
-    const rec = service.store.list().find(r => r.name === agentName);
+    const rec = service.store.list().find(record => record.name === agentName);
     assert.ok(rec);
-
-    const failedRec = await pollUntil(async () => {
+    let grandPid;
+    try {
+      grandPid = await pollUntil(async () => {
+        await service.poll(rec.agentId);
+        return Number(await readFile(pidFile, 'utf8').catch(() => '')) || null;
+      }, { timeoutMs: 12000, label: target + ' starts a child' });
+      await new Promise(resolve => setTimeout(resolve, 1200));
       await service.poll(rec.agentId);
-      const cur = service.store.get(rec.agentId);
-      return cur?.state === 'failed' ? cur : null;
-    }, { timeoutMs: 12000, label: `${target} turn-timeout state=failed` });
-
-    const lastDispatch = failedRec.task?.dispatches?.at(-1);
-    const errCode = failedRec.error?.code ?? lastDispatch?.failure?.code ?? lastDispatch?.error?.code;
-    assert.equal(errCode, 'turn-timeout', `${target} must fail with code 'turn-timeout'`);
-
-    const grandPidRaw = await readFile(pidFile, 'utf8').catch(() => '');
-    if (grandPidRaw.trim()) {
-      const grandPid = Number(grandPidRaw.trim());
-      await pollUntil(() => !processAlive(grandPid), {
-        timeoutMs: 5000,
-        label: `${target} grandchild killed by killProcessCage on turn-timeout`,
-      });
+      assert.equal(service.store.get(rec.agentId).state, 'running');
+      assert.ok(processAlive(grandPid), target + ' crossed the former task deadline');
+    } finally {
+      const stopped = await service.cancel({ name: agentName }, extra);
+      assert.equal(stopped.queued, true, JSON.stringify(stopped));
+      await pollUntil(async () => {
+        await service.poll(rec.agentId);
+        return service.store.get(rec.agentId).state === 'cancelled';
+      }, { timeoutMs: 10000, label: target + ' stop verified' });
     }
+    await pollUntil(() => !processAlive(grandPid), { timeoutMs: 5000, label: target + ' grandchild stopped' });
   }
 });
 

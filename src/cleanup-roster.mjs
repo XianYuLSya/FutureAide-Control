@@ -1,27 +1,12 @@
 import { ACTIVE_TARGETS } from './config.mjs';
 import { answerOutcome, unsentExpiredAnswer, cancelledUnsentAnswer } from './cleanup-input-receipts.mjs';
-import { DatabaseSync } from 'node:sqlite';
 import { forgetUnsentStep } from './cleanup-roster-transaction.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { sameCodexDomain } from './codex-domain.mjs';
 import { lstat, realpath, readdir, rm } from 'node:fs/promises';
-import { rosterTreeFromSnapshot, claimRosterTree, readRosterTicket, listRosterTickets, verifyRosterTicket, releaseRosterTicket, readRosterTree, readRosterArchives, voidRosterRecipient, recordRosterStep, rosterSteps, completeRosterTicket, takeRosterReleasedBytes } from './cleanup-roster-transaction.mjs';
+import { readInventoryTrees, claimRosterTree, readRosterTicket, listRosterTickets, verifyRosterTicket, releaseRosterTicket, readRosterTree, readRosterArchives, voidRosterRecipient, recordRosterStep, rosterSteps, completeRosterTicket, takeRosterReleasedBytes } from './cleanup-roster-transaction.mjs';
 
-// Preview must not run roster migrations, change WAL settings, or create a database.
-function snapshot(filename) {
-  const db = new DatabaseSync(filename, { readOnly: true });
-  try {
-    db.exec('BEGIN');
-    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
-    if (!tables.has('agents') || !tables.has('owners')) throw new Error('roster schema lacks agents or owners');
-    const read = table => tables.has(table) ? db.prepare(`SELECT * FROM ${table}`).all() : [];
-    const result = Object.fromEntries(['agents', 'owners', 'backend_state', 'submissions', 'supplements', 'agent_history'].map(table => [table, read(table)]));
-    result.tables = [...tables];
-    db.exec('COMMIT');
-    return result;
-  } finally { db.close(); }
-}
 const parse = value => value == null ? undefined : JSON.parse(value);
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 // Polling metadata does not represent a new accepted business action. Keep all
@@ -239,27 +224,20 @@ export function createRosterCleanup(config, { desktop } = {}) {
   const root = path.resolve(config.stateDirectory);
   const now = () => typeof config.cleanupNow === 'function' ? config.cleanupNow() : Date.now();
   async function inventory({agentId}={}) {
-    let data;
-    try { data = snapshot(filename); }
+    let snapshot;
+    try { snapshot = readInventoryTrees(filename, agentId); }
     catch (error) { return { items: [], complete: false, reason: `roster-read-failed: ${error.message}` }; }
     try {
-      const records = data.agents.map(row => ({ ...parse(row.body), agentId: row.id, ownerId: row.owner, name: row.name }));
-      const owners = new Map(data.owners.map(row => [row.id, parse(row.body)]));
-      const states = new Map(data.backend_state.map(row => [row.agent, parse(row.body)]));
-      const ids = new Set(records.map(record => record.agentId));
-      const roots = records.filter(record => !record.parentAgentId || !ids.has(record.parentAgentId));
       const items = [];
-      for (const record of roots) {
-        if(agentId && record.agentId!==agentId)continue;
-        const tree = [record];
-        for (let i = 0; i < tree.length; i++) {
-          for (const child of records.filter(candidate => candidate.parentAgentId === tree[i].agentId)) {
-            if (!tree.includes(child)) tree.push(child);
-          }
-        }
-        const treeIds = tree.map(entry => entry.agentId).sort();
-        const related = table => data[table].filter(row => treeIds.includes(row.agent));
-        const rosterVersion = hash(businessValue({ tree, backend: treeIds.map(id => states.get(id)), submissions: related('submissions'), supplements: related('supplements'), history: related('agent_history') }));
+      const { complete, tables } = snapshot;
+      for (const { rootId, data, rosterFingerprint, order } of snapshot.trees) {
+        const members = new Map(data.agents.map(row => [row.id, { ...parse(row.body), agentId: row.id, ownerId: row.owner, name: row.name }]));
+        const tree = order.map(id => members.get(id));
+        const record = members.get(rootId);
+        const owners = new Map(data.owners.map(row => [row.id, parse(row.body)]));
+        const states = new Map(data.backend_state.map(row => [row.agent, parse(row.body)]));
+        const treeIds = [...order].sort();
+        const rosterVersion = hash(businessValue({ tree, backend: treeIds.map(id => states.get(id)), submissions: data.submissions, supplements: data.supplements, history: data.agent_history }));
         const target = record.target ?? 'dsh';
         const natives = [];
         for (const member of tree) {
@@ -284,7 +262,7 @@ export function createRosterCleanup(config, { desktop } = {}) {
           && tree.every(member => member.ownerId === record.ownerId);
         const observedAt=now();
         const rule = assess(tree,data,ownerDeleted,observedAt,config,natives,states);
-        const schemaReady=['agents','owners','backend_state','submissions','supplements','agent_history','leases'].every(table => data.tables.includes(table));
+        const schemaReady=['agents','owners','backend_state','submissions','supplements','agent_history','leases'].every(table => tables.includes(table));
         const firstEligible = running === false && rule.safe === true && schemaReady;
         const eligible = firstEligible && (rule.immediate || (rule.since !== null && observedAt >= rule.since + rule.observationMs));
         items.push({ id: record.agentId, kind: 'managed-agent', root, agentId: record.agentId,
@@ -294,12 +272,9 @@ export function createRosterCleanup(config, { desktop } = {}) {
           lastActivityAt: rule.since === null || rule.since === undefined ? null : new Date(rule.since).toISOString(), eligible, firstEligible,
           ...(firstEligible && !rule.immediate && rule.since === null ? { observationMs:rule.observationMs } : {}),
           reason: !schemaReady ? 'roster-schema-incomplete' : running === false ? rule.reason : (natives.find(n => n.running !== false)?.reason ?? 'activity-unverified'),
-          rosterFingerprint: rosterTreeFromSnapshot(data, record.agentId).fingerprint,
+          rosterFingerprint,
           natives, ownerStatus, ownerDeleted, record, records:tree, backendStates:Object.fromEntries(tree.map(member => [member.agentId,states.get(member.agentId)])) });
       }
-      // A parent cycle cannot be represented as a rooted tree; report an incomplete scan.
-      const represented = new Set(items.flatMap(item => item.records.map(record => record.agentId)));
-      const complete = agentId ? roots.some(r=>r.agentId===agentId) : represented.size === records.length;
       return { items, complete, ...(complete ? {} : { reason: 'roster-tree-cycle-or-unreachable-record' }) };
     } catch (error) { return { items: [], complete: false, reason: `roster-schema-or-data-invalid: ${error.message}` }; }
   }

@@ -28,7 +28,7 @@ const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const builders = [createCodexCliBackend, createClaudeCliBackend, createAgyCliBackend];
 const readers = [readCodexTurn, readClaudeTurn, readAgyTurn];
 const cancellers = [cancelCodexTurn, cancelClaudeTurn, cancelAgyTurn];
-const managementTools = ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'].map(name => 'futureaide_' + name);
+const managementTools = ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'].map(name => 'fac_' + name);
 const managedTools = [...managementTools, 'ask_parent', 'feedback', 'report_parent'].sort();
 const currentRequest = record => record.task.dispatches.at(-1).requestId;
 const binding = record => ({ agentId: record.agentId, taskId: record.task.taskId,
@@ -152,8 +152,8 @@ test('H02 headless backends consume exact question IDs and MCP and CLI expose th
 test('H05 matches a real roster listener and persists scoped offline posts through rediscovery', async t => {
   const box = await seedRoster(t);
   const { root, store, insert, cleanup } = box;
-  const lead = insert('lead', { role: '团队长' });
-  const caller = insert('section', { role: '团队长', parent: lead, ownerId: 'owner-section' });
+  const lead = insert('lead', { role: 'sample-role-c' });
+  const caller = insert('section', { role: 'sample-role-c', parent: lead, ownerId: 'owner-section' });
   const worker = insert('worker', { parent: caller, ownerId: 'owner-leaf' });
   const sibling = insert('sibling', { parent: lead });
   const foreign = insert('foreign', { ownerId: 'owner-foreign' });
@@ -202,14 +202,14 @@ test('H05 matches a real roster listener and persists scoped offline posts throu
   report = await startReportService({ port: 0, store, antigravityCallerTokenFile: desktopFile,
     management: scopedManagement({ service }) });
   try {
-    assert.ok((await bridge.listTools()).some(tool => tool.name === 'futureaide_run'));
+    assert.ok((await bridge.listTools()).some(tool => tool.name === 'fac_run'));
     assert.deepEqual(body(await bridge.callTool('futureaide_board_read')), { messages: [], latestSeq: urgent.seq });
     const tokenInfo = JSON.parse(await readFile(report.managedCliTokenFile, 'utf8'));
     await writeFile(report.managedCliTokenFile, JSON.stringify({ ...tokenInfo, token: 'expired-test-token' }));
     assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), managedTools);
     assert.equal(diagnostics.at(-1), 'managed-cli-token-rejected (HTTP 401)');
     await writeFile(report.managedCliTokenFile, JSON.stringify(tokenInfo));
-    assert.ok((await bridge.listTools()).some(tool => tool.name === 'futureaide_run'));
+    assert.ok((await bridge.listTools()).some(tool => tool.name === 'fac_run'));
     assert.ok(!diagnostics.some(code => code.includes(root) || code.includes(tokenInfo.token)));
   } finally { await report.close(); }
 
@@ -390,20 +390,20 @@ test('H06 headless CLI transports enforce roster roles, scoped dispatch and sepa
 
   for (const [index, target] of targets.entries()) {
     const leaf = insert('leaf-' + index, { target });
-    const reviewer = insert('reviewer-' + index, { target, role: '审查员' });
-    const scout = insert('scout-' + index, { parent: reviewer, target: 'codex-cli', role: '调查员', readOnlyScout: true });
-    const lead = insert('lead-' + index, { target, role: '团队长' });
+    const reviewer = insert('reviewer-' + index, { target, role: 'sample-role-d' });
+    const scout = insert('scout-' + index, { parent: reviewer, target: 'codex-cli', role: 'sample-role-g', readOnlyScout: true });
+    const lead = insert('lead-' + index, { target, role: 'sample-role-c' });
     for (const record of [leaf, reviewer, lead]) {
       const client = await connectStdio(record, store.location, desktopFile);
       const call = (name, args) => client.callTool({ name, arguments: args });
       try {
         assert.deepEqual(names(await client.listTools()), managedTools, target + '/' + record.name);
-        assert.equal(body(await call('futureaide_list', { scope: 'all' })).error.code, 'permission-denied');
+        assert.equal(body(await call('fac_list', { scope: 'all' })).error.code, 'permission-denied');
         assert.equal(body(await call('futureaide_list_agents', { scope: 'all' })).error.code, 'permission-denied');
         assert.equal(body(await call('futureaide_cancel_agent', { name: 'leaf-' + index })).error.code, 'permission-denied');
         if (record !== reviewer) continue;
 
-        const run = args => call('futureaide_run', { name: scout.name, message: 'Read files', ...args });
+        const run = args => call('fac_run', { name: scout.name, message: 'Read files', ...args });
         const before = writes.length;
         for (const args of [{ name: leaf.name }, { name: lead.name }]) {
           assert.equal(body(await run(args)).error.code, 'permission-denied');

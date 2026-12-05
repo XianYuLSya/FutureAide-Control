@@ -32,7 +32,7 @@ test('board prompt identifies the owner and ends standby on a closed task with n
   assert.equal(ownerDisplayName, 'owner');
   const prompt = boardPrompt(ownerDisplayName, '接口字段已变更');
   assert.match(prompt, /来自 owner.*\n接口字段已变更/);
-  assert.match(prompt, /仅在.*明确提问.*接口变更.*futureaide_board.*回帖/);
+  assert.match(prompt, /仅在.*明确提问.*接口变更.*fac_board.*回帖/);
   assert.match(prompt, /纯确认或待命.*禁止.*@/);
   assert.match(prompt, /原任务已结案且无需回复时，结束待命/);
 });

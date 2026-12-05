@@ -3,7 +3,7 @@
 // Owns one private turn directory:
 //   1. Claims workerPid in turn.json and state.json.
 //   2. Enforces fail-closed proxy reachability BEFORE spawning codex.exe.
-//   3. Spawns codex.exe with clean FAswitch/manual proxy env, piping prompt.txt on stdin.
+//   3. Spawns codex.exe with the configured proxy environment, piping prompt.txt on stdin.
 //   4. Folds JSONL events into state.json atomically with heartbeat, and writes terminal
 //      state (or terminal.json if Windows keeps state.json locked) on exit.
 import { compactSwitchLaunchRefusal, compactSwitchRefusal } from './compact-switch-managed.mjs';
@@ -12,23 +12,26 @@ import { open, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { buildCliProxyEnv, checkProxyReachable, redactConfiguredProxyUrl } from './cli-proxy.mjs';
 import { killProcessCage } from './process-cage.mjs';
+import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
+import { openTurnFinalReceipt, watchTurnLines } from './turn-final-receipt.mjs';
 import { createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
+import { watchWorkerExit } from './worker-exit-signal.mjs';
 import {
-  CANCEL_CONFIRM_MS,
   CODEX_TURN_FILES,
   CODEX_WORKER_ERROR_PREFIX,
   WORKER_HEARTBEAT_MS,
   applyCodexLine,
   buildCodexCliArgs,
   codexLaunchEnvironment,
+  canResumeCodexThread,
+  codexCallbackPrompt,
+  resolveCodexTurnRoute,
   codexStateDiagnostic,
   codexTurnOutcome,
   createCodexTurnState,
   isCodexStateFileBusy,
-  killProcessTree,
-  resolveTurnTimeoutMs,
+  readTurnRecord,
   runDetachedCodexTurn,
   writeJsonFile,
 } from './codex-cli-runner.mjs';
@@ -36,6 +39,17 @@ import {
 const POLL_MS = 120;
 const STDERR_TAIL_BYTES = 4000;
 const STATE_PUBLISH_RETRY_MS = 30000;
+
+function noteCodexFinalReceipt(event, receipt, reportServer) {
+  if (!receipt || !reportServer) return;
+  const item = event.item ?? event;
+  if (item.type !== 'mcp_tool_call' || item.server !== reportServer || item.tool !== 'report_parent') return;
+  if (event.type === 'item.started') receipt.startTool(item.id, item.arguments);
+  if (event.type === 'item.completed') {
+    const accepted = !item.error && (item.status === undefined || item.status === 'completed') && !item.result?.isError;
+    receipt.finishTool(item.id, accepted ? item.result?.content : undefined);
+  }
+}
 
 async function readTextOptional(filename) {
   try { return await readFile(filename, 'utf8'); }
@@ -48,15 +62,8 @@ async function readJsonOptional(filename) {
 }
 
 async function readInitialState(directory, turn) {
-  try {
-    const state = JSON.parse(await readFile(path.join(directory, CODEX_TURN_FILES.state), 'utf8'));
-    if (!Object.hasOwn(turn, 'requestId') || state.requestId !== turn.requestId) {
-      throw Object.assign(new Error('The Codex state belongs to another turn.'), { code: 'codex-turn-mismatch' });
-    }
-    return state;
-  }
-  catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
+  const state = await readTurnRecord(directory, CODEX_TURN_FILES.state);
+  if (state === undefined) {
     return createCodexTurnState({
       requestId: turn.requestId,
       agentId: turn.agentId,
@@ -70,6 +77,10 @@ async function readInitialState(directory, turn) {
       route: turn.route,
     });
   }
+  if (!Object.hasOwn(turn, 'requestId') || state.requestId !== turn.requestId) {
+    throw Object.assign(new Error('The Codex state belongs to another turn.'), { code: 'codex-turn-mismatch' });
+  }
+  return state;
 }
 
 function addWarning(state, code, error) {
@@ -79,21 +90,13 @@ function addWarning(state, code, error) {
   ];
 }
 
-function formatTimeoutLabel(ms) {
-  if (ms >= 60000 && ms % 60000 === 0) return `${ms / 60000}m`;
-  if (ms >= 1000) return `${Math.round((ms / 1000) * 10) / 10}s`;
-  return `${ms}ms`;
-}
-
-async function finalize(directory, state, { exitCode, cancelled, stderrTail = '', spawnFailure, preflightError, timeoutError, completedByProtocol, retryMs }) {
+async function finalize(directory, state, { exitCode, cancelled, stderrTail = '', spawnFailure, preflightError, completedByProtocol, retryMs }) {
   if (spawnFailure) spawnFailure = codexStateDiagnostic(spawnFailure, state);
-  const outcome = completedByProtocol ? { state: 'ended' } : preflightError
+  const outcome = cancelled ? { state: 'cancelled' } : completedByProtocol ? { state: 'ended' } : preflightError
     ? { state: 'failed', error: preflightError }
-    : timeoutError
-      ? { state: 'failed', error: timeoutError }
-      : spawnFailure
-        ? { state: 'failed', error: { code: 'codex-cli-spawn-failed', message: `${spawnFailure.slice(0, 700)} The turn never reached the model.` } }
-        : codexTurnOutcome({ state, exitCode, cancelled, stderrTail });
+    : spawnFailure
+      ? { state: 'failed', error: { code: 'codex-cli-spawn-failed', message: `${spawnFailure.slice(0, 700)} The turn never reached the model.` } }
+      : codexTurnOutcome({ state, exitCode, cancelled, stderrTail });
   const now = new Date().toISOString();
   if (state.usage && (!Number.isFinite(state.usage.durationSec) || state.usage.durationSec <= 0) && state.startedAt) {
     const elapsed = (Date.parse(now) - Date.parse(state.startedAt)) / 1000;
@@ -124,24 +127,18 @@ async function finalize(directory, state, { exitCode, cancelled, stderrTail = ''
 export async function runCodexTurn({
   directory,
   spawn: spawnImpl = spawn,
-  checkProxy = checkProxyReachable,
-  killTree = spawnImpl === spawn ? killProcessTree : async () => ({ ok: true }),
+  checkProxy,
   killCage = spawnImpl === spawn ? killProcessCage : async () => ({ ok: true, killed: [] }),
   sleep = delay,
   pollMs = POLL_MS,
   heartbeatMs = WORKER_HEARTBEAT_MS,
-  timeoutMs: overrideTimeoutMs,
-  timeoutMinutes: overrideTimeoutMinutes,
   statePublishRetryMs = STATE_PUBLISH_RETRY_MS,
   env = process.env,
-  launchEnv,
+  home,
+  onLaunch,
 } = {}) {
-  const turn = JSON.parse(await readFile(path.join(directory, CODEX_TURN_FILES.turn), 'utf8'));
+  const turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn, { required: true });
   const state = await readInitialState(directory, turn);
-  const timeoutMs = resolveTurnTimeoutMs({
-    timeoutMs: overrideTimeoutMs ?? (overrideTimeoutMinutes === undefined ? turn.timeoutMs : undefined),
-    timeoutMinutes: overrideTimeoutMinutes ?? turn.timeoutMinutes,
-  });
   let child;
   const cageOptions = () => ({
     pids: Number.isSafeInteger(child?.pid) && child.pid > 0 ? [child.pid] : [],
@@ -161,29 +158,10 @@ export async function runCodexTurn({
   await writeJsonFile(directory, CODEX_TURN_FILES.turn, turn, { retryMs: statePublishRetryMs });
   await writeJsonFile(directory, CODEX_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
 
-  // Fail-closed proxy check right before spawning codex.exe.
-  const route = turn.route ?? undefined;
-  if (route?.mode === 'proxy' && route.proxyUrl) {
-    const proxy = await checkProxy(route.proxyUrl);
-    if (!proxy.ok) {
-      const endpoint = redactConfiguredProxyUrl(route.proxyUrl);
-      const detail = codexStateDiagnostic(proxy.error || 'TCP probe failed', state);
-      return finish({
-        exitCode: null,
-        cancelled: false,
-        preflightError: {
-          code: 'proxy-unavailable',
-          notSent: true,
-          message: `Required proxy ${endpoint} is unreachable (${detail}); codex.exe was not spawned.`,
-        },
-      });
-    }
-  }
-
   const promptFile = path.join(directory, CODEX_TURN_FILES.prompt);
   await writeFile(promptFile, String(turn.prompt ?? ''), 'utf8');
 
-  const args = Array.isArray(turn.args) && turn.args.length
+  let args = Array.isArray(turn.args) && turn.args.length
     ? turn.args.map(String)
     : buildCodexCliArgs({
       workspace: turn.workspace,
@@ -199,26 +177,62 @@ export async function runCodexTurn({
   const stdout = await open(path.join(directory, CODEX_TURN_FILES.stdout), 'a');
   const stderr = await open(path.join(directory, CODEX_TURN_FILES.stderr), 'a');
   const exitGrace = createWorkerExitGrace();
+  const finalGrace = createWorkerExitGrace();
+  using receipt = await openTurnFinalReceipt(turn, 'codex-cli', {
+    activeManagedRequestId, isCancelledRound,
+    onReadError: () => addWarning(state, 'codex-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
+  });
+  let threadId = turn.threadId;
+  let nativeTurnId;
   const drain = createWorkerStdoutReader(path.join(directory, CODEX_TURN_FILES.stdout), {
-    state, exitGrace, applyLine: applyCodexLine,
-    isSuccessfulResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
+    state, exitGrace,
+    applyLine: watchTurnLines(applyCodexLine, state,
+      event => (!threadId || !event.thread_id || event.thread_id === threadId)
+        && (!nativeTurnId || !event.turn_id || event.turn_id === nativeTurnId),
+      (event, kind) => {
+        if (kind === 'init') threadId ??= state.observedThreadId;
+        if (kind === 'turn_started') nativeTurnId ??= event.turn_id;
+        if (kind === 'tool' || kind === 'item') noteCodexFinalReceipt(event, receipt, turn.reportConfig?.serverName);
+      }),
+    isTerminalResult: (kind, candidate) => (kind === 'result' && candidate.turnCompleted) || (kind === 'error' && candidate.turnFailed),
   });
   const closeAll = () => Promise.allSettled([stdin.close(), stdout.close(), stderr.close(), drain.close()]);
 
-  const childEnv = {
-    ...(launchEnv ? buildCliProxyEnv(launchEnv, route) : codexLaunchEnvironment(turn, env, directory)),
-    FUTUREAIDE_TURN_DIR: directory,
-    FUTUREAIDE_RUN_ID: String(turn.requestId || turn.taskId || ''),
-  };
-  const cwd = turn.workspace || directory;
-
-  let settled;
-  const finished = new Promise(resolve => { settled = resolve; });
   const blocked = await compactSwitchLaunchRefusal(turn, 'codex-cli');
   if (blocked) {
     await closeAll();
     return finish({ exitCode: null, cancelled: false, preflightError: compactSwitchRefusal(blocked) });
   }
+  const route = await resolveCodexTurnRoute(turn, { env, checkProxy, home });
+  state.route = { ...route };
+  if (!route.ok) {
+    await closeAll();
+    return finish({ exitCode: null, cancelled: false, preflightError: {
+      code: route.code ?? 'proxy-unavailable', notSent: true,
+      message: route.error || 'codex.exe proxy route is unavailable.',
+    } });
+  }
+  const childEnv = {
+    ...codexLaunchEnvironment({ ...turn, route }, env, directory),
+    FUTUREAIDE_TURN_DIR: directory,
+    FUTUREAIDE_RUN_ID: String(turn.requestId || turn.taskId || ''),
+  };
+  const cwd = turn.workspace || directory;
+  const preparedHome = turn.preparedCodexHome ?? turn.route?.codexHome;
+  if (!home && preparedHome && path.relative(preparedHome, childEnv.CODEX_HOME)) {
+    if (turn.resume && turn.threadId && !await canResumeCodexThread(childEnv.CODEX_HOME, turn.threadId)) {
+      turn.resume = false;
+      turn.threadId = null;
+      threadId = null;
+      state.threadId = null;
+      turn.prompt = codexCallbackPrompt({ serverName: turn.reportConfig?.serverName, name: turn.name,
+        message: turn.rawMessage, isResume: false });
+      await writeFile(promptFile, turn.prompt, 'utf8');
+    }
+    args = buildCodexCliArgs({ ...turn, turnDir: directory, codexHome: childEnv.CODEX_HOME });
+  }
+  onLaunch?.(childEnv.CODEX_HOME);
+  receipt?.beforeLaunch();
   try {
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...args], {
       cwd,
@@ -235,12 +249,9 @@ export async function runCodexTurn({
     });
   }
 
-  child.once('exit', code => settled({ code: code ?? null }));
-  child.once('error', error => settled({ code: null, spawnError: error }));
+  using childExit = watchWorkerExit(child, sleep);
 
-  const turnStartedMs = Date.now();
-  const turnDeadline = timeoutMs === 0 ? Infinity : turnStartedMs + timeoutMs;
-  state.executionStartedAt = new Date(turnStartedMs).toISOString();
+  state.executionStartedAt = new Date().toISOString();
   state.pid = Number.isSafeInteger(child.pid) ? child.pid : null;
   state.phase = 'running';
   state.heartbeatAt = new Date().toISOString();
@@ -258,7 +269,15 @@ export async function runCodexTurn({
 
   let lastBeat = Date.now();
   let result;
-  let timedOut = false;
+  const cancelled = async () => {
+    const marker = await readJsonOptional(path.join(directory, CODEX_TURN_FILES.cancel));
+    return marker?.stopped === true && marker.requestId === (turn.requestId ?? null);
+  };
+  const refreshFinal = () => {
+    if (!exitGrace.completed && !finalGrace.completed && receipt?.found()) finalGrace.accept(true);
+  };
+  const successfulResult = () => exitGrace.completed?.turnCompleted && !exitGrace.completed.turnFailed;
+  const remaining = () => Math.min(exitGrace.remainingMs, finalGrace.remainingMs);
   for (;;) {
     try {
       if (await drain()) pendingState = true;
@@ -266,20 +285,18 @@ export async function runCodexTurn({
       addWarning(state, 'codex-stream-read-failed', error);
     }
     const now = Date.now();
-    const remainingMs = exitGrace.completed ? exitGrace.remainingMs : turnDeadline - now;
-    if (remainingMs <= 0) {
-      if (!exitGrace.completed) {
-        try { if (await drain({ force: true })) pendingState = true; }
-        catch (error) { addWarning(state, 'codex-stream-read-failed', error); }
-        if (exitGrace.completed) continue;
-        timedOut = true;
-        break;
-      }
-      result = await Promise.race([finished, Promise.resolve(null)]);
+    refreshFinal();
+    if (remaining() <= 0) {
+      result = childExit.result;
       if (result) break;
-      return finishWorkerExitGrace({
+      return await finishWorkerExitGrace({
         child, killCage, cageOptions, closeAll,
-        publish: () => finalize(directory, exitGrace.completed, { exitCode: null, completedByProtocol: true, retryMs: 0 }),
+        publish: async () => {
+          const stopped = await cancelled();
+          const stderrTail = (await readTextOptional(path.join(directory, CODEX_TURN_FILES.stderr))).slice(-STDERR_TAIL_BYTES);
+          return finalize(directory, successfulResult() ? exitGrace.completed : state,
+            { exitCode: null, cancelled: stopped, completedByProtocol: Boolean(finalGrace.completed || successfulResult()), stderrTail, retryMs: 0 });
+        },
       });
     }
     if (now - lastBeat >= heartbeatMs) {
@@ -288,52 +305,31 @@ export async function runCodexTurn({
       pendingState = true;
     }
     if (pendingState) pendingState = !(await saveRunningState());
-    const stepWait = Math.min(pollMs, 2 ** 31 - 1, Math.max(1,
-      exitGrace.completed ? exitGrace.remainingMs : turnDeadline - Date.now()));
-    result = await Promise.race([finished, sleep(stepWait).then(() => null)]);
+    const stepWait = Math.min(pollMs, 2 ** 31 - 1, Math.max(1, remaining()));
+    result = await childExit.wait(stepWait);
     if (result) break;
-  }
-
-  if (timedOut) {
-    try { child.kill?.('SIGKILL'); } catch { /* ignore */ }
-    if (Number.isSafeInteger(child?.pid) && child.pid > 0) {
-      await killTree(child.pid).catch(() => undefined);
-    }
-    await killCage(cageOptions()).catch(() => undefined);
-    result = await Promise.race([finished, sleep(Math.min(2000, CANCEL_CONFIRM_MS)).then(() => ({ code: null }))]);
-    try { await drain({ final: true }); } catch { /* ignore */ }
-    await closeAll();
-    return finish({
-      exitCode: result?.code ?? null,
-      cancelled: false,
-      timeoutError: {
-        code: 'turn-timeout',
-        message: `Codex CLI turn exceeded timeout (${formatTimeoutLabel(timeoutMs)}); process tree was terminated.`,
-      },
-    });
   }
 
   try { await drain({ final: true }); }
   catch (error) { addWarning(state, 'codex-stream-read-failed', error); }
+  refreshFinal();
   await closeAll();
 
   if (result.spawnError && !exitGrace.completed) {
-    return finish({
+    return await finish({
       exitCode: null,
       cancelled: false,
       spawnFailure: `The Codex CLI could not be started: ${String(result.spawnError.message ?? result.spawnError)}`,
     });
   }
-  const marker = await readJsonOptional(path.join(directory, CODEX_TURN_FILES.cancel));
   const stderrTail = (await readTextOptional(path.join(directory, CODEX_TURN_FILES.stderr))).slice(-STDERR_TAIL_BYTES);
-  const cancelled = marker?.stopped === true;
-  const completed = !cancelled && exitGrace.completed;
-  return finish({
+  const stopped = await cancelled();
+  return await finish({
     exitCode: result.code ?? null,
-    cancelled,
-    completedByProtocol: Boolean(completed),
+    cancelled: stopped,
+    completedByProtocol: !stopped && Boolean(finalGrace.completed || successfulResult()),
     stderrTail,
-  }, completed || state);
+  }, !stopped && successfulResult() ? exitGrace.completed : state);
 }
 
 function parseWorkerArgs(argv) {

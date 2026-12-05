@@ -162,7 +162,7 @@ test('installed default host binding and shim share the isolated user list', asy
     try {
       await child.connect(new StdioClientTransport({ command: registration.command, args: registration.args,
         env: { ...env, ...hostEnv }, cwd: root, stderr: 'pipe' }));
-      const status = await child.callTool({ name: 'futureaide_status', arguments: {} });
+      const status = await child.callTool({ name: 'fac_status', arguments: {} });
       const payload = JSON.parse(status.content[0].text);
       assert.deepEqual(payload.backends, []);
       assert.deepEqual(payload.modelCatalog, { 'codex-cli': { models: ['installed-default'], defaultModel: 'installed-default' } });
@@ -215,7 +215,7 @@ test('reinstalling with the legacy default config shares the home model file wit
       try {
         await client.connect(new StdioClientTransport({ command: entry.command, args: entry.args,
           env: { ...runtimeEnv, ...entry.env, ...overrides }, cwd: root, stderr: 'pipe' }));
-        const result = await client.callTool({ name: 'futureaide_status', arguments: {} });
+        const result = await client.callTool({ name: 'fac_status', arguments: {} });
         const { modelCatalog, backends } = JSON.parse(result.content[0].text);
         assert.ok(Array.isArray(backends), result.content[0].text);
         return Object.fromEntries(Object.entries(modelCatalog ?? {}).map(([target, info]) => [target, info.models]));
@@ -459,14 +459,14 @@ test('status and later dispatch share model file edits on one MCP connection', a
   await client.connect(right);
   t.after(async () => { await client.close(); await server.close(); await service.drainPolls(); service.close(); });
   const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
-  const status = () => call('futureaide_status');
+  const status = () => call('fac_status');
   assert.ok(!(await client.listTools()).tools.some(tool => tool.name === 'futureaide_models'));
   assert.deepEqual((await service.status(extra)).backends['agy-cli'].configuredModels, [carbon, neon]);
   const before = await status();
   assert.deepEqual(before.backends, ['agy-cli']);
   assert.deepEqual(before.modelCatalog, { 'agy-cli': { models: [carbon, neon], defaultModel: carbon } });
   assert.doesNotMatch(JSON.stringify(before), /configuredModels|probe-only/);
-  const dispatch = (name, options) => call('futureaide_run', { name, target: 'agy-cli', message: 'Fixture work.', ...options });
+  const dispatch = (name, options) => call('fac_run', { name, target: 'agy-cli', message: 'Fixture work.', ...options });
   const poll = name => service.poll(service.store.list().find(record => record.name === name).agentId);
   const first = await dispatch('before-edit', { model: carbon + '-low' });
   assert.ok(first.taskKey, JSON.stringify(first));
@@ -593,7 +593,7 @@ test('explicit unlisted model and effort pass through to claude-cli, codex-cli a
   t.after(async () => { await client.close(); await server.close(); await service.drainPolls(); service.close(); });
   const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
 
-  const st = await call('futureaide_status');
+  const st = await call('fac_status');
   assert.deepEqual(st.modelCatalog, {
     'claude-cli': { models: ['claude-opus-4-6', 'claude-sonnet-5-5-preview'], defaultModel: 'claude-opus-4-6' },
     'codex-cli': { models: ['gpt-5.4'], defaultModel: 'gpt-5.4' },
@@ -606,7 +606,7 @@ test('explicit unlisted model and effort pass through to claude-cli, codex-cli a
   });
 
   const dispatch = async (name, target, model, effort) => {
-    const res = await call('futureaide_run', {
+    const res = await call('fac_run', {
       name, target, message: 'Run pass-through check.',
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
@@ -635,7 +635,7 @@ test('explicit unlisted model and effort pass through to claude-cli, codex-cli a
   ]) {
     const displayed = family + '-high';
     await writeJson(modelFile, { ...otherModels, 'agy-cli': [displayed] });
-    const status = await call('futureaide_status');
+    const status = await call('fac_status');
     assert.deepEqual(status.modelCatalog['agy-cli'], { models: [displayed], defaultModel: displayed });
     const sent = await dispatch(name, 'agy-cli', model, effort);
     assert.equal(sent.effort, 'xhigh');
@@ -654,15 +654,15 @@ test('explicit unlisted model and effort pass through to claude-cli, codex-cli a
   }
 
   await service.poll(service.store.list().find(r => r.name === 'claude-unlisted').agentId);
-  const resumed = await call('futureaide_team', {
+  const resumed = await call('fac_team', {
     action: 'resume', name: 'claude-unlisted', model: 'claude-opus-5-5', effort: 'max', message: 'Resume with another unlisted model.',
   });
   assert.ok(resumed.taskKey, JSON.stringify(resumed));
   await service.poll(service.store.list().find(r => r.name === 'claude-unlisted').agentId);
   assert.deepEqual(dispatched.at(-1), { target: 'claude-cli', name: 'claude-unlisted', model: 'claude-opus-5-5', effort: 'max' });
 
-  const badFlag = await call('futureaide_run', { name: 'bad-flag', target: 'claude-cli', model: '--dangerously-skip-permissions', message: 'reject' });
+  const badFlag = await call('fac_run', { name: 'bad-flag', target: 'claude-cli', model: '--dangerously-skip-permissions', message: 'reject' });
   assert.equal(badFlag.error.code, 'invalid-model');
-  const badEffort = await call('futureaide_run', { name: 'bad-effort', target: 'claude-cli', model: 'claude-sonnet-5-5', effort: 'turbo', message: 'reject' });
+  const badEffort = await call('fac_run', { name: 'bad-effort', target: 'claude-cli', model: 'claude-sonnet-5-5', effort: 'turbo', message: 'reject' });
   assert.equal(badEffort.error.code, 'effort-not-supported');
 });

@@ -209,7 +209,7 @@ test('a native card reaches the parent once and the answer returns to that same 
     await f.poll(lead); await f.poll(lead);
     assert.equal(f.record(lead.name).state, 'awaiting_input');
     assert.equal(f.notices.filter(text => text.includes('Where should the first run start?')).length, 1);
-    assert.match(f.notices.at(-1), /Local[\s\S]*Remote[\s\S]*futureaide_answer\b/);
+    assert.match(f.notices.at(-1), /Local[\s\S]*Remote[\s\S]*fac_answer\b/);
 
     await assert.rejects(f.answer(lead, 'Invalid label'), { code: 'native-answer-invalid' });
     await f.poll(lead);

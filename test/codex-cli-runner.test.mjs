@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -31,6 +32,105 @@ import {
 } from '../src/codex-cli-runner.mjs';
 
 const DIRECT_ROUTE = Object.freeze({ ok: true, source: 'direct', mode: 'direct' });
+
+test('51ba omits malformed escapes without losing the next Codex JSONL frame', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'fa-codex-jsonl-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const stdout = path.join(directory, 'stdout.jsonl');
+  const state = createCodexTurnState({ requestId: 'request' });
+  const drain = createWorkerStdoutReader(stdout, {
+    state, exitGrace: createWorkerExitGrace(), applyLine: applyCodexLine,
+    isTerminalResult: () => false,
+  });
+  t.after(drain.close);
+  const home = path.join(directory, 'fixture-private-home').split(path.sep).join('/');
+  const proxy = 'http://fixture-private-user:fixture-private-token@proxy.invalid';
+  const quoted = String.raw`Diagnostic "fixture\N ${proxy} ${home}"`;
+  const container = String.raw`{"detail":"fixture\U ${proxy} ${home}"}`;
+  const field = String.raw`Diagnostic "fixture\q": "private-value"`;
+  for (const diagnostic of [quoted, container, field]) {
+    assert.equal(codexStateDiagnostic(diagnostic, state).includes('[diagnostic omitted]'), true);
+  }
+  const frame = JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' });
+  await writeFile(stdout, quoted + '\n' + container + '\n' + frame.slice(0, -2));
+  await drain();
+  assert.equal(state.sessionStarted, false);
+  await appendFile(stdout, frame.slice(-2) + '\n');
+  await drain();
+  assert.equal(state.threadId, 'fixture-thread');
+  assert.equal(state.sessionStarted, true);
+  const saved = path.join(directory, 'state.json');
+  await writeJsonFile(directory, 'state.json', { ...state, requestId: 'request' });
+  assert.doesNotMatch(await readFile(saved, 'utf8'), /fixture-private-|private-value|fixture\\\\[NU]/);
+});
+
+test('51ba recovers a readable snapshot and settles only complete corruption for the active request', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'fa-codex-record-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const requestId = 'request', taskId = 'task';
+  const directory = path.join(root, 'codex-cli', 'turns', requestId);
+  await mkdir(directory, { recursive: true });
+  const turnFile = path.join(directory, 'turn.json');
+  const stateFile = path.join(directory, 'state.json');
+  const terminalFile = path.join(directory, 'terminal.json');
+  const turn = { requestId, threadId: 'fixture-thread' };
+  const ended = { ...turn, phase: 'exited', state: 'ended' };
+  const home = path.join(root, 'fixture-private-home').split(path.sep).join('/');
+  const invalid = String.raw`{"requestId":"request","error":"http://fixture-private-user:fixture-private-token@proxy.invalid ${home} \N"}` + '\n';
+  const read = () => readCodexTurn(directory, { isAlive: () => false });
+  await writeFile(turnFile, JSON.stringify(turn));
+  await writeFile(stateFile, '{"requestId":"fixture-private-home",');
+  await assert.rejects(read, error => error instanceof SyntaxError && !error.message.includes('fixture-private'));
+  await writeFile(stateFile, JSON.stringify(ended));
+  assert.equal((await read()).state, 'ended');
+
+  await writeFile(stateFile, invalid);
+  await writeFile(terminalFile, JSON.stringify(ended));
+  assert.equal((await read()).state, 'ended');
+  await writeFile(terminalFile, JSON.stringify({ ...ended, requestId: 'stale' }));
+  await writeFile(turnFile, JSON.stringify({ ...turn, workerPid: 123 }));
+  await assert.rejects(() => readCodexTurn(directory, { isAlive: () => true }), { name: 'SyntaxError' });
+  await writeFile(turnFile, JSON.stringify(turn));
+  assert.equal((await readCodexTurn(directory, { expectedRequestId: requestId })).callbackImpossible, undefined);
+
+  const exited = spawnSync(process.execPath, ['--eval', ''], { cwd: root, timeout: 5000, windowsHide: true });
+  assert.ifError(exited.error);
+  assert.equal(exited.status, 0);
+  await writeFile(turnFile, JSON.stringify({ ...turn, workerPid: exited.pid }));
+  await assert.rejects(() => readCodexTurn(directory, { expectedRequestId: 'other-request' }), { name: 'SyntaxError' });
+
+  let native = { active: requestId, started: true, requests: { [requestId]: { taskId, status: 'accepted' } } };
+  const backend = createCodexCliBackend({ task: { taskId } }, {
+    requestDirectory: () => root, readParentSubmissions: async () => ({}),
+    readNativeState: () => structuredClone(native), writeNativeState: value => { native = value; },
+  });
+  const first = await backend.observe();
+  assert.equal(first.running, false);
+  assert.equal(first.tree.rootSummary.state, 'failed');
+  assert.equal(first.turnFailure.requestId, requestId);
+  assert.equal(first.turnFailure.code, 'codex-turn-worker-lost');
+  assert.equal(first.turnFailure.callbackImpossible, true);
+  assert.match(first.turnFailure.message, /state\.json.*invalid JSON/);
+  assert.equal(native.active, undefined);
+  assert.deepEqual((await backend.observe()).turnFailure, first.turnFailure);
+  assert.equal(native.seq, 1);
+  assert.doesNotMatch(JSON.stringify([first, native, await backend.history({ requestId })]), /fixture-private-|proxy\.invalid/);
+  assert.doesNotMatch(JSON.stringify([native, await backend.history({ requestId }),
+    await backend.receipt({ requestId }), await backend.turn({ requestId })]), /callbackImpossible/);
+
+  await writeFile(turnFile, invalid);
+  await writeFile(terminalFile, JSON.stringify(ended));
+  assert.equal((await readCodexTurn(directory, { expectedRequestId: requestId })).state, 'ended');
+  await writeFile(terminalFile, JSON.stringify({ ...ended, requestId: 'stale' }));
+  native.active = requestId;
+  delete native.requests[requestId].terminal;
+  const missingTurn = await backend.observe();
+  assert.equal(missingTurn.turnFailure.requestId, requestId);
+  assert.equal(missingTurn.turnFailure.code, 'codex-turn-worker-lost');
+  assert.equal(missingTurn.turnFailure.callbackImpossible, undefined);
+  assert.match(missingTurn.turnFailure.message, /turn\.json.*invalid JSON/);
+  assert.doesNotMatch(JSON.stringify([missingTurn, native]), /fixture-private-|proxy\.invalid/);
+});
 
 test('fresh and resumed Codex exec preserve user plugin configuration', () => {
   const fresh = buildCodexCliArgs({
@@ -85,6 +185,39 @@ test('probeCodexCli leaves version and login commands unmodified', async () => {
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0], ['--version']);
   assert.deepEqual(calls[1], ['login', 'status']);
+  assert.equal(result.authReady, true);
+
+  const failure = (message, fields) => Object.assign(new Error(message), fields);
+  const cases = [
+    { status: { stderr: 'Logged in using ChatGPT\n' }, ready: true, authReady: true },
+    { status: { stdout: 'Login status unavailable\n' }, ready: true, authReady: null },
+    { status: { stdout: 'API key configured; authentication is checked on request\n' }, ready: true, authReady: null },
+    { status: { stdout: 'Not logged in\n' }, ready: false, authReady: false },
+    { status: failure('exit', { code: 1, stderr: 'Not logged in\n' }), ready: false, authReady: false },
+    { status: failure('Not logged in', { code: 1 }), ready: false, authReady: null },
+    { status: failure('status unavailable', { code: 1, stderr: 'Error checking login status: Not logged in\n' }),
+      env: { OPENAI_API_KEY: 'fixture-key' }, ready: true, authReady: null },
+    { status: failure('timeout', { killed: true, signal: 'SIGTERM', stderr: 'Not logged in\n' }),
+      ready: false, authReady: null },
+    { status: failure('exit', { code: 1, stdout: 'Logged in using ChatGPT\n' }), ready: false, authReady: null },
+    { status: { stdout: 'Logged in using ChatGPT\n', stderr: 'Not logged in\n' }, ready: false, authReady: null },
+  ];
+  for (const { status, env, ready, authReady } of cases) {
+    const probed = await probeCodexCli({
+      cli: 'codex.exe', env: env ?? {}, resolveRoute: async () => route, read: async () => '',
+      exec: async (_command, args) => {
+        if (args[0] === '--version') return { stdout: 'codex-cli 0.175.0\n' };
+        assert.deepEqual(args, ['login', 'status']);
+        if (status instanceof Error) throw status;
+        return status;
+      },
+    });
+    assert.equal(probed.ok, ready);
+    assert.equal(probed.authReady, authReady);
+    const backend = createCodexCliBackend({}, { runner: { probeCodexCli: async () => probed } });
+    if (ready) assert.equal((await backend.probe()).authReady, authReady);
+    else await assert.rejects(backend.probe(), { code: 'codex-cli-auth-required', authReady });
+  }
 });
 
 test('startCodexTurn disables only duplicate global FutureAide registrations', async t => {
@@ -108,7 +241,7 @@ test('startCodexTurn disables only duplicate global FutureAide registrations', a
     directory: turnDir, workspace: root, requestId: 'req-mcp-1', message: 'hello',
     route: { mode: 'direct', codexHome: root },
     reportConfig: { serverName: 'futureaide_report', command: process.execPath, args: ['bridge.mjs'] },
-  }, { env: {}, spawnWorker: async () => ({ pid: 42 }) });
+  }, { env: { CODEX_HOME: root }, spawnWorker: async () => ({ pid: 42 }) });
   assert.equal(started.accepted, true);
   const turn = JSON.parse(await readFile(path.join(turnDir, 'turn.json'), 'utf8'));
   assert.deepEqual(turn.args.filter(arg => arg.endsWith('.enabled=false')), ['mcp_servers.duplicate.enabled=false']);
@@ -139,6 +272,7 @@ test('probeCodexCli accepts OPENAI_API_KEY env fallback when login status report
   assert.equal(result.ok, true);
   assert.equal(result.auth.loggedIn, true);
   assert.equal(result.auth.detail, 'env:OPENAI_API_KEY');
+  assert.equal(result.authReady, false);
   assert.equal(result.codexHome, path.resolve(env.CODEX_HOME));
   assert.equal(readCalled, false);
 });
@@ -224,6 +358,7 @@ test('probeCodexCli accepts custom model_provider auth variants in config.toml',
     assert.equal(result.ok, true, scenario.label);
     assert.equal(result.code, 'ok', scenario.label);
     assert.deepEqual(result.auth, { loggedIn: true, detail: `model_provider:${scenario.provider}` }, scenario.label);
+    assert.equal(result.authReady, false, scenario.label);
     assert.equal(readPath, path.join('D:\\fake-codex', 'config.toml'), scenario.label);
   }
 });
@@ -302,6 +437,7 @@ test('probeCodexCli rejects invalid or incomplete model_provider configs as code
 
   const blocked = await probeCodexCli({ ...options, resolveRoute: async () => ({ ok: false }) });
   assert.equal(Object.hasOwn(blocked, 'codexHome'), false);
+  assert.equal(blocked.authReady, null);
 });
 
 test('probeCodexCli reads config.toml from route.codexHome on disk when read is not overridden', async () => {
@@ -371,7 +507,7 @@ else {
     let workerPid;
     let auth;
     const backend = createCodexCliBackend({ workspace, task: { taskId: 'task' } }, {
-      config: { workspace: root },
+      config: { workspace: root, cliRoutes: { 'codex-cli': 'direct' } },
       resolveRoute: async () => DIRECT_ROUTE,
       requestDirectory: () => requestDirectory,
       readNativeState: () => nativeState,
@@ -418,7 +554,7 @@ test('startCodexTurn forwards optional priority cleanly and omits it when undefi
       workspace: root,
       requestId,
       message: 'ping',
-      route: DIRECT_ROUTE,
+      config: { cliRoutes: { 'codex-cli': 'direct' } },
     });
 
     await startCodexTurn(
@@ -510,12 +646,14 @@ test('Codex home settings validate aliases, proxy overrides, cooldown and enviro
   await writeFile(filename, JSON.stringify({ codexFallbackHomes: ['base'], codexHomeCooldownMs: 500 }));
   await writeFile(path.join(profiles, 'override.json'), JSON.stringify({ workspace: root, codexHomes: ['override'] }));
   await writeFile(path.join(profiles, 'inherit.json'), JSON.stringify({ workspace: root, codexHomeCooldownMs: 1000 }));
+  await writeFile(path.join(profiles, 'zero.json'), JSON.stringify({ workspace: root, codexHomeCooldownMs: 0 }));
   const profile = await loadConfig(filename, 'override');
   assert.deepEqual(profile.codexFallbackHomes, [{ codexHome: path.join(profiles, 'override') }]);
   assert.equal(profile.codexHomeCooldownMs, 500);
   const inherited = await loadConfig(filename, 'inherit');
   assert.deepEqual(inherited.codexFallbackHomes, [{ codexHome: path.join(root, 'base') }]);
   assert.equal(inherited.codexHomeCooldownMs, 1000);
+  assert.equal((await loadConfig(filename, 'zero')).codexHomeCooldownMs, 0);
   const missing = await loadConfig(path.join(root, 'missing.json'));
   assert.equal(missing.codexHomeCooldownMs, 1800000);
   assert.equal(missing.codexFallbackHomes, undefined);
@@ -534,6 +672,29 @@ test('Codex quota errors normalize provider codes and CLI text case-insensitivel
     assert.equal(quotaTurnError(undefined, message.toUpperCase())?.code, 'insufficient_quota', message);
   }
   assert.equal(quotaTurnError('server_error', 'Connection closed'), undefined);
+});
+
+test('Codex weekly reset evidence requires a native weekly window and a plausible UTC epoch', t => {
+  const now = 1_796_407_240_000;
+  t.mock.method(Date, 'now', () => now);
+  const resetsAt = now / 1000 + 5 * 86_400;
+  const weekly = { type: 'usage_limit_reached', limit_window_minutes: 10080, resets_at: resetsAt };
+  const candidates = [
+    [weekly, resetsAt * 1000],
+    [{ ...weekly, type: 'rate_limit_exceeded' }, undefined],
+    [{ ...weekly, limit_window_minutes: 300 }, undefined],
+    [{ ...weekly, resets_at: resetsAt * 1000 }, undefined],
+    [{ ...weekly, resets_at: now / 1000 - 1 }, undefined],
+    [{ ...weekly, resets_at: now / 1000 + 8 * 86_400 }, undefined],
+    [{ ...weekly, resets_at: 'Dec 10th, 2026 2:26 AM' }, undefined],
+  ];
+  for (const [error, expected] of candidates) {
+    const state = createCodexTurnState();
+    applyCodexLine(state, JSON.stringify({ type: 'error', message: "You've hit your usage limit" }));
+    applyCodexLine(state, JSON.stringify({ type: 'turn.failed', error }));
+    assert.equal(codexTurnOutcome({ state, exitCode: 1 }).error.code, 'insufficient_quota');
+    assert.equal(state.weeklyResetAt, expected, JSON.stringify(error));
+  }
 });
 
 const TEST_PROXY_URL = 'http://fixture-proxy-user:fixture-proxy-password@127.0.0.1:1';
@@ -601,7 +762,12 @@ if (args[0] === '--version') {
     emit({ type: 'turn.completed', usage: { input_tokens: 2, output_tokens: 1 } });
     if (mode === 'delayed-success') await new Promise(resolve => setTimeout(resolve, 900));
   } else {
-    if (mode === 'delayed-failure') {
+    if (mode === 'quota-text' || mode === 'quota-week' || mode === 'quota-week-body') {
+      const message = readFileSync(path.join(home, 'quota-error'), 'utf8');
+      const error = mode === 'quota-week' ? JSON.parse(message) : { message };
+      emit({ type: 'error', error });
+      emit({ type: 'turn.failed', error });
+    } else if (mode === 'delayed-failure') {
       emit({ type: 'turn.failed', error: { code: 'server_error', message: 'Request rejected' } });
       await new Promise(resolve => setTimeout(resolve, 900));
     } else if (mode === 'raw-stderr') {
@@ -645,7 +811,7 @@ async function codexHomeFixture(t, { implicitDefault = false, firstName = 'one' 
     for (const [directory, pid] of workers) {
       if (processAlive(pid)) await cancelCodexTurn(directory).catch(() => undefined);
     }
-    await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+    await Promise.all(servers.map(server => server.close()));
     await rm(root, { recursive: true, force: true });
   });
   const [first, second] = [implicitDefault ? '.codex' : firstName, 'two'].map(name => path.join(root, name));
@@ -674,10 +840,36 @@ async function codexHomeFixture(t, { implicitDefault = false, firstName = 'one' 
     });
   } else env.CODEX_HOME = first;
   const startProxy = async () => {
-    const server = createServer(socket => socket.end());
-    servers.push(server);
-    await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
-    return { port: server.address().port, close: () => new Promise(resolve => server.close(resolve)) };
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', String.raw`
+      import http from 'node:http';
+      import net from 'node:net';
+      const server = http.createServer();
+      server.on('connect', (request, socket, head) => {
+        const port = /^127\.0\.0\.1:(\d+)$/.exec(request.url)?.[1];
+        if (!port) { socket.destroy(); return; }
+        const upstream = net.connect(Number(port), '127.0.0.1');
+        socket.once('close', () => upstream.destroy());
+        upstream.once('error', () => socket.destroy());
+        upstream.once('close', () => socket.destroy());
+        upstream.once('connect', () => {
+          socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (head.length) upstream.write(head);
+          upstream.pipe(socket).pipe(upstream);
+        });
+      });
+      server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+    `], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    const closed = once(child, 'exit');
+    const close = async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+    };
+    servers.push({ close });
+    const port = await Promise.race([
+      once(child.stdout, 'data').then(([line]) => Number(String(line).trim())),
+      closed.then(() => { throw new Error('Fixture proxy exited before listening'); }),
+    ]);
+    return { port, close };
   };
   const shared = await startProxy();
   env.FUTUREAIDE_CODEX_CLI_PROXY_PORT = String(shared.port);
@@ -713,6 +905,146 @@ async function codexHomeFixture(t, { implicitDefault = false, firstName = 'one' 
     state: async () => JSON.parse(await readFile(statePath, 'utf8')),
     calls: async () => (await readFile(callsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('018b Codex pool retries without a task deadline after crossing the old limit', { timeout: 15000 }, async t => {
+  const { root, first, second, config, cli, env, statePath } = await codexHomeFixture(t);
+  const requestId = 'idle-budget';
+  const directory = path.join(root, requestId);
+  const started = await startCodexTurn({
+    directory, cli, workspace: root, requestId, message: 'Continue the work', config, route: DIRECT_ROUTE,
+    timeoutMs: 60_000, codexHomesStatePath: statePath,
+  }, { env, spawnWorker: async () => ({}) });
+  assert.equal(started.accepted, true);
+  const runner = new URL('../src/codex-cli-runner.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import { readFile } from 'node:fs/promises';
+    import path from 'node:path';
+    import { runDetachedCodexTurn, writeJsonFile } from ${JSON.stringify(runner)};
+    let time = Date.now();
+    Date.now = () => time;
+    let attempts = 0;
+    await runDetachedCodexTurn(process.argv[1], async ({ directory, timeoutMs, home, killCage }) => {
+      const state = JSON.parse(await readFile(path.join(directory, 'state.json'), 'utf8'));
+      console.log(JSON.stringify({ home: home.codexHome, hasTaskDeadline: timeoutMs !== undefined }));
+      const first = ++attempts === 1;
+      time += 130_000;
+      await writeJsonFile(directory, 'state.json', { ...state, phase: 'exited',
+        state: first ? 'failed' : 'ended', error: first ? { code: 'insufficient_quota' } : null });
+      await killCage({ pids: [], turnDir: directory, runId: state.requestId });
+    });
+  `, directory], { env, encoding: 'utf8', timeout: 10_000, windowsHide: true });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(child.stdout.trim().split('\n').map(line => JSON.parse(line)), [
+    { home: first, hasTaskDeadline: false }, { home: second, hasTaskDeadline: false },
+  ]);
+  assert.equal((await readCodexTurn(directory)).state, 'ended');
+});
+
+test('Codex C4 reloads two legacy pools across processes and honors only evidenced weekly resets', { timeout: 60000 }, async t => {
+  const runner = new URL('../src/codex-cli-runner.mjs', import.meta.url).href;
+  const worker = new URL('../src/codex-cli-worker.mjs', import.meta.url).href;
+  const program = `
+    import path from 'node:path';
+    import { probeCodexCli, runDetachedCodexTurn, startCodexTurn } from ${JSON.stringify(runner)};
+    import { runCodexTurn } from ${JSON.stringify(worker)};
+    const [workspace, cli, statePath, requestId, clock, operation, configJson] = process.argv.slice(1);
+    const config = JSON.parse(configJson);
+    const directory = path.join(workspace, requestId);
+    const direct = { ok: true, source: 'direct', mode: 'direct' };
+    Date.now = () => Number(clock);
+    if (operation === 'login') {
+      const { loginWithCliRoute } = await import(${JSON.stringify(new URL('../src/cli.mjs', import.meta.url).href)});
+      const code = await loginWithCliRoute({ target: 'codex-cli', codexHome: process.env.CODEX_HOME,
+        args: ['--device-auth'] }, { load: async () => ({ ...config, workspace }),
+        findCli: async () => ({ command: process.execPath, prefixArgs: [cli] }), write: () => {} });
+      process.exit(code);
+    }
+    if (operation !== 'run') {
+      const probe = await probeCodexCli({ cli, workspace, config, codexHomesStatePath: statePath, resolveRoute: () => direct });
+      if (!probe.ok) throw Error(probe.code);
+      const home = operation === 'bound' ? process.env.CODEX_HOME : probe.codexHome;
+      const route = operation === 'bound' ? { ...direct, codexHome: home } : probe.route;
+      await startCodexTurn({ cli, directory, workspace, requestId, message: 'Continue', config, route,
+        codexHomesStatePath: statePath, timeoutMs: 60000 }, { spawnWorker: () => ({}) });
+    }
+    if (operation !== 'prepare') await runDetachedCodexTurn(directory, runCodexTurn);
+  `;
+  const receipt = [];
+  for (const [index, retryText] of ['Dec 10th, 2026 2:26 AM', 'Dec 9th, 2026 1:09 AM'].entries()) {
+    const { root, cli, env, config, statePath, setMode, first, second, state, calls, auth } = await codexHomeFixture(t);
+    const start = [1796407240000, 1796242608000][index];
+    const short = 1_800_000;
+    const reset = start + 5 * 86_400_000;
+    const otherReset = reset + 86_400_000;
+    const processStep = (id, clock, operation = 'launch') => {
+      const child = spawnSync(process.execPath,
+        ['--input-type=module', '--eval', program, root, cli, statePath, id, String(clock), operation,
+          JSON.stringify({ ...config, codexHomeCooldownMs: short })],
+        { env, encoding: 'utf8', timeout: 10000, windowsHide: true });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr);
+      return child.stdout;
+    };
+    const view = id => readCodexTurn(path.join(root, id));
+    const summarize = async (id, clock) => {
+      const snapshot = await view(id);
+      const launched = (await calls()).filter(call => call.runId === id);
+      assert.ok(launched.every(({ args }) => !args.some(arg => /service_tier.*fast/.test(arg))));
+      return { offset: clock - start, homes: launched.map(call => call.home === first ? 'A' : 'B').join(''),
+        state: snapshot.state, code: snapshot.error?.code ?? null };
+    };
+    const selectedAt = start - 1000;
+    processStep('29min', selectedAt, 'prepare');
+    processStep('31min', selectedAt, 'prepare');
+    await writeFile(path.join(first, 'quota-error'), "You've hit your usage limit. Try again at " + retryText);
+    await setMode(first, 'quota-text');
+    processStep('text', start);
+    const original = (await state()).exhaustedHomes[first];
+    assert.deepEqual(original, { exhaustedAt: start, cooldownUntil: start + short, code: 'insufficient_quota' });
+    const legacy = await state();
+    if (index) legacy.exhaustedHomes[first] = { cooldownUntil: original.cooldownUntil };
+    await writeFile(statePath, JSON.stringify(legacy));
+    await setMode(first, 'success');
+    const after29 = start + 29 * 60_000;
+    const after31 = start + 31 * 60_000;
+    processStep('29min', after29, 'run');
+    processStep('31min', after31, 'run');
+    const beforeShort = await summarize('29min', after29);
+    const afterShort = await summarize('31min', after31);
+    assert.deepEqual([beforeShort.homes, afterShort.homes], ['B', 'B']);
+    assert.equal((await state()).activeHome, second);
+
+    const weekly = resetsAt => ({ type: 'usage_limit_reached', limit_window_minutes: 10080, resets_at: resetsAt / 1000 });
+    await writeFile(path.join(first, 'quota-error'), JSON.stringify(weekly(reset)));
+    await writeFile(path.join(second, 'quota-error'), 'HTTP 429: ' + JSON.stringify({ error: weekly(otherReset) }));
+    await setMode(first, 'quota-week');
+    await setMode(second, 'quota-week-body');
+    processStep('weekly', after31, 'bound');
+    const exhausted = await state();
+    assert.equal(exhausted.exhaustedHomes[first].cooldownUntil, reset);
+    assert.equal(exhausted.exhaustedHomes[second].cooldownUntil, otherReset);
+    assert.equal((await view('weekly')).error.code, 'insufficient_quota');
+    await setMode(first, 'success');
+    await setMode(second, 'success');
+    assert.match(processStep('login', reset - 1, 'login'), /Logged in as one/);
+    processStep('before-reset', reset - 1);
+    processStep('after-reset', reset + 1);
+    const beforeReset = await summarize('before-reset', reset - 1);
+    const afterReset = await summarize('after-reset', reset + 1);
+    assert.deepEqual([beforeReset.homes, beforeReset.code, afterReset.homes, afterReset.state],
+      ['', 'insufficient_quota', 'A', 'ended']);
+    const recovered = await state();
+    assert.equal(recovered.exhaustedHomes[first], undefined);
+    assert.equal(recovered.exhaustedHomes[second].cooldownUntil, otherReset);
+    assert.deepEqual(await readFile(path.join(first, 'auth.json')), auth);
+    assert.equal(await readFile(path.join(second, 'auth.json'), 'utf8'), '{"account":"two"}');
+    receipt.push({ start, short, reset, otherReset, beforeShort, afterShort, beforeReset, afterReset,
+      resetCleared: 'A', retainedUntil: recovered.exhaustedHomes[second].cooldownUntil });
+  }
+  const signature = createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
+  t.diagnostic(JSON.stringify({ receipt, signature }));
+});
 
 test('detached Codex rotates on stderr quota after a generic turn.failed and resumes only in the owning home', { timeout: 45000 }, async t => {
   const fixture = await codexHomeFixture(t);
@@ -881,7 +1213,7 @@ test('a not-sent worker proxy failure selects a healthy Home while the primary c
     import { checkProxyReachable } from ${JSON.stringify(proxy)};
     await runDetachedCodexTurn(process.argv[1], options => runCodexTurn({
       ...options,
-      checkProxy: options.launchEnv.CODEX_HOME === ${JSON.stringify(second)}
+      checkProxy: options.home.codexHome === ${JSON.stringify(second)}
         ? async () => ({ ok: false, error: 'Proxy became unreachable before launch' }) : checkProxyReachable,
     }));
   `;
@@ -1601,7 +1933,7 @@ async function readProxyDiagnostic(t, lines, eol, expected, { finalNewline = tru
   const exitGrace = createWorkerExitGrace();
   const drain = createWorkerStdoutReader(stdout, {
     state, exitGrace, applyLine: applyCodexLine,
-    isSuccessfulResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
+    isTerminalResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
     onLine: line => seen.push(line),
   });
   await writeFile(stdout, '');
@@ -1729,7 +2061,7 @@ test('worker stdout reader calls the optional third-argument hook on physical bl
   const drain = createWorkerStdoutReader(stdout, {
     state: {}, exitGrace: createWorkerExitGrace(),
     applyLine: (_state, line) => { events.push(['apply', line]); return { kind: 'raw' }; },
-    isSuccessfulResult: () => false,
+    isTerminalResult: () => false,
     onLine: (line, kind) => events.push(['onLine', line, kind]),
   }, {
     onBlankLine: (...args) => events.push(['blank', ...args]),
@@ -1861,7 +2193,7 @@ test('Codex dispatches JSONL events after an incompatible diagnostic container p
         const exitGrace = createWorkerExitGrace();
         const drain = createWorkerStdoutReader(stdout, {
           state, exitGrace, applyLine: applyCodexLine,
-          isSuccessfulResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
+          isTerminalResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
         });
         try {
           await writeFile(stdout, input + (ending === 'terminated' ? eol : ''));
@@ -1899,7 +2231,7 @@ test('Codex keeps event-shaped objects in diagnostic arrays after valid JSON num
       const exitGrace = createWorkerExitGrace();
       const drain = createWorkerStdoutReader(stdout, {
         state, exitGrace, applyLine: applyCodexLine,
-        isSuccessfulResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
+        isTerminalResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
       });
       try {
         await writeFile(stdout, prefix + eol + result);
@@ -1926,7 +2258,7 @@ test('worker stdout reader consumes the terminator of an early result without re
     const events = [];
     const drain = createWorkerStdoutReader(stdout, {
       state, exitGrace, applyLine: applyCodexLine,
-      isSuccessfulResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
+      isTerminalResult: (kind, candidate) => kind === 'result' && candidate.turnCompleted && !candidate.turnFailed,
       onLine: (line, kind) => events.push([line, kind]),
     }, { onBlankLine: () => events.push(['blank']) });
     try {
@@ -2491,7 +2823,7 @@ test('detached Codex worker failures redact stderr and worker.stderr.log before 
       assert.ok(outcome.error.message.endsWith(expected.slice(0, 400)), outcome.error.message);
       assert.equal(redactProxyCredentials(outcome.error.message), outcome.error.message);
     } else {
-      assert.match(log, /"\[redacted\]" is not valid JSON/);
+      assert.equal(log, CODEX_WORKER_ERROR_PREFIX + 'Codex CLI turn.json record contains invalid JSON.');
     }
   }
 });
@@ -2505,6 +2837,7 @@ test('probe selecting a fallback preserves the implicit default Home for detache
   assert.equal(probe.ok, true, probe.error);
   assert.equal(probe.auth.detail, 'Logged in as two');
   assert.equal(probe.route.codexHome, second);
+  assert.equal(probe.authReady, true);
   await setMode(second, 'json');
   const outcome = await run('back-to-default', { config: fallbackOnly, route: probe.route });
   assert.equal(outcome.state, 'ended', JSON.stringify(outcome.error));
@@ -2677,36 +3010,35 @@ test('empty or disabled fallback lists retain API-key authentication on the prim
 
 test('an isolated Codex Home checks inherited proxies at probe and immediately before launch', { timeout: 30000 }, async t => {
   const { root, first, second, env, cli, statePath, shared, run, calls } = await codexHomeFixture(t);
-  const config = { codexFallbackHomes: [second], faswitchHome: path.join(root, 'missing-faswitch') };
+  const config = { codexFallbackHomes: [second] };
   const inheritedEnv = { ...env };
   delete inheritedEnv.FUTUREAIDE_CODEX_CLI_PROXY_PORT;
   const proxy = `http://fixture-proxy-user:fixture-proxy-password@127.0.0.1:${shared.port}`;
+  const probeCLI = options => probeCodexCli({ cli, config, codexHomesStatePath: statePath, ...options });
+  for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) {
+    const blocked = await probeCLI({ env: { ...inheritedEnv, [key]: proxy },
+      exec: async () => assert.fail('Codex probed an unbound inherited proxy') });
+    assert.equal(blocked.code, 'proxy-required', key);
+    assert.doesNotMatch(blocked.error, /fixture-proxy-user|fixture-proxy-password/);
+  }
+  const bound = { ...config, cliRoutes: { 'codex-cli': proxy } };
   await writeFile(statePath, JSON.stringify({ activeHome: second }));
-  const healthyEnv = { ...inheritedEnv, HTTP_PROXY: proxy };
-  const probe = await probeCodexCli({ cli, config, env: healthyEnv, codexHomesStatePath: statePath });
+  const probe = await probeCLI({ config: bound, env: inheritedEnv });
   assert.equal(probe.ok, true, probe.error);
-  assert.equal(probe.route.source, 'inherit');
+  assert.equal(probe.route.source, 'manual');
   assert.equal(probe.route.codexHome, second);
-  const outcome = await run('alive-inherited-proxy', { config, route: probe.route }, { env: healthyEnv });
+  const outcome = await run('bound-proxy', { config: bound, route: probe.route }, { env: inheritedEnv });
   assert.equal(outcome.state, 'ended', JSON.stringify(outcome.error));
   assert.deepEqual((await calls()).map(call => [call.home, call.proxy]), [[second, proxy]]);
   await shared.close();
-
-  for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) {
-    const blocked = await probeCodexCli({
-      cli, config, env: { ...inheritedEnv, [key]: proxy }, codexHomesStatePath: statePath,
-      exec: async () => assert.fail('Codex probed an unreachable inherited proxy'),
-    });
-    assert.equal(blocked.ok, false, key);
-    assert.equal(blocked.code, 'proxy-unavailable', key);
-    assert.doesNotMatch(blocked.error, /fixture-proxy-user|fixture-proxy-password/);
-  }
-  const blocked = await run('dead-inherited-proxy', { config, route: probe.route }, { env: healthyEnv });
+  const blocked = await run('dead-proxy', { config: bound, route: probe.route }, { env: inheritedEnv,
+    spawnWorker: async () => assert.fail('Worker launched with an unavailable explicit route') })
+    .catch(error => ({ state: 'failed', error, notSent: error.notSent }));
   assert.equal(blocked.state, 'failed');
   assert.equal(blocked.error?.code, 'proxy-unavailable');
   assert.equal(blocked.notSent, true);
   assert.doesNotMatch(blocked.error.message, /fixture-proxy-user|fixture-proxy-password/);
-  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).activeHome, first);
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).activeHome, second);
   assert.equal((await calls()).length, 1);
 });
 

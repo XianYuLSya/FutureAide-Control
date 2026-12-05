@@ -57,7 +57,7 @@ const SWEEP_MS = 5000;         // whole-roster sweep ceiling when no file event 
 const COMMIT_POLL_MS = 1000;   // slice of the quiet wait that re-reads PRAGMA data_version
 const SWEEP_REQUEST_MS = 1000; // at most one sweep per second from unmapped file events
 const IDLE_EXIT_MS = 30000;    // real idle dwell before the process ends
-const RETAINED_AGENT_BODIES = 128;
+// RosterStore applies its byte and entry limits at insertion.
 const SLEEP_CACHE_ENTRIES = 256;
 const TRACE_LIMIT_BYTES = 128 * 1024;
 
@@ -152,7 +152,7 @@ function updateSleeping() {
   for (const key of sleepCache.keys()) if (!active.has(key.slice(key.indexOf(':') + 1))) sleepCache.delete(key);
 }
 const ownsLease = () => { const lease = store.lease(MONITOR_LEASE); return running && lease?.holder === holder && lease.expires > Date.now(); };
-let cleanup;
+let cleanup, cleanupWaiting = false, cleanupCheckAt = 0, lastCleanupReload;
 async function loadCleanupMonitor() {
   if(!cleanup) {
     const {cleanupMonitor}=await import('./cleanup-command.mjs');
@@ -202,7 +202,12 @@ async function waitForWork(timeoutMs, floor) {
   trace(`wait= ${outcome.reason}`);
   if (outcome.reason === 'commit') {
     idleWaitMs = 0;
-    if(!cleanup && store.lease('cleanup:reload')?.expires>Date.now()) await loadCleanupMonitor();
+    const reload = store.lease('cleanup:reload');
+    if (reload?.expires > Date.now() && reload.expires !== lastCleanupReload) {
+      lastCleanupReload = reload.expires;
+      cleanupCheckAt = 0;
+      await loadCleanupMonitor();
+    }
     lastVersion = outcome.version;
     hints.commit();
     idleSince = undefined;
@@ -315,8 +320,11 @@ try {
         reportAttempt = undefined;
       });
     }
-    const cleanupWaiting = cleanup?.tick() === true;
     const roundStarted = Date.now();
+    if (cleanup && roundStarted >= cleanupCheckAt) {
+      cleanupWaiting = cleanup.tick() === true;
+      cleanupCheckAt = roundStarted + SWEEP_MS;
+    }
     const { taken, only, sweepDue } = planMonitorRound(hints, service, lastSweepAt, { sweepMs: SWEEP_MS });
     const sweep = sweepDue || (service.releaseWakeAt() ?? Infinity) <= roundStarted;
     if (sweep) attach(monitorDirectories(config));
@@ -335,16 +343,14 @@ try {
     const deferred = [];
     // `only` is what to poll without a sweep; `fresh` is only the real hints, which are
     // the only ones allowed to skip a name's own poll floor.
-    try { busy = await service.monitorScan({ only, fresh: taken.names, sweep, force: taken.force, deferred,
+    const commitOnly = taken.force && roundStarted - lastSweepAt < SWEEP_MS && (service.releaseWakeAt() ?? Infinity) > roundStarted;
+    try { busy = await service.monitorScan({ only, fresh: taken.names, sweep, force: taken.force, commitOnly, deferred,
       probeTransport: ensureCodexRecoveryProbe }); }
     catch (error) {
       busy = true;
       trace(`scan= ${error?.code ?? error?.message ?? 'error'}`);
     }
-    if (sweep) {
-      lastSweepAt = Date.now();
-      while (store.bodies.size > RETAINED_AGENT_BODIES) store.bodies.delete(store.bodies.keys().next().value);
-    }
+    if (sweep && !commitOnly) lastSweepAt = Date.now();
     // A finished round waiting on its release confirmation is not work: the listener
     // sleeps to that exact moment, and a pending re-check keeps the process from ending
     // as idle before it can happen.
@@ -354,7 +360,14 @@ try {
     if (hints.defer(deferred)) { trace(`wake= deferred ${deferred.join(",")}`); signal(); }
     const version = store.dataVersion();
     const external = version !== lastVersion;
-    if(external && !cleanup && store.lease('cleanup:reload')?.expires>Date.now()) await loadCleanupMonitor();
+    if (external) {
+      const reload = store.lease('cleanup:reload');
+      if (reload?.expires > Date.now() && reload.expires !== lastCleanupReload) {
+        lastCleanupReload = reload.expires;
+        cleanupCheckAt = 0;
+        await loadCleanupMonitor();
+      }
+    }
     lastVersion = version;
     // A commit nobody told us about is news: the next round sweeps for it instead of
     // waiting out the five-second ceiling.

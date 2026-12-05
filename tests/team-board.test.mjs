@@ -34,9 +34,9 @@ function fixture() {
   // Codex owner whose thread owns a name in another chat (the lead-nesting rule).
   store.saveOwner({ ownerId: 'owner-b', workspace: 'D:\\Work\\demo-workspace', source: 'codex-desktop',
     threadId: 'thread-lead', createdAt: recent });
-  store.insert(record({ agentId: 'agent-lead', ownerId: 'owner-b', name: '团队长', state: 'running',
+  store.insert(record({ agentId: 'agent-lead', ownerId: 'owner-b', name: '\u56e2\u961f\u957f', state: 'running',
     observation: { tree: { nodes: [{}, {}] } } }));
-  store.appendHistory('agent-lead', { message: '你是团队长，按角色卡做。' });
+  store.appendHistory('agent-lead', { message: '你是\u56e2\u961f\u957f，按角色卡做。' });
   store.insert(record({ agentId: 'agent-child', ownerId: 'owner-a', name: 'worker', parentAgentId: 'agent-lead',
     state: 'awaiting_input', task: { taskId: 'task-2', message: 'second', dispatches: [], answers: [],
       modelSelection: { model: 'gpt-6-astra', effort: 'high' }, result: { changes: [{ path: 'a' }, { path: 'b' }] },
@@ -62,12 +62,12 @@ test('the board groups by owner, nests helpers under their lead and drops the ol
     assert.match(data.exportedAt, /^\d\d\/\d\d \d\d:\d\d$/);
     assert.deepEqual(Object.keys(data.states).sort(), ['awaiting_input', 'running', 'idle'].sort());
     assert.equal(data.states.awaiting_input, 1, 'awaiting_input is counted like any other state');
-    const lead = data.chats.find(chat => chat.names.some(name => name.name === '团队长'));
+    const lead = data.chats.find(chat => chat.names.some(name => name.name === '\u56e2\u961f\u957f'));
     assert.ok(lead, 'the Codex lead still has its own chat');
     assert.equal(lead.chat, 'Codex 对话');
     assert.equal(lead.ownerThread, 'thread-lead');
     assert.equal(lead.source, 'codex-desktop');
-    const top = lead.names.find(name => name.name === '团队长');
+    const top = lead.names.find(name => name.name === '\u56e2\u961f\u957f');
     assert.equal(top.role, undefined);
     assert.deepEqual(top.children.map(child => [child.name, child.via]), [['helper', 'lead-dispatch']]);
     assert.equal(data.chats.some(chat => chat.names.some(name => name.name === 'helper')), false,

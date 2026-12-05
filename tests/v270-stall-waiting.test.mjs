@@ -22,7 +22,7 @@ import { createScopedWait } from '../src/scoped-wait.mjs';
 import { compactCurrentList, compactCurrentWait } from '../src/tool-view.mjs';
 
 const WAITING = '等待下属收工';
-const WAIT_CMD = 'futureaide-wait --task-keys "k1" --follow-chain';
+const WAIT_CMD = 'fac-wait --task-keys "k1" --follow-chain';
 const WAIT_STEP = 'shell: ' + WAIT_CMD;
 const BUSY_STEP = 'shell: node --test';
 const baseMs = Date.parse('2026-11-28T04:00:00.000Z');
@@ -48,17 +48,19 @@ function backendFor(kind, record, readTurn, clock) {
 
 test('S02 isWaitInvocation matches real MCP and shell waits while rejecting grep, rg and test arguments', () => {
   const slash = '/';
+  assert.equal(isWaitInvocation({ command: 'fac wait --timeout 0' }), true);
+  assert.equal(isWaitInvocation('mcp__futureaide__futureaide_wait'), true);
   const winShim = ['D:', 'tools', 'bin', 'futureaide-wait.cmd'].join('\\');
   const cliScript = ['D:', 'plugins', 'futureaide-control', 'src', 'cli.mjs'].join('\\');
   const posixBash = ['', 'bin', 'bash'].join(slash);
   const cmdSwitch = flag => slash + flag;
 
-  assert.equal(isWaitInvocation({ tool: 'futureaide_wait' }), true);
-  assert.equal(isWaitInvocation({ tool: 'mcp__futureaide__futureaide_wait' }), true);
-  assert.equal(isWaitInvocation({ tool: 'mcp__futureaide-control_futureaide__futureaide_wait' }), true);
-  assert.equal(isWaitInvocation({ tool: ['futureaide', 'futureaide_wait'].join(slash) }), true);
-  assert.equal(isWaitInvocation('mcp: futureaide_wait'), true);
-  assert.equal(isWaitInvocation({ tool: 'call_mcp_tool', arguments: { ToolName: 'futureaide_wait' } }), true);
+  assert.equal(isWaitInvocation({ tool: 'fac_wait' }), true);
+  assert.equal(isWaitInvocation({ tool: 'mcp__futureaide__fac_wait' }), true);
+  assert.equal(isWaitInvocation({ tool: 'mcp__futureaide-control_futureaide__fac_wait' }), true);
+  assert.equal(isWaitInvocation({ tool: ['futureaide', 'fac_wait'].join(slash) }), true);
+  assert.equal(isWaitInvocation('mcp: fac_wait'), true);
+  assert.equal(isWaitInvocation({ tool: 'call_mcp_tool', arguments: { ToolName: 'fac_wait' } }), true);
   assert.equal(isWaitInvocation({
     tool_name: 'run_command',
     tool_info: { name: 'run_command', parameters: { CommandLine: WAIT_CMD } },
@@ -87,7 +89,7 @@ test('S02 isWaitInvocation matches real MCP and shell waits while rejecting grep
     tool_name: 'write_file',
     tool_info: { name: 'write_file', parameters: { CommandLine: 'futureaide-wait', command: 'futureaide-wait' } },
   }), false);
-  assert.equal(isWaitInvocation({ name: 'mcp__futureaide__futureaide_board', input: { command: 'futureaide-wait' } }), false);
+  assert.equal(isWaitInvocation({ name: 'mcp__futureaide__fac_board', input: { command: 'futureaide-wait' } }), false);
   assert.equal(isWaitInvocation({ command: 'grep futureaide-wait README.md' }), false);
   assert.equal(isWaitInvocation({ command: 'rg -n futureaide-wait src' }), false);
   assert.equal(isWaitInvocation({ command: 'node --test futureaide-wait' }), false);
@@ -96,7 +98,7 @@ test('S02 isWaitInvocation matches real MCP and shell waits while rejecting grep
   assert.equal(isWaitInvocation({ command: `${posixBash} -lc "grep futureaide-wait src"` }), false);
   assert.equal(isWaitInvocation({ command: 'powershell -Command "Select-String futureaide-wait README.md"' }), false);
   assert.equal(isWaitInvocation({ command: 'futureaide-wait --help' }), false);
-  assert.equal(isWaitInvocation({ tool: 'futureaide_list' }), false);
+  assert.equal(isWaitInvocation({ tool: 'fac_list' }), false);
   assert.equal(isWaitInvocation(undefined), false);
 });
 
@@ -116,10 +118,10 @@ test('S03 all three CLI runners track in-flight waits and restore 180s stall det
         type: 'item.completed', item: { id: 'w-1', type: 'command_execution', command: WAIT_CMD, aggregated_output: '{"done":true}' },
       })),
       startMcpWait: state => applyCodexLine(state, JSON.stringify({
-        type: 'item.started', item: { id: 'w-2', type: 'mcp_tool_call', server: 'futureaide', tool: 'futureaide_wait' },
+        type: 'item.started', item: { id: 'w-2', type: 'mcp_tool_call', server: 'futureaide', tool: 'fac_wait' },
       })),
       endMcpWait: state => applyCodexLine(state, JSON.stringify({
-        type: 'item.completed', item: { id: 'w-2', type: 'mcp_tool_call', server: 'futureaide', tool: 'futureaide_wait', result: '{}' },
+        type: 'item.completed', item: { id: 'w-2', type: 'mcp_tool_call', server: 'futureaide', tool: 'fac_wait', result: '{}' },
       })),
       startAnonymousWait: state => applyCodexLine(state, JSON.stringify({
         type: 'item.started', item: { type: 'command_execution', command: WAIT_CMD, status: 'in_progress' },
@@ -149,7 +151,7 @@ test('S03 all three CLI runners track in-flight waits and restore 180s stall det
       })),
       startMcpWait: state => applyClaudeLine(state, JSON.stringify({
         type: 'assistant', message: { role: 'assistant', content: [
-          { type: 'tool_use', id: 'tu-2', name: 'mcp__futureaide__futureaide_wait', input: { timeout_seconds: 30 } },
+          { type: 'tool_use', id: 'tu-2', name: 'mcp__futureaide__fac_wait', input: { timeout_seconds: 30 } },
         ] },
       })),
       endMcpWait: state => applyClaudeLine(state, JSON.stringify({
@@ -193,8 +195,8 @@ test('S03 all three CLI runners track in-flight waits and restore 180s stall det
         type: 'step_update',
         step_index: 1,
         state: 'ACTIVE',
-        tool_name: 'mcp__futureaide-control_futureaide__futureaide_wait',
-        tool_info: { name: 'mcp__futureaide-control_futureaide__futureaide_wait', parameters: {} },
+        tool_name: 'mcp__futureaide-control_futureaide__fac_wait',
+        tool_info: { name: 'mcp__futureaide-control_futureaide__fac_wait', parameters: {} },
       })),
       endMcpWait: state => applyAgyLine(state, JSON.stringify({
         type: 'step_update',
@@ -242,7 +244,7 @@ test('S03 all three CLI runners track in-flight waits and restore 180s stall det
       });
       const backend = backendFor(entry.kind, record, readTurn, clock);
 
-      // 1. Shell futureaide-wait in-flight: silent for 400s -> waiting, never stalled.
+      // 1. Shell fac-wait in-flight: silent for 400s -> waiting, never stalled.
       entry.startShellWait(state);
       state.lastEventAt = new Date(baseMs).toISOString();
       clock.ms = baseMs + 400_000;
@@ -255,11 +257,11 @@ test('S03 all three CLI runners track in-flight waits and restore 180s stall det
       assert.equal(inFlightShell.tree.nodes[0].activity, WAITING);
       assert.equal(inFlightShell.tree.nodes[0].stalled, undefined);
 
-      // 2. Shell futureaide-wait completed: lastStep still names futureaide-wait / run_command,
+      // 2. Shell futureaide-wait completed: lastStep still names fac-wait / run_command,
       //    but waitingInFlight is false, so a subsequent 200s hang MUST report stalled: true!
       entry.endShellWait(state);
       assert.equal(state.waitingInFlight, false);
-      assert.match(String(state.lastStep), /futureaide-wait|run_command|command/i);
+      assert.match(String(state.lastStep), /fac-wait|run_command|command/i);
       const returnMs = baseMs + 410_000;
       state.lastEventAt = new Date(returnMs).toISOString();
       clock.ms = returnMs + 200_000;
@@ -269,7 +271,7 @@ test('S03 all three CLI runners track in-flight waits and restore 180s stall det
       assert.match(stalledAfterReturn.activity, /^⚠ 已静默 200s · /);
       assert.equal(stalledAfterReturn.tree.nodes[0].stalled, true);
 
-      // 3. MCP futureaide_wait in-flight -> waiting; after completion + 185s silence -> stalled: true!
+      // 3. MCP fac_wait in-flight -> waiting; after completion + 185s silence -> stalled: true!
       entry.startMcpWait(state);
       const mcpStartMs = returnMs + 210_000;
       state.lastEventAt = new Date(mcpStartMs).toISOString();
@@ -449,7 +451,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   const key = store.saveTaskKey(ownerId, lead.agentId, lead.task.requestId, lead.task.taskId);
 
   // Control: alone without helpers or in-flight wait -> stalled in list, wait, and service.inspect.
-  assert.equal((await call('futureaide_list')).items[0].stalled, true);
+  assert.equal((await call('fac_list')).items[0].stalled, true);
   assert.equal((await service.inspect({ name: 'lead', view: 'summary' }, { ...extra, contract: '2.6' })).stalled, true);
 
   // Case A: runningChildren > 0 (helper active) across list, wait, changes, and inspect (summary & messages).
@@ -464,7 +466,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   liveObservations.set(helper.agentId, helper.observation);
   store.insert(helper);
 
-  const mcpList = await call('futureaide_list');
+  const mcpList = await call('fac_list');
   assert.equal(mcpList.items.find(i => i.name === 'lead').stalled, false);
   assert.equal(mcpList.items.find(i => i.name === 'lead').activity.step, WAITING);
 
@@ -486,18 +488,18 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   assert.equal(waitLeadChild.stalled, undefined);
   assert.equal(waitLeadChild.activity, WAITING);
 
-  const inspectDefaultChild = await call('futureaide_inspect', { name: 'lead' });
+  const inspectDefaultChild = await call('fac_inspect', { name: 'lead' });
   assert.equal(inspectDefaultChild.activity, WAITING);
   assert.equal(inspectDefaultChild.stalled, undefined);
   assert.doesNotMatch(JSON.stringify(inspectDefaultChild), /"stalled":true|已静默/);
 
-  const inspectMessagesChild = await call('futureaide_inspect', { name: 'lead', view: 'messages' });
+  const inspectMessagesChild = await call('fac_inspect', { name: 'lead', view: 'messages' });
   assert.equal(inspectMessagesChild.activity, WAITING);
   assert.equal(inspectMessagesChild.stalled, undefined);
   assert.equal(inspectMessagesChild.tree.nodes[0].activity, WAITING);
   assert.equal(inspectMessagesChild.tree.nodes[0].stalled, undefined);
 
-  const inspectChangesMcp = await call('futureaide_inspect', { name: 'lead', view: 'changes' });
+  const inspectChangesMcp = await call('fac_inspect', { name: 'lead', view: 'changes' });
   assert.doesNotMatch(JSON.stringify(inspectChangesMcp), /"stalled":true|已静默/);
 
   const rawInspectChild = await service.inspect({ name: 'lead', view: 'summary' }, { ...extra, contract: '2.6' });
@@ -522,7 +524,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   liveObservations.set(lead.agentId, inFlightObs);
   store.save(updatedLead);
 
-  const listInFlight = (await call('futureaide_list')).items.find(i => i.name === 'lead');
+  const listInFlight = (await call('fac_list')).items.find(i => i.name === 'lead');
   assert.equal(listInFlight.stalled, false);
   assert.equal(listInFlight.activity.step, WAITING);
 
@@ -539,7 +541,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   assert.equal(rawWaitInFlight.tree.nodes[0].activity, WAITING);
   assert.equal(rawWaitInFlight.tree.nodes[0].stalled, undefined);
 
-  const inspectInFlight = await call('futureaide_inspect', { name: 'lead', view: 'messages' });
+  const inspectInFlight = await call('fac_inspect', { name: 'lead', view: 'messages' });
   assert.equal(inspectInFlight.activity, WAITING);
   assert.equal(inspectInFlight.stalled, undefined);
   assert.equal(inspectInFlight.tree.nodes[0].activity, WAITING);
@@ -552,6 +554,6 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   liveObservations.set(lead.agentId, hungAfterWait);
   store.save(latestLead);
 
-  assert.equal((await call('futureaide_list')).items.find(i => i.name === 'lead').stalled, true);
+  assert.equal((await call('fac_list')).items.find(i => i.name === 'lead').stalled, true);
   assert.equal((await service.inspect({ name: 'lead', view: 'summary' }, { ...extra, contract: '2.6' })).stalled, true);
 });

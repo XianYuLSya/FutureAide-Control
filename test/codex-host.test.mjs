@@ -147,13 +147,13 @@ test('status uses one real read RPC and keeps each default-model read live', asy
   assert.equal(nativeReads, 5);
 });
 
-test('a missing debug port is reported with the FAswitch instruction', async () => {
+test('a missing debug port is reported with the Codex Desktop instruction', async () => {
   const host = createCodexHost({ nativeRequest: async () => {
     throw Object.assign(new Error('Exactly one running Codex main renderer must be available.'),
       { code: 'codex-native-rpc-unavailable', discoveryReason: 'no-match' });
   } });
   await assert.rejects(host.probe(), error => error.code === 'codex-native-rpc-unavailable'
-    && /Open Codex from FAswitch/.test(error.message));
+    && /Open Codex Desktop/.test(error.message));
 });
 
 test('Codex cleanup marks a timed-out preflight and leaves an in-flight delete unconfirmed', async () => {

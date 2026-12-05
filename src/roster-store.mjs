@@ -8,7 +8,43 @@ import { expiredQuestionNotice, reportCharacters, REPORT_BODY_RETENTION_MS } fro
 import { ACTIVE_TARGETS } from './config.mjs';
 import * as boardRouting from './board-routing.mjs';
 
+import { currentObservation, currentSnapshots, migrateColdHistory, originalRosterBody, writeColdBody,
+  captureArchivedRound, ensureLegacyIndexes, hasArchiveHints, readTransaction } from './roster-cold-history.mjs';
+
+export { originalRosterBody };
 export const COMPACT_SWITCH_LIMIT = 5;
+
+class BodyCache extends Map {
+  bytes = 0;
+
+  get(id) {
+    const entry = super.get(id);
+    if (entry) {
+      super.delete(id);
+      super.set(id, entry);
+    }
+    return entry;
+  }
+
+  set(id, entry) {
+    this.delete(id);
+    const cost = Math.max(Buffer.byteLength(entry.text, 'utf8'), entry.text.length * 2);
+    if (cost > 1024 * 1024) return this;
+    while (this.size >= 8 || this.bytes + cost > 1024 * 1024) this.delete(this.keys().next().value);
+    this.bytes += cost;
+    return super.set(id, { ...entry, cost });
+  }
+
+  delete(id) {
+    this.bytes -= super.get(id)?.cost ?? 0;
+    return super.delete(id);
+  }
+
+  clear() {
+    super.clear();
+    this.bytes = 0;
+  }
+}
 
 const kUnset = Symbol('fa.unset');
 const kRetryBaseline = Symbol('fa.retryBaseline');
@@ -32,10 +68,80 @@ export function assignRecordSnapshot(target, source) {
   return syncRecordParent(target, source);
 }
 
+export function exitBindingVersion(record) {
+  return record && JSON.stringify([
+    record.agentId, record.ownerId, record.name, record.sessionId, record.task?.taskId, record.target,
+    record.parentAgentId ?? null, record.workspace, record.repoRoot, record.rootWorkspace, record.worktreePath,
+    record.worktreeRegistration, record.worktreeMerge?.key, record.worktreeMerge?.target, record.worktreeMerge?.isolation?.tree,
+  ]);
+}
+
+export const exitTopologyVersion = members => JSON.stringify(members.map(exitBindingVersion).sort());
+const exitMemberKey = id => 'exit-member:' + id;
+const exitRepoKey = directory => 'exit-repo:' + rosterPathKey(directory);
+const unverifiedExitRepo = 'exit-repo:';
+const busyExit = () => handoverError('agent-busy', 'This member or its repository is reserved for an exit.');
+
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const noticeMilliseconds = value => Number.isFinite(value) ? value
   : Number.isFinite(Date.parse(value ?? '')) ? Date.parse(value) : 0;
 const stubMemberName = row => row.agentPath?.split('/').at(-1) ?? row.name;
+
+// Drive the expression index from the TEXT-affinity CTE. SQLite can round a
+// REAL when formatting it as TEXT, and a cast back can lose that original value.
+// Only decimal/exponent IDs and infinities need the additional numeric range.
+// The final comparison applies the original affinity to every candidate.
+export function rosterTreeChildrenSql(cte) {
+  const id = `${cte}.id`;
+  const parent = "json_extract(child.body,'$.parentAgentId')";
+  const negativeInfinity = "CAST('-9e999' AS REAL)";
+  const positiveInfinity = "CAST('9e999' AS REAL)";
+  return `SELECT child.id FROM ${cte} CROSS JOIN agents AS child INDEXED BY agents_parent_v2
+    ON (${parent} IN (
+      +${id},
+      CASE WHEN typeof(${id})='text' AND CAST(CAST(${id} AS INTEGER) AS TEXT)=${id} THEN CAST(${id} AS INTEGER) END,
+      CASE WHEN typeof(${id})='text' AND CAST(CAST(${id} AS REAL) AS TEXT)=${id} THEN CAST(${id} AS REAL) END
+    ) OR (${parent} BETWEEN
+      CASE WHEN ${id}='Inf' THEN ${positiveInfinity}
+        WHEN ${id}='-Inf' OR ${id} GLOB '[0-9]*.[0-9]*' OR ${id} GLOB '-[0-9]*.[0-9]*' THEN ${negativeInfinity} END
+      AND CASE WHEN ${id}='-Inf' THEN ${negativeInfinity} ELSE ${positiveInfinity} END
+      AND typeof(${parent})='real'
+    )) AND ${parent}=${id}`;
+}
+
+function workerCandidate(record, hasSupplement) {
+  const task = record.task ?? {};
+  const pick = (value, keys) => Object.fromEntries(keys.filter(key => value?.[key] != null)
+    .map(key => [key, value[key]]));
+  const notice = value => ({ ...pick(value, ['state', 'nextAttemptAt', 'transportNextAttemptAt', 'treeReleaseAt']),
+    ...(value?.waitingForTree ? { waitingForTree: true } : {}) });
+  const reports = (task.reports ?? []).map(report => ({
+    ...pick(report, ['id', 'createdAt']), final: Boolean(report.final),
+    ...(report.failure ? { failure: true } : {}), ...(report.treeSettledConfirmed ? { treeSettledConfirmed: true } : {}),
+    ...(report.treeReleased ? { treeReleased: true } : {}),
+    delivery: notice(report.delivery),
+  }));
+  const pending = reports.filter(report => !['delivered', 'blocked', 'pull_ready'].includes(report.delivery.state));
+  const moments = pending.map(({ delivery }) => noticeMilliseconds(delivery.waitingForTree
+    ? delivery.treeReleaseAt : delivery.nextAttemptAt));
+  const dispatches = (task.dispatches ?? []).map(dispatch => pick(dispatch,
+    ['kind', 'state', 'accepted', 'nextAttemptAt', 'transportNextAttemptAt', 'compactSwitchFrom']));
+  const questions = (record.observation?.questions ?? []).filter(question => question.state === 'pending');
+  return {
+    ...pick(record, ['agentId', 'ownerId', 'sessionId', 'state', 'target', 'updatedAt', 'closed', 'callbackBlocked',
+      'nextAttemptAt', 'transportNextAttemptAt', 'cleanupDestroyIntent', 'nativeDestroyed', 'autoCleanupClosed',
+      'cleanupRosterTicket', 'cleanupReadRetries', 'retryAttempts', 'cleanupSingleOnly', 'lifetime']),
+    ...(record.sleep ? { sleep: { ...record.sleep } } : {}),
+    ...(record.releaseState ? { releaseState: pick(record.releaseState, ['taskId', 'nextCheckAt']) } : {}),
+    ...(moments.length && moments.every(moment => moment > 0) ? { noticeNextAt: Math.min(...moments) } : {}),
+    ...(task.autoCleanupPending ? { autoCleanupPending: true } : {}),
+    hasSupplement, pendingReports: pending.length,
+    ...(task.taskId == null ? {} : { task: {
+      ...pick(task, ['taskId', 'state', 'startedAt', 'cancelRequested', 'cancelVerified', 'cancelTreeSettled', 'cancelPending']),
+      reports, dispatches, questionNotices: Object.fromEntries(questions.map(({ id }) => [id, notice(task.questionNotices?.[id])])),
+    } }),
+  };
+}
 
 const turnMatches = `json_extract(body,'$.task.taskId') IS ?
   AND json_extract(body,'$.task.preemptionEpoch') IS ?
@@ -322,8 +428,6 @@ const supplementFromRow = row => ({
   selectionExplicit: row.selectionExplicit === null || row.selectionExplicit === undefined ? undefined
     : row.selectionExplicit === 1 || row.selectionExplicit === '1' || row.selectionExplicit === true,
   receipt: row.receipt ? JSON.parse(row.receipt) : undefined,
-  timeout: row.timeout == null ? undefined : JSON.parse(row.timeout),
-  timeoutMs: row.timeoutMs ?? undefined,
 });
 
 // A final report seals its task, so a helper may not submit one while a question it
@@ -410,6 +514,20 @@ export function writeDeliveredReceipts(db, record, retentionMs = 7 * 24 * 60 * 6
 
 /** One small local database serializes overlapping MCP and recovery-worker calls. */
 export class RosterStore {
+  #readyIndexes = new Set();
+
+  // Only fixed, parameterized statements on the monitor's hot path use this
+  // connection-local cache. Every get/run still reads the current SQLite state.
+  #pollStatements = new Map();
+
+  #pollStatement(sql) {
+    let statement = this.#pollStatements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.#pollStatements.set(sql, statement);
+    }
+    return statement;
+  }
   constructor(filename) {
     if (filename !== ':memory:') mkdirSync(path.dirname(filename), { recursive: true });
     // Canonical absolute location. Its hash is this roster's identity — a public
@@ -427,16 +545,12 @@ export class RosterStore {
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(owner,name));
-      CREATE INDEX IF NOT EXISTS agents_parent ON agents(json_extract(body,'$.parentAgentId'),name);
+
       -- Child discovery only needs the identity and recency; the full child record
       -- comes from the per-record cache unless another connection changed it.
       CREATE INDEX IF NOT EXISTS agents_parent_v2 ON agents(
         json_extract(body,'$.parentAgentId'),name,json_extract(body,'$.updatedAt'));
-      CREATE INDEX IF NOT EXISTS agents_lifecycle ON agents(
-        json_extract(body,'$.sessionId'),json_extract(body,'$.state'),json_extract(body,'$.closed'),
-        json_extract(body,'$.callbackBlocked'),json_extract(body,'$.sleep'),json_extract(body,'$.task.taskId'),
-        json_extract(body,'$.task.reports'),json_extract(body,'$.task.cancelRequested'),
-        json_extract(body,'$.task.cancelVerified'),json_extract(body,'$.task.cancelTreeSettled'),id,owner,name);
+
       -- The monitor needs the record's own retry time without opening its body.
       -- A separate expression index lets an unchanged deployment add the column in
       -- place; old builds keep using agents_lifecycle and simply ignore this one.
@@ -531,7 +645,7 @@ export class RosterStore {
     // the Codex side (which can hold this roster open at the same time) invalidates
     // them. A fresh process starts with empty caches, so the first save of a record
     // is always a real write.
-    this.bodies = new Map();
+    this.bodies = new BodyCache();
     this.projections = new Map();
     this.scans = new Map();
     this.woken = new Set();
@@ -547,8 +661,7 @@ export class RosterStore {
     this.addTextColumn('supplements', 'selectionExplicit', 'INTEGER');
     this.addTextColumn('supplements', 'receipt');
     this.addTextColumn('supplements', 'priority');
-    this.addTextColumn('supplements', 'timeout');
-    this.addTextColumn('supplements', 'timeoutMs', 'REAL');
+    this.addTextColumn('supplements', 'handoffRequest');
     // A roster from an older build carries neither column. Both are plain data, and NULL
     // keeps its rows valid: a row with no notice yet counts as not delivered.
     this.addTextColumn('submissions', 'consumed');
@@ -559,6 +672,7 @@ export class RosterStore {
     this.addTextColumn('task_keys', 'waitFailureClaimed', 'INTEGER');
     this.addTextColumn('wait_holds', 'since', 'INTEGER');
     this.addTextColumn('task_keys', 'release');
+    this.addTextColumn('submissions', 'callbackRequest');
     this.addTextColumn('report_bodies', 'encoding');
     this.addTextColumn('team_agent_stubs', 'settings');
     this.addTextColumn('team_board_messages', 'urgent', 'INTEGER');
@@ -570,6 +684,40 @@ export class RosterStore {
       WHERE state='pending' OR coalesce(json_extract(delivery,'$.state'),'pending') NOT IN ('delivered','blocked')`);
     this.migrateHistory();
     this.trimStoredObservationMessages();
+    ensureLegacyIndexes(this.db);
+    this.#ensureReportBodiesExpiryIndex();
+    this.#ensureSupplementsByAgentIndex();
+  }
+
+  #ensureReportBodiesExpiryIndex() {
+    return this.#ensureOptionalIndex('report_bodies_expiry', 'report_bodies(expires) WHERE expires IS NOT NULL');
+  }
+
+  #ensureSupplementsByAgentIndex() {
+    return this.#ensureOptionalIndex('supplements_by_agent', 'supplements(agent)');
+  }
+
+  #ensureOptionalIndex(name, definition) {
+    if (this.#readyIndexes.has(name)) return true;
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(name)) {
+      this.#readyIndexes.add(name);
+      return true;
+    }
+    if (this.db.isTransaction) return false;
+
+    // Existing WAL readers can open while another connection holds a write lock.
+    // Defer the optional index until a later call can build it without waiting.
+    this.db.exec('PRAGMA busy_timeout=0');
+    try {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${definition}`);
+      this.#readyIndexes.add(name);
+      return true;
+    } catch (error) {
+      if ([5, 6].includes((error?.errcode ?? 0) & 255)) return false;
+      throw error;
+    } finally {
+      this.db.exec('PRAGMA busy_timeout=5000');
+    }
   }
 
   trimStoredObservationMessages() {
@@ -588,7 +736,7 @@ export class RosterStore {
   }
 
   capacityQueueHead() {
-    return this.db.prepare(capacityHeadSql).get();
+    return this.#pollStatement(capacityHeadSql).get();
   }
 
   peerRosterFiles(configFile) {
@@ -778,6 +926,18 @@ export class RosterStore {
     this.db.prepare("UPDATE owners SET body=json_set(body,'$.pid',?,'$.binding',json(?)) WHERE id=?").run(binding.pid, JSON.stringify(binding), id);
   }
   #readTurns = new WeakMap();
+  // The roster revision at which each record was read from, or written back to, the
+  // database. Only a body that is exactly the row at that revision gets a stamp.
+  #bodyStamps = new WeakMap();
+  /**
+   * Is this in-memory record still exactly the stored row? True only for a record
+   * this store read (or wrote and got back verbatim) at the current revision, so a
+   * caller can skip a re-read without missing any later write to the row.
+   */
+  isCurrentBody(record) {
+    const stamp = record && typeof record === 'object' ? this.#bodyStamps.get(record) : undefined;
+    return Boolean(stamp) && stamp.version === this.dataVersion() && stamp.changed === this.agentChanges();
+  }
 
   #syncSavedParent(record, parentSnapshot, savedParent, preserveDbParent, savedUpdatedAt) {
     if (savedParent === null) delete record.parentAgentId;
@@ -796,6 +956,19 @@ export class RosterStore {
 
   #parseAgentBody(body) {
     const record = JSON.parse(body);
+    delete record.timeout;
+    delete record.turnTimeoutMs;
+    delete record.turnTimeoutMinutes;
+    if (record.task) {
+      delete record.task.timeout;
+      delete record.task.turnTimeoutMs;
+      delete record.task.turnTimeoutMinutes;
+      for (const dispatch of record.task.dispatches ?? []) {
+        delete dispatch.timeout;
+        delete dispatch.timeoutMs;
+        delete dispatch.timeoutMinutes;
+      }
+    }
     record.parentBaseline = record.parentAgentId ?? null;
     return record;
   }
@@ -808,20 +981,25 @@ export class RosterStore {
   }
 
   get(id) {
-    const version = this.dataVersion();
-    const changed = this.agentChanges();
+    const stamp = this.#pollStatement('SELECT data_version AS version,total_changes() AS writes FROM pragma_data_version').get();
+    const version = stamp.version, changed = stamp.writes - this.quiet;
     const cached = this.bodies.get(id);
     // A poll reads the same row several times (parent, delivery, tree and public
     // result). Reuse its exact text until another connection commits, this store
     // touches the row, or a statement bypasses save() on this connection. Lease and
     // submission writes do not count: a poll takes and releases a lease every time.
-    if (cached?.version === version && cached.changed === changed) return this.#readAgent(cached.text);
-    const row = this.db.prepare('SELECT body FROM agents WHERE id=?').get(id);
+    if (cached?.version === version && cached.changed === changed) {
+      const hit = this.#readAgent(cached.text);
+      this.#bodyStamps.set(hit, { version, changed });
+      return hit;
+    }
+    const row = this.#pollStatement('SELECT body FROM agents WHERE id=?').get(id);
     if (!row) {
       this.bodies.delete(id);
       return undefined;
     }
     const record = this.#readAgent(row.body);
+    this.#bodyStamps.set(record, { version, changed });
     // Remember the exact text so save() can spot an unchanged record without a
     // second trip through SQLite or a second serialisation.
     this.bodies.set(id, { text: row.body, version, changed });
@@ -829,22 +1007,27 @@ export class RosterStore {
   }
   /** Earlier tasks of one name, oldest first. Never part of the body any more. */
   historyFor(agentId, { limit = 0, offset = 0 } = {}) {
-    const rows = limit > 0
-      ? this.db.prepare('SELECT body FROM agent_history WHERE agent=? ORDER BY seq DESC LIMIT ? OFFSET ?').all(agentId, limit, offset).reverse()
-      : this.db.prepare('SELECT body FROM agent_history WHERE agent=? ORDER BY seq').all(agentId);
-    return rows.map(row => JSON.parse(row.body));
+    return readTransaction(this.db, () => {
+      const rows = limit > 0
+        ? this.db.prepare('SELECT agent,seq,body FROM agent_history WHERE agent=? ORDER BY seq DESC LIMIT ? OFFSET ?').all(agentId, limit, offset).reverse()
+        : this.db.prepare('SELECT agent,seq,body FROM agent_history WHERE agent=? ORDER BY seq').all(agentId);
+      return rows.map(row => JSON.parse(originalRosterBody(this.db, 'agent_history', row)));
+    });
   }
   historyCount(agentId) {
     return this.db.prepare('SELECT count(*) AS count FROM agent_history WHERE agent=?').get(agentId).count;
   }
   /** Append-only: an earlier task is never rewritten by a later poll. */
   pruneExpiredTaskKeys() {
+    this.#ensureReportBodiesExpiryIndex();
+    this.#ensureSupplementsByAgentIndex();
     const at = new Date().toISOString();
     this.db.prepare('DELETE FROM task_keys WHERE expiresAt IS NOT NULL AND expiresAt<=?').run(at);
     this.db.prepare('DELETE FROM report_bodies WHERE expires IS NOT NULL AND expires<=?').run(at);
     this.db.prepare('DELETE FROM team_agent_stubs WHERE expiresAt<=?').run(at);
   }
   saveTaskKey(ownerId, agentId, requestId, taskId = null, { wakeTaskId } = {}) {
+    this.#ensureReportBodiesExpiryIndex();
     // A savepoint also composes with the dispatch transaction that called us.
     this.db.exec('SAVEPOINT task_key_write');
     try {
@@ -1013,7 +1196,7 @@ export class RosterStore {
   }
   resolveTaskKey(ownerId, key, { readOnly = false } = {}) {
     const row = this.db.prepare('SELECT * FROM task_keys WHERE owner=? AND key=?').get(ownerId, key);
-    if (!row) return null;
+    if (!row || row.key.startsWith('exit:')) return null;
     if (row.expiresAt && Date.parse(row.expiresAt) <= Date.now()) {
       if (!readOnly) this.db.prepare('DELETE FROM task_keys WHERE owner=? AND key=? AND expiresAt=?').run(ownerId, key, row.expiresAt);
       return null;
@@ -1212,16 +1395,19 @@ export class RosterStore {
     return this.db.prepare(`SELECT 1 FROM supplements WHERE agent=? AND task=?
       AND status IN ('queued','sending','unknown') LIMIT 1`).get(agentId, taskId) !== undefined;
   }
-  appendHistory(agentId, item) {
+  appendHistory(agentId, item, { currentTask = false } = {}) {
+    if (!this.db.isTransaction) return this.#handoverTransaction(() => this.appendHistory(agentId, item, { currentTask }));
     const row = this.db.prepare('SELECT coalesce(max(seq),-1)+1 AS seq FROM agent_history WHERE agent=?').get(agentId);
-    this.db.prepare('INSERT INTO agent_history(agent,seq,body) VALUES (?,?,?)').run(agentId, row.seq, JSON.stringify(item));
+    const snapshot = captureArchivedRound(this.db, agentId, item, currentTask);
+    const body = writeColdBody(this.db, agentId, String(row.seq), JSON.stringify(snapshot));
+    this.db.prepare('INSERT INTO agent_history(agent,seq,body) VALUES (?,?,?)').run(agentId, row.seq, body);
     return row.seq;
   }
 
   #archiveTask(previous, current, snapshot) {
     if (!snapshot) return;
     const questions = captureNativeQuestionHistory(previous, current);
-    this.appendHistory(current.agentId, questions.length ? { ...snapshot, nativeQuestions: questions } : snapshot);
+    this.appendHistory(current.agentId, questions.length ? { ...snapshot, nativeQuestions: questions } : snapshot, { currentTask: true });
   }
 
   /** A callback can commit without the name lock. Check its inbox in the same
@@ -1245,11 +1431,11 @@ export class RosterStore {
       if (ready) {
         const current = this.get(record.agentId);
         if (managedCliTargets.has(record.target)) record.task.queuedOrder ??= this.nextCapacityOrder();
+        this.#archiveTask(previous, current, snapshot);
         if (!this.save(record, { expectedTurn: previous, advanceTurn: true })) {
           this.db.exec('ROLLBACK');
           return false;
         }
-        this.#archiveTask(previous, current, snapshot);
         if (record.task?.requestId) this.saveTaskKey(record.ownerId, record.agentId, record.task.requestId, record.task.taskId);
         if (assignment) this.#resetBoardPairs(assignment.rootOwnerId, assignment.authorAgentId, record);
       }
@@ -1271,12 +1457,15 @@ export class RosterStore {
       if (!current || record.agentId !== previous.agentId || current.sessionId !== previous.sessionId
           || current.state !== previous.state || current.task?.state !== previous.task?.state
           || Boolean(current.closed) !== Boolean(previous.closed)
-          || current.worktreeMerge || current.cleanupRosterTicket || current.autoCleanupClosed || current.task?.preemption
-          || !this.save(record, { expectedTurn: previous, advanceTurn: true })) {
+          || current.worktreeMerge || current.cleanupRosterTicket || current.autoCleanupClosed || current.task?.preemption) {
         this.db.exec('ROLLBACK');
         return false;
       }
       this.#archiveTask(previous, current, snapshot);
+      if (!this.save(record, { expectedTurn: previous, advanceTurn: true })) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
       if (current.task?.taskId) {
         const taskId = current.task.taskId;
         this.blockQueued(current.agentId, taskId, 'resumed-in-new-round');
@@ -1302,7 +1491,7 @@ export class RosterStore {
    * every projection instead: a cache that cannot prove it is current must not
    * decide whether a report still has to be polled or delivered.
    */
-  changed() { return this.db.prepare('SELECT total_changes() AS changed').get().changed; }
+  changed() { return this.#pollStatement('SELECT total_changes() AS changed').get().changed; }
   /**
    * total_changes() without the quiet writes settle() accounted for. Any other write
    * on this connection, including one that bypassed the store, still moves it.
@@ -1416,43 +1605,8 @@ export class RosterStore {
   syncCandidate(record) {
     const cached = this.scans.get('candidates');
     if (!cached || !Array.isArray(cached.rows)) return;
-    const reports = (record.task?.reports ?? []).map(report => ({ final: report.final === true, delivery: {
-      state: report.delivery?.state ?? '',
-      ...(report.delivery?.nextAttemptAt ? { nextAttemptAt: report.delivery.nextAttemptAt } : {}),
-      ...(report.delivery?.waitingForTree ? { waitingForTree: true } : {}),
-      ...(report.delivery?.treeReleaseAt ? { treeReleaseAt: report.delivery.treeReleaseAt } : {}) } }));
-    const pendingReports = reports.filter(report => !['delivered', 'blocked'].includes(report.delivery.state));
-    // A tree-wait notice carries its own bounded release moment. An old row from the
-    // six-hour build has no such moment yet, so it is due at once and the next poll
-    // migrates it; a row with a moment wakes the monitor exactly then, not earlier.
     const previous = cached.rows.find(row => row.agentId === record.agentId);
-    const row = {
-      agentId: record.agentId, ownerId: record.ownerId, sessionId: record.sessionId, state: record.state,
-      ...(record.target ? { target: record.target } : {}),
-      ...(record.closed ? { closed: true } : {}),
-      ...(record.callbackBlocked ? { callbackBlocked: true } : {}),
-      ...(record.sleep == null ? {} : { sleep: structuredClone(record.sleep) }),
-      ...(record.nextAttemptAt == null ? {} : { nextAttemptAt: record.nextAttemptAt }),
-      ...((() => {
-        const waiting = pendingReports.filter(report => report.delivery.waitingForTree);
-        if (waiting.length) {
-          const releases = waiting.map(report => noticeMilliseconds(report.delivery.treeReleaseAt));
-          // An old tree-wait with no bounded release is due at once; it must not be
-          // deferred by another notice's business backoff.
-          return releases.every(moment => moment > 0) ? { noticeNextAt: Math.min(...releases) } : {};
-        }
-        const moments = pendingReports.map(report => noticeMilliseconds(report.delivery.nextAttemptAt))
-          .filter(moment => moment > 0);
-        return moments.length ? { noticeNextAt: Math.min(...moments) } : {};
-      })()),
-      ...(record.task?.autoCleanupPending ? { autoCleanupPending: true } : {}),
-      hasSupplement: previous?.hasSupplement ?? false,
-      pendingReports: pendingReports.length,
-      ...(record.task?.taskId == null ? {} : { task: { taskId: record.task.taskId, reports,
-        ...(record.task.cancelRequested ? { cancelRequested: true } : {}),
-        ...(record.task.cancelVerified ? { cancelVerified: true } : {}),
-        ...(record.task.cancelTreeSettled ? { cancelTreeSettled: true } : {}) } }),
-    };
+    const row = workerCandidate(record, previous?.hasSupplement ?? false);
     const index = cached.rows.findIndex(item => item.agentId === record.agentId);
     if (index >= 0) cached.rows[index] = row; else cached.rows.push(row);
     cached.changed = this.agentChanges();
@@ -1464,7 +1618,7 @@ export class RosterStore {
     this.dropProjections();
     this.scans.clear();
   }
-  lease(key) { return this.db.prepare('SELECT holder,expires FROM leases WHERE key=?').get(key); }
+  lease(key) { return this.#pollStatement('SELECT holder,expires FROM leases WHERE key=?').get(key); }
   /**
    * The same rows as lease(), for several keys, in one statement: one consistent view of
    * a set of leases that only make sense together. Reading them one by one would let a
@@ -1527,7 +1681,7 @@ export class RosterStore {
    * connections ordering a supplement and a final cannot interleave.
    */
   enqueueSupplement(record, requestId, message, selection = undefined,
-    { usePinnedModel = false, saveRecord = false, mode, selectionExplicit, receipt, priority, assignment, timeout, timeoutMs } = {}) {
+    { usePinnedModel = false, saveRecord = false, mode, selectionExplicit, receipt, priority, assignment } = {}) {
     // Reject illegal modes before a record or a row is written.
     if (mode !== undefined && mode !== null && !['steer', 'queue'].includes(mode)) {
       throw Object.assign(new Error('mode must be steer or queue when it is given.'), { code: 'invalid-mode' });
@@ -1539,9 +1693,9 @@ export class RosterStore {
     // A selection given to this call is the explicit choice it always was; the scheduler
     // may state the intent directly when it knows the caller omitted it.
     const explicit = typeof selectionExplicit === 'boolean' ? selectionExplicit : selection !== undefined;
-    const insert = () => this.db.prepare(`INSERT INTO supplements(requestId,owner,agent,session,task,message,status,created,selection,mode,selectionExplicit,receipt,priority,timeout,timeoutMs)
+    const insert = () => this.db.prepare(`INSERT INTO supplements(requestId,owner,agent,session,task,message,status,created,selection,mode,selectionExplicit,receipt,priority)
       SELECT ?,id.owner,id.id,json_extract(id.body,'$.sessionId'),json_extract(id.body,'$.task.taskId'),?,'queued',?,
-        CASE WHEN ?=1 THEN json_extract(id.body,'$.modelPin') ELSE ? END,?,?,?,?,?,?
+        CASE WHEN ?=1 THEN json_extract(id.body,'$.modelPin') ELSE ? END,?,?,?,?
       FROM agents AS id WHERE id.id=? AND id.owner=? AND id.name=? AND json_extract(id.body,'$.sessionId')=?
       AND json_extract(id.body,'$.task.taskId')=? AND coalesce(json_extract(id.body,'$.closed'),0)=0
       AND coalesce(json_extract(id.body,'$.task.cancelRequested'),0)=0
@@ -1551,7 +1705,6 @@ export class RosterStore {
         AND task=json_extract(id.body,'$.task.taskId') AND final=1)`)
       .run(requestId, message, new Date().toISOString(), usePinnedModel ? 1 : 0, body,
         mode ?? null, explicit ? 1 : 0, receipt === undefined || receipt === null ? null : JSON.stringify(receipt), priority ?? null,
-        timeout === undefined ? null : JSON.stringify(timeout), timeoutMs ?? null,
         record.agentId, record.ownerId, record.name, record.sessionId, record.task?.taskId).changes === 1;
     // Why a refused insert was refused, when the round is sealed by a final that may not
     // have been absorbed onto the agent body yet. Every other refusal stays a plain false.
@@ -1562,6 +1715,7 @@ export class RosterStore {
           AND task=json_extract(id.body,'$.task.taskId') AND final=1))`)
       .get(record.agentId, record.ownerId, record.task?.taskId ?? null) !== undefined;
     const refuse = () => Object.assign(new Error(SUPPLEMENT_AFTER_FINAL), { code: 'final-already-submitted' });
+    this.#ensureSupplementsByAgentIndex();
     this.db.exec('BEGIN IMMEDIATE');
     let changed = false;
     let refused = false;
@@ -1598,12 +1752,70 @@ export class RosterStore {
     return true;
   }
   supplements(agentId) {
-    return this.db.prepare("SELECT * FROM supplements WHERE agent=? AND status IN ('queued','sending','unknown','blocked') ORDER BY rowid")
+    return this.#pollStatement("SELECT * FROM supplements WHERE agent=? AND status IN ('queued','sending','unknown','blocked') ORDER BY rowid")
       .all(agentId).map(supplementFromRow);
+  }
+  // Read inside the caller's transaction that decides whether to close the CLI round.
+  hasUndeliveredCliSupplement(record, requestId) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM supplements
+      WHERE owner=? AND agent=? AND session=? AND task=? AND requestId<>?
+      AND status IN ('queued','sending','unknown') LIMIT 1`)
+      .get(record.ownerId, record.agentId, record.sessionId, record.task.taskId, requestId));
+  }
+  readCliHandoff(record) {
+    if (!record?.task || !managedCliTargets.has(record.target)) return;
+    const rows = this.db.prepare(`SELECT * FROM supplements
+      WHERE owner=? AND agent=? AND session=? AND task=? AND handoffRequest IS NOT NULL ORDER BY rowid`)
+      .all(record.ownerId, record.agentId, record.sessionId, record.task.taskId);
+    const handoffs = new Set(rows.map(row => row.handoffRequest));
+    const dispatches = record.task.dispatches ?? [];
+    const original = dispatches.findLastIndex(item => handoffs.has(item.requestId));
+    if (original < 0 || dispatches.slice(original + 1).some(item => !item.reminder && item.accepted === true)) return;
+    const { requestId } = dispatches[original];
+    return { requestId, supplements: rows.filter(row => row.handoffRequest === requestId).map(supplementFromRow) };
+  }
+  // Keep the original task failure, its notice, and the linked input failures together.
+  // The caller checks native liveness and supplies the existing monitor failure writer.
+  failExhaustedCliHandoff(record, { requestId, failure, saveFailure }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.get(record.agentId);
+      const handoff = this.readCliHandoff(current);
+      const expired = item => item.status === 'blocked' && item.reason === 'dispatch-expired'
+        && item.receipt?.verifiedNotSent === true;
+      const requests = handoff?.supplements.filter(expired).map(item => item.requestId);
+      const questions = current?.task && this.openQuestions(current);
+      if (!this.stillCurrentTurn(record) || handoff?.requestId !== requestId || !requests?.length
+          || isCancelledRound(current) || current.task.preemption || current.closed || closedRoundStates.has(current.state)
+          || current.task.reports?.some(report => report.final)
+          || this.submissions(current.agentId, current.task.taskId).some(report => report.final)
+          || questions.unanswered || questions.undelivered
+          || handoff.supplements.some(item => item.status === 'accepted' || (item.reason === 'dispatch-expired' && !expired(item)))
+          || this.hasUndeliveredCliSupplement(current, requestId)
+          || !saveFailure(current)) {
+        this.db.exec('ROLLBACK');
+        this.touched(record.agentId);
+        return false;
+      }
+      const keepUntil = new Date(Date.now() + REPORT_BODY_RETENTION_MS).toISOString();
+      const retain = this.db.prepare(`UPDATE task_keys SET failureReason=?,failure=?,expiresAt=?,
+        baseline=json_set(coalesce(baseline,'{}'),'$.failureName',?)
+        WHERE owner=? AND agent=? AND request=? AND (task IS NULL OR task=?) AND expiresAt IS NULL`);
+      for (const id of [requestId, ...requests]) {
+        retain.run(failure.code, JSON.stringify({ ...failure, requestId: id }), keepUntil, current.name,
+          current.ownerId, current.agentId, id, current.task.taskId);
+      }
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      this.touched(record.agentId);
+      throw error;
+    }
   }
   supplement(requestId) {
     if (typeof requestId !== 'string') return undefined;
-    const row = this.db.prepare(`SELECT requestId, owner, agent, session, task, message, status, reason, created, selection, mode, selectionExplicit, receipt, priority, timeout, timeoutMs
+    const row = this.db.prepare(`SELECT requestId, owner, agent, session, task, message, status, reason, created, selection, mode, selectionExplicit, receipt, priority
       FROM supplements WHERE requestId=?`).get(requestId);
     return row ? supplementFromRow(row) : undefined;
   }
@@ -1615,6 +1827,7 @@ export class RosterStore {
    */
   setSupplement(requestId, status, reason = null, receipt = undefined) {
     if (typeof requestId !== 'string' || !requestId) return false;
+    this.#ensureSupplementsByAgentIndex();
     let result;
     if (receipt === undefined || receipt === null) {
       result = this.db.prepare("UPDATE supplements SET status=?,reason=? WHERE requestId=? AND status<>'accepted'").run(status, reason, requestId);
@@ -1704,7 +1917,7 @@ export class RosterStore {
   // adapter's fresh write. This is state, not a second task or notice machine:
   // dispatch intent, delivery and cleanup stay in the shared tables above.
   backendState(agentId) {
-    const row = this.db.prepare('SELECT body FROM backend_state WHERE agent=?').get(agentId);
+    const row = this.#pollStatement('SELECT body FROM backend_state WHERE agent=?').get(agentId);
     return row ? JSON.parse(row.body) : undefined;
   }
   /** Upsert one target-state document. False means the name is already gone. */
@@ -1830,6 +2043,49 @@ export class RosterStore {
    * whether that name belongs in the answer. `closed` is kept because a
    * `cleanup_failed` name is closed but still must be found by a state query.
    */
+  listMemberIdentities({ openOnly = false } = {}) {
+    return this.db.prepare(`SELECT id AS agentId,owner AS ownerId,name,json_extract(body,'$.parentAgentId') AS parentAgentId,
+      json_extract(body,'$.sessionId') AS sessionId,
+      json_extract(body,'$.closed') AS closed,json_extract(body,'$.state') AS state,json_extract(body,'$.target') AS target,
+      json_extract(body,'$.workspace') AS workspace,json_extract(body,'$.rootWorkspace') AS rootWorkspace,
+      json_extract(body,'$.updatedAt') AS updatedAt,json_extract(body,'$.createdAt') AS createdAt,
+      json_extract(body,'$.lifetime') AS lifetime,json_extract(body,'$.cleanupRosterTicket') AS cleanupRosterTicket,
+      json_extract(body,'$.revivedFrom') AS revivedFrom,json_extract(body,'$.error.code') AS errorCode,
+      json_extract(body,'$.callerWorkspace') AS callerWorkspace,json_extract(body,'$.cleanupSingleOnly') AS cleanupSingleOnly,
+      json_extract(body,'$.task.taskId') AS taskId,json_extract(body,'$.task.state') AS taskState,
+      json_extract(body,'$.task.treeUnavailable') AS treeUnavailable,
+      json_type(body,'$.task.legacyAutomaticResult')='object' AS legacyAutomaticResult FROM agents
+      ${openOnly ? "INDEXED BY agents_lifecycle_v2 WHERE coalesce(json_extract(body,'$.closed'),0)=0" : ''} ORDER BY name`).all()
+      .map(({ taskId, taskState, treeUnavailable, legacyAutomaticResult, closed, errorCode, cleanupSingleOnly, ...row }) => ({
+        ...row, closed: Boolean(closed), ...(cleanupSingleOnly ? { cleanupSingleOnly: true } : {}),
+        ...(errorCode == null ? {} : { error: { code: errorCode } }),
+        task: taskId == null ? undefined : { taskId, state: taskState, treeUnavailable, legacyAutomaticResult: Boolean(legacyAutomaticResult) },
+      }));
+  }
+
+  listWorktreeReferences() {
+    return this.db.prepare(`SELECT id AS agentId,json_extract(body,'$.worktreePath') AS worktreePath,
+      json_extract(body,'$.workspace') AS workspace,json_extract(body,'$.callerWorkspace') AS callerWorkspace,
+      json_extract(body,'$.worktreeMerge.path') AS mergePath,json_extract(body,'$.worktreeMerge.isolation.tree') AS isolationTree
+      FROM agents`).all().map(({ mergePath, isolationTree, ...row }) => ({
+        ...row, ...(mergePath || isolationTree ? { worktreeMerge: { path: mergePath,
+          ...(isolationTree ? { isolation: { tree: isolationTree } } : {}) } } : {}),
+      }));
+  }
+
+  listGcWorktreeCandidates() {
+    return this.db.prepare(`SELECT id AS agentId, json_extract(body,'$.lifetime') AS lifetime,
+      coalesce(json_extract(body,'$.task.finishedAt'),json_extract(body,'$.updatedAt'),json_extract(body,'$.createdAt')) AS stamp
+      FROM agents WHERE json_extract(body,'$.state') IN ('idle','completed')
+        AND coalesce(json_extract(body,'$.worktreePath'),'')<>'' ORDER BY name`).all();
+  }
+
+  hasMonitorSelfHealWork() {
+    return Boolean(this.db.prepare(`SELECT 1 FROM agents WHERE coalesce(json_extract(body,'$.closed'),0)=0
+      AND (json_extract(body,'$.sleep') OR json_type(body,'$.sleep')='object' OR json_extract(body,'$.target')='codex-desktop'
+        OR EXISTS (SELECT 1 FROM backend_state WHERE agent=agents.id AND body NOT IN ('null','false','0','""'))) LIMIT 1`).get());
+  }
+
   listNames(owner) {
     return this.db.prepare(`SELECT id, name, json_extract(body,'$.state') AS state,
       coalesce(json_extract(body,'$.closed'),0) AS closed
@@ -1912,7 +2168,27 @@ export class RosterStore {
         json_extract(body,'$.target') AS target,
         json_extract(body,'$.state') AS state, json_extract(body,'$.closed') AS closed, json_extract(body,'$.callbackBlocked') AS callbackBlocked,
         json_extract(body,'$.sleep') AS sleep, json_extract(body,'$.task.taskId') AS taskId,
-        json_extract(body,'$.task.reports') AS reports, json_extract(body,'$.nextAttemptAt') AS nextAttemptAt,
+        json_extract(body,'$.task.state') AS taskState, json_extract(body,'$.task.startedAt') AS startedAt,
+        json_extract(body,'$.updatedAt') AS updatedAt, json_extract(body,'$.transportNextAttemptAt') AS transportNextAttemptAt,
+        json_extract(body,'$.releaseState') AS releaseState, json_extract(body,'$.lifetime') AS lifetime,
+        json_extract(body,'$.cleanupDestroyIntent') AS cleanupDestroyIntent, json_extract(body,'$.nativeDestroyed') AS nativeDestroyed,
+        json_type(body,'$.cleanupRosterTicket') IS NOT NULL AS cleanupRosterTicket,
+        json_extract(body,'$.autoCleanupClosed') AS autoCleanupClosed, json_extract(body,'$.cleanupReadRetries') AS cleanupReadRetries,
+        json_extract(body,'$.retryAttempts') AS retryAttempts, json_extract(body,'$.cleanupSingleOnly') AS cleanupSingleOnly,
+        json_extract(body,'$.task.cancelPending') AS cancelPending,
+        (SELECT json_group_array(json_object('id',r.value->>'id','final',r.value->>'final','failure',r.value->>'failure',
+          'treeSettledConfirmed',r.value->>'treeSettledConfirmed','treeReleased',r.value->>'treeReleased',
+          'createdAt',r.value->>'createdAt','delivery',json_object('state',r.value->>'$.delivery.state',
+            'nextAttemptAt',r.value->>'$.delivery.nextAttemptAt','transportNextAttemptAt',r.value->>'$.delivery.transportNextAttemptAt',
+            'waitingForTree',r.value->>'$.delivery.waitingForTree','treeReleaseAt',r.value->>'$.delivery.treeReleaseAt')))
+          FROM json_each(json_extract(body,'$.task.reports')) r) AS reports,
+        (SELECT json_group_array(json_object('kind',d.value->>'kind','state',d.value->>'state','accepted',d.value->>'accepted',
+          'nextAttemptAt',d.value->>'nextAttemptAt','transportNextAttemptAt',d.value->>'transportNextAttemptAt','compactSwitchFrom',d.value->>'compactSwitchFrom'))
+          FROM json_each(body,'$.task.dispatches') d) AS dispatches,
+        (SELECT json_group_object(q.value->>'id',json_object('state',n.value->>'state',
+          'nextAttemptAt',n.value->>'nextAttemptAt','transportNextAttemptAt',n.value->>'transportNextAttemptAt'))
+          FROM json_each(body,'$.observation.questions') q LEFT JOIN json_each(body,'$.task.questionNotices') n ON n.key=q.value->>'id'
+          WHERE q.value->>'state'='pending' AND q.value->>'id' IS NOT NULL) AS notices, json_extract(body,'$.nextAttemptAt') AS nextAttemptAt,
         json_extract(body,'$.task.cancelRequested') AS cancelRequested,
         json_extract(body,'$.task.cancelVerified') AS cancelVerified,
         json_extract(body,'$.task.cancelTreeSettled') AS cancelTreeSettled,
@@ -1933,39 +2209,19 @@ export class RosterStore {
             OR EXISTS (SELECT 1 FROM json_each(json_extract(body,'$.task.reports')) AS report
               WHERE coalesce(json_extract(report.value,'$.delivery.state'),'') NOT IN ('delivered','blocked')))
         ORDER BY name`).all().map(row => {
-        const reports = (JSON.parse(row.reports ?? '[]') ?? [])
-          .map(report => ({ final: report.final === true, delivery: { state: report.delivery?.state ?? '',
-            ...(report.delivery?.nextAttemptAt ? { nextAttemptAt: report.delivery.nextAttemptAt } : {}),
-            ...(report.delivery?.waitingForTree ? { waitingForTree: true } : {}),
-            ...(report.delivery?.treeReleaseAt ? { treeReleaseAt: report.delivery.treeReleaseAt } : {}) } }));
-        const pendingReports = reports.filter(report => !['delivered', 'blocked'].includes(report.delivery.state));
-        // Same moment rule as the cached sweep row: a tree wait wakes at its own
-        // bounded release, and a legacy six-hour row is due at once for migration.
-        return {
-          agentId: row.agentId, ownerId: row.ownerId, sessionId: row.sessionId, state: row.state,
-          ...(row.target ? { target: row.target } : {}),
-          ...(row.closed ? { closed: true } : {}),
-          ...(row.callbackBlocked ? { callbackBlocked: true } : {}),
-          ...(row.sleep == null ? {} : { sleep: JSON.parse(row.sleep) }),
-          ...(row.nextAttemptAt == null ? {} : { nextAttemptAt: row.nextAttemptAt }),
-          ...((() => {
-            const waiting = pendingReports.filter(report => report.delivery.waitingForTree);
-            if (waiting.length) {
-              const releases = waiting.map(report => noticeMilliseconds(report.delivery.treeReleaseAt));
-              return releases.every(moment => moment > 0) ? { noticeNextAt: Math.min(...releases) } : {};
-            }
-            const moments = pendingReports.map(report => noticeMilliseconds(report.delivery.nextAttemptAt))
-              .filter(moment => moment > 0);
-            return moments.length ? { noticeNextAt: Math.min(...moments) } : {};
-          })()),
-          ...(row.autoCleanupPending ? { autoCleanupPending: true } : {}),
-          hasSupplement: row.hasSupplement === 1,
-          pendingReports: pendingReports.length,
-          ...(row.taskId == null ? {} : { task: { taskId: row.taskId, reports,
-            ...(row.cancelRequested ? { cancelRequested: true } : {}),
-            ...(row.cancelVerified ? { cancelVerified: true } : {}),
-            ...(row.cancelTreeSettled ? { cancelTreeSettled: true } : {}) } }),
-        };
+        const questionNotices = JSON.parse(row.notices);
+        return workerCandidate({
+          ...row, sleep: JSON.parse(row.sleep), releaseState: JSON.parse(row.releaseState),
+          closed: Boolean(row.closed), callbackBlocked: Boolean(row.callbackBlocked),
+          nativeDestroyed: Boolean(row.nativeDestroyed), autoCleanupClosed: Boolean(row.autoCleanupClosed),
+          cleanupSingleOnly: Boolean(row.cleanupSingleOnly),
+          cleanupRosterTicket: Boolean(row.cleanupRosterTicket),
+          task: { ...row, state: row.taskState, cancelRequested: Boolean(row.cancelRequested),
+            cancelVerified: Boolean(row.cancelVerified), cancelTreeSettled: Boolean(row.cancelTreeSettled),
+            cancelPending: Boolean(row.cancelPending), reports: JSON.parse(row.reports),
+            dispatches: JSON.parse(row.dispatches), questionNotices },
+          observation: { questions: Object.keys(questionNotices).map(id => ({ id, state: 'pending' })) },
+        }, Boolean(row.hasSupplement));
       });
     });
   }
@@ -1976,13 +2232,15 @@ export class RosterStore {
    */
   insert(record, { requireOpenParent = false, intake = false, expectedParent, boardRoute } = {}) {
     const parentId = record.parentAgentId;
-    const transaction = intake || expectedParent !== undefined || boardRoute !== undefined;
+    const transaction = !this.db.isTransaction;
     if (transaction) this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (parentId) this.assertExitMembersAvailable([parentId, record.agentId]);
       if (boardRoute !== undefined) this.#assertPendingBoardRestore(record, boardRoute);
       else if (intake) this.assertIntakeOpen();
       if (expectedParent !== undefined) this.#assertManagedParent(record, expectedParent);
-      const body = JSON.stringify({ ...record, parentBaseline: parentId ?? null });
+      const body = writeColdBody(this.db, record.agentId, '', JSON.stringify({ ...record, parentBaseline: parentId ?? null }),
+        { hints: record.observation?.tree?.nodes });
       if (expectedParent === undefined && requireOpenParent && typeof parentId === 'string' && parentId) {
         const inserted = this.db.prepare(`INSERT INTO agents(id,owner,name,body)
           SELECT ?1,?2,?3,?4 FROM agents AS parent
@@ -2049,7 +2307,7 @@ export class RosterStore {
    * a listener can tell an external change from the echo of its own poll.
    */
   dataVersion() {
-    const row = this.db.prepare('PRAGMA data_version').get();
+    const row = this.#pollStatement('PRAGMA data_version').get();
     return row?.data_version ?? row?.DATA_VERSION;
   }
   /**
@@ -2136,8 +2394,10 @@ export class RosterStore {
     const cached = this.bodies.get(record.agentId);
     const candidate = JSON.stringify(record);
     const removeNullParent = record.parentAgentId === null && Object.hasOwn(record, 'parentAgentId');
-    if (!dispatch && cached?.text === candidate && cached.version === version
-        && cached.changed === this.agentChanges() && !removeNullParent && this.#hasTurn(record, expected)) {
+    const sameBody = cached?.version === version && cached.changed === this.agentChanges()
+      ? cached.text === candidate
+      : Boolean(this.db.prepare('SELECT 1 FROM agents WHERE id=? AND body=?').get(record.agentId, candidate));
+    if (!dispatch && sameBody && !removeNullParent && !hasArchiveHints(record.observation?.tree?.nodes) && this.#hasTurn(record, expected)) {
       this.#syncSavedParent(record, parentSnapshot, recordParent, preserveDbParent, record.updatedAt);
       return true;
     }
@@ -2207,20 +2467,63 @@ export class RosterStore {
       WHEN json_type(${withClosure},'$.parentAgentId')='text'
       THEN json_set(${withClosure},'$.parentBaseline',json_extract(${withClosure},'$.parentAgentId'))
       ELSE json_set(json_remove(${withClosure},'$.parentAgentId'),'$.parentBaseline',json('null')) END`;
-    const result = this.db.prepare(`UPDATE agents SET body=${bodyWithParent}
+    const parentFence = preserveDbParent ? '' : `AND (
+      json_extract(body,'$.parentAgentId') IS json_extract(?1,'$.parentAgentId') OR NOT EXISTS (
+        SELECT 1 FROM leases WHERE expires>?15 AND key IN (
+          'exit-member:' || agents.id,
+          'exit-member:' || json_extract(agents.body,'$.parentAgentId'),
+          'exit-member:' || json_extract(?1,'$.parentAgentId'))))`;
+    const legacy = "NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='cold-history-v1' AND value<>'legacy')";
+    const update = (modeFence = '1') => this.db.prepare(`UPDATE agents SET body=${bodyWithParent}
       WHERE id=?2 AND owner=?3 AND name=?4 AND json_type(body,'$.cleanupRosterTicket') IS NULL
-        AND ${turnMatches}
+        AND ${turnMatches} AND ${modeFence}
+        AND (json_type(body,'$.cleanupDestroyIntent') IS NULL OR (
+          json_extract(body,'$.cleanupDestroyIntent') IS ?12
+          AND (json_extract(?1,'$.closed')=1 AND json_extract(?1,'$.state') IN ('cleaning','cleanup_failed')
+            AND json_extract(?1,'$.cleanupDestroyIntent') IS json_extract(body,'$.cleanupDestroyIntent')
+            OR ?14=1 AND json_extract(body,'$.cleanupDestroyIntent') NOT IN ('unknown','sending'))))
+        AND (coalesce(json_extract(body,'$.nativeDestroyed'),0)=0 OR json_extract(?1,'$.nativeDestroyed')=1 OR (?14=1 AND ?13=1))
+        AND (coalesce(json_extract(body,'$.cleanupSingleOnly'),0)=0 OR json_extract(?1,'$.cleanupSingleOnly')=1 OR ?14=1)
         AND (json_type(body,'$.worktreeMerge') IS NULL OR json_extract(body,'$.worktreeMerge.key')=?11)
-        AND ${inlineFence} ${fence} RETURNING body, json_extract(body,'$.parentAgentId') AS parentAgentId`)
+        AND ${inlineFence} ${fence} ${parentFence} RETURNING body, json_extract(body,'$.parentAgentId') AS parentAgentId`)
       .get(body, record.agentId, record.ownerId, record.name, ...expected,
-        record.task?.taskId ?? null, expectedTurn.worktreeMerge?.key ?? null);
+        record.task?.taskId ?? null, expectedTurn.worktreeMerge?.key ?? null,
+        expectedTurn.cleanupDestroyIntent ?? null, Number(expectedTurn.nativeDestroyed === true), Number(changedTurn),
+        ...(!preserveDbParent ? [Date.now()] : []));
+    const hasPages = hasArchiveHints(record.observation?.tree?.nodes)
+      || record.observation?.tree?.nodes?.some(n => n && (n.archived || n.archivedHistory === null));
+    const write = () => {
+      const previousBody = hasPages ? this.db.prepare('SELECT body FROM agents WHERE id=?').get(record.agentId)?.body : undefined;
+      const result = update();
+      if (!result) return result;
+      const hot = writeColdBody(this.db, record.agentId, '', result.body, {
+        previousBody, hints: record.observation?.tree?.nodes, keepSnapshots: !changedTurn,
+      });
+      if (hot !== result.body) {
+        this.db.prepare('UPDATE agents SET body=? WHERE id=?').run(hot, record.agentId);
+        result.body = hot;
+      }
+      return result;
+    };
+    // Old-format writers can still use one atomic UPDATE. Its mode predicate is
+    // checked by SQLite under the same lock as the turn fence.
+    const canWriteLegacy = !this.db.isTransaction && !hasPages && this.db.prepare('SELECT ' + legacy + ' AS yes').get().yes;
+    let result = canWriteLegacy ? update(legacy) : undefined;
+    if (!canWriteLegacy || !result && !this.db.prepare('SELECT ' + legacy + ' AS yes').get().yes) {
+      result = this.db.isTransaction ? write() : this.#handoverTransaction(write);
+    }
     if (dispatch && !result) return false;
     if (!result && this.#hasTurn(record, expected)) {
       const latest = this.get(record.agentId);
+      if (latest?.cleanupDestroyIntent || latest?.nativeDestroyed && !record.nativeDestroyed) return false;
       if (latest.task?.taskId === record.task?.taskId && latest.task?.answers?.some(answer => answer.inlineWait
           && !record.task?.answers?.some(item => item.answerId === answer.answerId && item.inlineWait))) {
         return retryInline && this.save(record, { expectedTurn, advanceTurn, retryInline: false, [kRetryBaseline]: resolvedBaseline });
       }
+    }
+    if (!result && !preserveDbParent) {
+      const priorParent = this.get(record.agentId)?.parentAgentId ?? null;
+      if (recordParent !== priorParent) this.assertExitMembersAvailable([record.agentId, priorParent, recordParent]);
     }
     if (!result && this.stillPresent(record)
         && (!this.#hasTurn(record, expected) || this.get(record.agentId)?.worktreeMerge)) return false;
@@ -2231,7 +2534,12 @@ export class RosterStore {
     // The SQL may deliberately preserve an atomic wake or child snapshot that the
     // in-memory record did not have; RETURNING gives us that actual body so the next
     // read is a cache hit, not another trip through SQLite.
-    this.bodies.set(record.agentId, { text: result.body, version, changed: this.agentChanges() });
+    const written = { text: result.body, version, changed: this.agentChanges() };
+    this.bodies.set(record.agentId, written);
+    // The SQL merge can keep row fields this copy lacks (child snapshots, a wake):
+    // the copy is only current when it is byte-for-byte the body that was written.
+    if (result.body === body) this.#bodyStamps.set(record, { version: written.version, changed: written.changed });
+    else this.#bodyStamps.delete(record);
     this.#readTurns.set(record, turnOf(record));
     this.#syncSavedParent(record, parentSnapshot, result.parentAgentId, preserveDbParent, record.updatedAt);
     this.syncCandidate(record);
@@ -2255,22 +2563,64 @@ export class RosterStore {
     if (changed) this.touched(record.agentId);
     return changed;
   }
+  // The destructive write is bracketed by two durable CAS operations. Other
+  // processes may change the task, parent or cleanup owner between either pair.
+  compareAndSetCleanupIntent(record, from, to, {
+    nativeDestroyed = false, nativeSessionRetained, allowOpen = false, singleOnly = allowOpen,
+  } = {}) {
+    const starting = from == null && to === 'ready';
+    const confirmed = from === 'sending' && to === 'sending' && nativeDestroyed === true;
+    if (!starting && !confirmed && !(from === 'ready' && to === 'sending')
+        && !(from === 'sending' && ['ready', 'unknown'].includes(to))) return false;
+    if (nativeDestroyed && !confirmed) return false;
+    const fields = { cleanupDestroyIntent: to, closed: true, state: 'cleaning',
+      ...(starting && singleOnly ? { cleanupSingleOnly: true } : {}),
+      ...(confirmed ? { nativeDestroyed: true } : {}),
+      ...(confirmed && nativeSessionRetained !== undefined ? { nativeSessionRetained } : {}) };
+    const expected = this.#readTurns.get(record) ?? turnOf(record);
+    const changed = this.db.prepare(`UPDATE agents SET body=json_patch(body,?1)
+      WHERE id=?2 AND owner=?3 AND name=?4 AND ${turnMatches}
+        AND json_type(body,'$.cleanupRosterTicket') IS NULL AND json_extract(body,'$.parentAgentId') IS ?10
+        AND json_extract(body,'$.cleanupDestroyIntent') IS ?11 AND coalesce(json_extract(body,'$.nativeDestroyed'),0)=0
+        AND (json_extract(body,'$.closed')=1 AND (
+          ?11 IS NOT NULL OR
+          (json_extract(body,'$.autoCleanupClosed')=1 AND json_extract(body,'$.cleanupReadRetries')>0
+            AND json_extract(body,'$.cleanupReadRetries')=json_extract(body,'$.retryAttempts')) OR
+          EXISTS (SELECT 1 FROM agents parent WHERE parent.id=?10 AND json_extract(parent.body,'$.closed')=1
+            AND json_type(parent.body,'$.cleanupRosterTicket') IS NULL
+            AND coalesce(json_extract(parent.body,'$.cleanupSingleOnly'),0)=0
+            AND json_extract(parent.body,'$.cleanupDestroyIntent') IN ('ready','sending')))
+          OR ?11 IS NULL AND ((?12=1 AND coalesce(json_extract(body,'$.closed'),0)=0)
+            OR (json_extract(body,'$.worktreeMerge.worktreeRemoved')=1 AND json_extract(body,'$.worktreeMerge.closeRequired')=1
+              AND json_extract(body,'$.worktreeMerge.key') IS ?13)))`)
+      .run(JSON.stringify(fields), record.agentId, record.ownerId, record.name, ...expected, record.parentAgentId ?? null,
+        from ?? null, Number(allowOpen === true && starting), record.worktreeMerge?.key ?? null).changes === 1;
+    if (changed) { this.touched(record.agentId); Object.assign(record, fields); }
+    return changed;
+  }
+
   requestCleanup(record, verified = [], { discardWorktree = false } = {}) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      if (!this.cleanupTreeMatches(record, verified)) {
+      const members = this.#matchedCleanupMembers(record, verified);
+      if (!members) {
         this.db.exec('ROLLBACK');
         return false;
       }
-      const current = this.get(record.agentId);
-      const changed = this.db.prepare(`UPDATE agents SET body=json_remove(json_set(body,'$.state','cleaning','$.closed',json('true')),'$.sleep','$.error','$.nextAttemptAt')
-      WHERE id=? AND owner=? AND json_extract(body,'$.sessionId')=? AND json_type(body,'$.cleanupRosterTicket') IS NULL`)
+      this.assertExitMembersAvailable(members.map(member => member.agentId));
+      const changed = this.db.prepare(`UPDATE agents SET body=json_remove(json_set(body,'$.state','cleaning','$.closed',json('true'),
+        '$.cleanupDestroyIntent',coalesce(json_extract(body,'$.cleanupDestroyIntent'),'ready')),'$.sleep','$.error','$.nextAttemptAt')
+      WHERE id=? AND owner=? AND json_extract(body,'$.sessionId')=? AND json_type(body,'$.cleanupRosterTicket') IS NULL
+        AND coalesce(json_extract(body,'$.cleanupSingleOnly'),0)=0
+        AND (coalesce(json_extract(body,'$.state'),'')<>'cleaning' OR json_extract(body,'$.nativeDestroyed')=1
+          OR json_extract(body,'$.cleanupDestroyIntent') IS NOT NULL OR (json_extract(body,'$.autoCleanupClosed')=1
+            AND json_extract(body,'$.cleanupReadRetries')>0 AND json_extract(body,'$.cleanupReadRetries')=json_extract(body,'$.retryAttempts')))`)
         .run(record.agentId, record.ownerId, record.sessionId).changes === 1;
       if (changed) {
-        for (const child of this.descendantsOf([record.agentId])) {
+        for (const child of members.slice(1)) {
           this.db.prepare(`UPDATE agents SET body=json_set(body,'$.closed',json('true')) WHERE id=?`).run(child.agentId);
         }
-        if (discardWorktree) this.db.prepare(`UPDATE agents SET body=json_set(body,'$.discardWorktree',json('true')) WHERE id=?`).run(current.agentId);
+        if (discardWorktree) this.db.prepare(`UPDATE agents SET body=json_set(body,'$.discardWorktree',json('true')) WHERE id=?`).run(record.agentId);
       }
       this.db.exec('COMMIT');
       if (changed) this.touched(record.agentId);
@@ -2287,10 +2637,11 @@ export class RosterStore {
    */
   autoCleanupHold(agentId) {
     if (typeof agentId !== 'string' || !agentId) return { pending: 0, blocked: 0 };
+    this.#ensureSupplementsByAgentIndex();
     const row = this.db.prepare(`WITH RECURSIVE tree(id) AS (
         SELECT id FROM agents WHERE id=?1
         UNION
-        SELECT child.id FROM agents AS child JOIN tree ON json_extract(child.body,'$.parentAgentId')=tree.id
+        ${rosterTreeChildrenSql('tree')}
       )
       SELECT coalesce(sum(CASE WHEN ${submissionDebtSql('s')} THEN 1 ELSE 0 END),0) AS pending,
         coalesce(sum(CASE WHEN json_extract(s.delivery,'$.state')='blocked'
@@ -2298,33 +2649,33 @@ export class RosterStore {
             SELECT 1 FROM submissions AS f WHERE f.id=json_extract(s.delivery,'$.supersededByFinal')
               AND s.rowid<f.rowid AND ${sameRecipientSql('s', 'f')} AND ${realFinalSql('f')}
           )) THEN 1 ELSE 0 END),0) AS blocked
-      FROM tree JOIN submissions AS s ON s.agent=tree.id`).get(agentId);
+      FROM tree CROSS JOIN submissions AS s ON s.agent=tree.id`).get(agentId);
     // A supplement of any round in this tree is the caller's own text: queued ones are still
     // owed, a blocked one (expired, cancelled, final-submitted) is the only copy left.
     const supplements = this.db.prepare(`WITH RECURSIVE tree(id) AS (
         SELECT id FROM agents WHERE id=?1
         UNION
-        SELECT child.id FROM agents AS child JOIN tree ON json_extract(child.body,'$.parentAgentId')=tree.id
+        ${rosterTreeChildrenSql('tree')}
       )
       SELECT coalesce(sum(CASE WHEN sup.status IN ('queued','sending','unknown') THEN 1 ELSE 0 END),0) AS pending,
         coalesce(sum(CASE WHEN sup.status='blocked' THEN 1 ELSE 0 END),0) AS blocked
-      FROM tree JOIN supplements AS sup ON sup.agent=tree.id`).get(agentId);
+      FROM tree CROSS JOIN supplements AS sup ON sup.agent=tree.id`).get(agentId);
     const expired = this.db.prepare(`WITH RECURSIVE tree(id) AS (
         SELECT id FROM agents WHERE id=?1
         UNION
-        SELECT child.id FROM agents AS child JOIN tree ON json_extract(child.body,'$.parentAgentId')=tree.id
+        ${rosterTreeChildrenSql('tree')}
       )
-      SELECT count(*) AS blocked FROM tree JOIN agents ON agents.id=tree.id
+      SELECT count(*) AS blocked FROM tree CROSS JOIN agents ON agents.id=tree.id
       WHERE json_extract(agents.body,'$.expired.retainBody')=1`).get(agentId);
     // An answer entered directly can have no supplement row. A final can seal
     // it before its native write, including on a child or an older round.
     const rounds = this.db.prepare(`WITH RECURSIVE tree(id) AS (
         SELECT id FROM agents WHERE id=?1
         UNION
-        SELECT child.id FROM agents AS child JOIN tree ON json_extract(child.body,'$.parentAgentId')=tree.id
+        ${rosterTreeChildrenSql('tree')}
       ), rounds(agent, task) AS (
-        SELECT a.id,json_extract(a.body,'$.task') FROM agents AS a JOIN tree ON a.id=tree.id
-        UNION ALL SELECT h.agent,h.body FROM agent_history AS h JOIN tree ON h.agent=tree.id
+        SELECT a.id,json_extract(a.body,'$.task') FROM tree CROSS JOIN agents AS a ON a.id=tree.id
+        UNION ALL SELECT h.agent,h.body FROM tree CROSS JOIN agent_history AS h ON h.agent=tree.id
       ) SELECT rounds.task, backend_state.body AS backend FROM rounds
         LEFT JOIN backend_state ON backend_state.agent=rounds.agent
         WHERE json_array_length(rounds.task,'$.answers')>0`).all(agentId);
@@ -2348,11 +2699,13 @@ export class RosterStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const hold = this.autoCleanupHold(record.agentId);
-      if (hold.pending > 0 || hold.blocked > 0 || !this.cleanupTreeMatches(record, verified)) {
+      const members = hold.pending === 0 && hold.blocked === 0 && this.#matchedCleanupMembers(record, verified);
+      if (!members || this.#exitMembersBusy(members.map(member => member.agentId))) {
         this.db.exec('ROLLBACK');
         return false;
       }
-      const changed = this.db.prepare(`UPDATE agents SET body=json_set(body,'$.closed',json('true'),'$.state','cleaning','$.autoCleanupClosed',json('true'))
+      const changed = this.db.prepare(`UPDATE agents SET body=json_set(body,'$.closed',json('true'),'$.state','cleaning','$.autoCleanupClosed',json('true'),
+        '$.cleanupDestroyIntent',coalesce(json_extract(body,'$.cleanupDestroyIntent'),'ready'))
         WHERE id=? AND owner=? AND json_extract(body,'$.task.taskId')=? AND coalesce(json_extract(body,'$.task.cancelRequested'),0)=0
         AND coalesce(json_extract(body,'$.closed'),0)=0
         AND NOT EXISTS (SELECT 1 FROM supplements WHERE agent=agents.id AND task=json_extract(agents.body,'$.task.taskId') AND status IN ('queued','sending','unknown','blocked'))`)
@@ -2364,7 +2717,7 @@ export class RosterStore {
         this.db.prepare(`WITH RECURSIVE tree(id) AS (
             SELECT id FROM agents WHERE id=?1
             UNION
-            SELECT child.id FROM agents AS child JOIN tree ON json_extract(child.body,'$.parentAgentId')=tree.id
+            ${rosterTreeChildrenSql('tree')}
           )
           UPDATE agents SET body=json_set(body,'$.closed',json('true'),'$.autoCleanupClosed',json('true'))
           WHERE id IN (SELECT id FROM tree WHERE id<>?1)`).run(record.agentId);
@@ -2379,16 +2732,21 @@ export class RosterStore {
     }
   }
   cleanupTreeMatches(record, verified = []) {
+    return Boolean(this.#matchedCleanupMembers(record, verified));
+  }
+
+  #matchedCleanupMembers(record, verified) {
     const current = this.get(record.agentId);
     if (!current || current.ownerId !== record.ownerId || current.task?.taskId !== record.task?.taskId
-        || current.task?.preemption || current.cleanupRosterTicket) return false;
+        || current.task?.preemption || current.cleanupRosterTicket) return null;
     const members = [current, ...this.descendantsOf([record.agentId])];
     const proof = new Map(verified.map(member => [member.agentId, JSON.stringify(member)]));
-    if (verified.length && (members.length !== proof.size || members.some(member => proof.get(member.agentId) !== JSON.stringify(member)))) return false;
-    return members.every(member => {
+    if (verified.length && (members.length !== proof.size || members.some(member => proof.get(member.agentId) !== JSON.stringify(member)))) return null;
+    const eligible = members.every(member => {
       if (member.task?.preemption || member.cleanupRosterTicket) return false;
       return !(member.worktreePath || member.unmergedWorktree || member.worktreeMerge) || proof.has(member.agentId);
     });
+    return eligible ? members : null;
   }
   confirmCancel(record, result = {}) {
     const changed = this.db.prepare(`UPDATE agents SET body=json_set(body,'$.task.cancelAccepted',json('true'),'$.task.cancelPending',json(?1))
@@ -2440,16 +2798,16 @@ export class RosterStore {
    * durable inbox, not a second task or notice machine, and ordinary final text
    * from a native turn is never recorded here.
    */
-  enqueueSubmission({ id, ownerId, agentId, taskId, kind, message, final = false, created = new Date().toISOString(), silent = false }) {
+  enqueueSubmission({ id, ownerId, agentId, taskId, kind, message, final = false, created = new Date().toISOString(), silent = false, callbackRequest = null }) {
     if (!['ask', 'report'].includes(kind)) throw new Error('A submission must be an ask or a report.');
     // The notice is created with the row: an accepted message owes a delivery from the
     // moment it exists, so no reader has to invent its identity for it later.
     const notice = JSON.stringify({ id: submissionNoticeId(id), state: silent ? 'delivered' : 'pending',
       createdAt: created, ...(silent ? { silent: true } : {}) });
-    const queued = this.db.prepare(`INSERT OR IGNORE INTO submissions(id,owner,agent,task,kind,message,final,created,state,consumed,delivery)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    const queued = this.db.prepare(`INSERT OR IGNORE INTO submissions(id,owner,agent,task,kind,message,final,created,state,consumed,delivery,callbackRequest)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, ownerId, agentId, taskId, kind, message, final ? 1 : 0, created,
-        silent ? 'consumed' : 'pending', silent ? created : null, notice).changes === 1;
+        silent ? 'consumed' : 'pending', silent ? created : null, notice, callbackRequest).changes === 1;
     // A report body is durable before any exit can name it. An ask has its own
     // question notice and never needs a report page.
     if (kind === 'report') this.saveReportBody({ ownerId, agentId, taskId, submissionId: id, body: message, created });
@@ -2464,6 +2822,7 @@ export class RosterStore {
   saveReportBody({ ownerId, agentId, taskId, submissionId, body, created = new Date().toISOString() }) {
     if (![ownerId, agentId, taskId, submissionId].every(value => typeof value === 'string' && value)) return false;
     if (typeof body !== 'string') return false;
+    this.#ensureReportBodiesExpiryIndex();
     const at = Number.isFinite(Date.parse(created)) ? new Date(created).toISOString() : new Date().toISOString();
     // The task receipt is the retention anchor. A historical report with an old
     // creation time is still readable for seven days from the moment it enters the
@@ -2702,10 +3061,12 @@ export class RosterStore {
     // send may take it now instead of the tree's own six-hour expiry.
     // A consumed submission in pull_ready state awaits an explicit caller wait/readReport pull
     // rather than background chat push, so the monitor never spins on it.
-    return this.db.prepare(`SELECT s.agent AS agentId,
-        min(CASE WHEN s.task<>json_extract(a.body,'$.task.taskId')
+    return this.#pollStatement(`SELECT s.agent AS agentId,
+        min(CASE WHEN s.state='pending' THEN 0
+            WHEN s.task<>json_extract(a.body,'$.task.taskId')
               AND json_extract(s.delivery,'$.waitingForTree')=1 THEN 0
-            ELSE coalesce(json_extract(s.delivery,'$.nextAttemptAt'),0) END) AS dueAt
+            ELSE max(coalesce(json_extract(s.delivery,'$.nextAttemptAt'),0),
+              coalesce(json_extract(s.delivery,'$.transportNextAttemptAt'),0)) END) AS dueAt
       FROM submissions AS s JOIN agents AS a ON a.id=s.agent AND a.owner=s.owner
       WHERE ${backgroundSubmissionDebt}
         AND coalesce(json_extract(a.body,'$.closed'),0)=0
@@ -2736,9 +3097,11 @@ export class RosterStore {
     if (typeof agentId !== 'string' || !agentId || typeof taskId !== 'string' || !taskId) return undefined;
     // Archiving and the next round's save used to be two transactions, so one task can
     // have more than one snapshot: the newest one is the one that was live longest.
-    const row = this.db.prepare(`SELECT body FROM agent_history WHERE agent=? AND json_extract(body,'$.taskId')=?
-      ORDER BY seq DESC LIMIT 1`).get(agentId, taskId);
-    return row ? JSON.parse(row.body) : undefined;
+    return readTransaction(this.db, () => {
+      const row = this.db.prepare(`SELECT agent,seq,body FROM agent_history WHERE agent=? AND json_extract(body,'$.taskId')=?
+        ORDER BY seq DESC LIMIT 1`).get(agentId, taskId);
+      return row && JSON.parse(originalRosterBody(this.db, 'agent_history', row));
+    });
   }
 
   hasFinalDeliveryReceipt(agentId, ownerId, taskId, submissionId) {
@@ -2909,7 +3272,7 @@ export class RosterStore {
       .get(record.agentId, record.ownerId, record.name, record.task?.taskId ?? null) !== undefined;
   }
   #hasTurn(record, turn) {
-    return this.db.prepare(`SELECT 1 FROM agents WHERE id=? AND owner=? AND name=? AND ${turnMatches}`)
+    return this.#pollStatement(`SELECT 1 FROM agents WHERE id=? AND owner=? AND name=? AND ${turnMatches}`)
       .get(record.agentId, record.ownerId, record.name, ...turn) !== undefined;
   }
   stillCurrentTurn(record) {
@@ -3086,10 +3449,12 @@ export class RosterStore {
         if (cliDispatch) {
           // A CLI turn proves the current request arrived through its bound callback
           // even if its receipt is still being recorded.
-          if (this.db.prepare(`SELECT 1 FROM supplements
+          const held = this.db.prepare(`UPDATE supplements SET handoffRequest=?
             WHERE owner=? AND agent=? AND session=? AND task=? AND requestId<>?
-            AND status IN ('queued','sending','unknown') LIMIT 1`)
-            .get(record.ownerId, agentId, record.sessionId, task.taskId, cliDispatch.requestId)) {
+            AND status IN ('queued','sending','unknown')`)
+            .run(cliDispatch.requestId, record.ownerId, agentId, record.sessionId, task.taskId, cliDispatch.requestId);
+          if (held.changes) {
+            this.db.exec('COMMIT');
             throw Object.assign(new Error(SUPPLEMENT_UNDELIVERED), { code: 'supplement-undelivered' });
           }
         } else if (record.target === 'codex-desktop') {
@@ -3118,13 +3483,14 @@ export class RosterStore {
       }
       const id = questionId ?? ('submission-' + randomUUID().replaceAll('-', ''));
       const silent = kind === 'report' && !final;
-      this.enqueueSubmission({ id, ownerId: record.ownerId, agentId, taskId: task.taskId, kind, message, final, silent });
+      this.enqueueSubmission({ id, ownerId: record.ownerId, agentId, taskId: task.taskId, kind, message, final, silent,
+        callbackRequest: final ? cliDispatch?.requestId : undefined });
       if (!silent && record.sleep) this.wake(agentId, task.taskId);
       this.db.exec('COMMIT');
       return { accepted: true, name: record.name, taskId: task.taskId, submissionId: id, kind,
         ...(silent ? { silent: true } : {}) };
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
     }
   }
@@ -3178,23 +3544,19 @@ export class RosterStore {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   saveChildSnapshot(parentId, taskId, snapshot) {
-    // A deployment migration can find another process holding the write lock; it
-    // gets 30 seconds instead of the 5 a normal statement waits, and the old limit is
-    // restored whatever happens. A migration that still cannot run throws: this store
-    // must never serve a body whose history was left behind.
-    this.db.exec('PRAGMA busy_timeout=30000');
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const parent = this.get(parentId);
-      if (parent?.task?.taskId === taskId) {
-        const snapshots = [...(parent.task.childSnapshots ?? []).filter(item => item.agentId !== snapshot.agentId), snapshot];
-        this.db.prepare("UPDATE agents SET body=json_set(body,'$.task.childSnapshots',json(?)) WHERE id=?")
-          .run(JSON.stringify(snapshots), parentId);
-      }
-      this.db.exec('COMMIT');
-      this.bodies.delete(parentId);
-      this.dropProjections();
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    return this.#handoverTransaction(() => {
+      const row = this.db.prepare("SELECT body FROM agents WHERE id=? AND json_extract(body,'$.task.taskId')=?").get(parentId, taskId);
+      if (!row) return false;
+      const parent = JSON.parse(row.body);
+      const prior = this.childSnapshots(parent, { history: true });
+      const replacement = [...prior.filter(item => item?.agentId !== snapshot.agentId), snapshot];
+      if (JSON.stringify(prior) === JSON.stringify(replacement)) return true;
+      parent.task.childSnapshots = replacement;
+      const body = writeColdBody(this.db, parentId, '', JSON.stringify(parent));
+      if (row.body !== body) this.db.prepare('UPDATE agents SET body=? WHERE id=?').run(body, parentId);
+      this.touched(parentId);
+      return true;
+    });
   }
   /** Consume once: false means another poll already took it. */
   consumeSubmission(id) {
@@ -3266,7 +3628,8 @@ export class RosterStore {
     if (result.changes !== 1) throw new Error('The original merge receipt no longer matches.');
   }
 
-  #deleteAgentRows(record) {
+  #deleteAgentRows(record, exitHolder) {
+    this.assertExitMembersAvailable([record.agentId], exitHolder);
     const identity = JSON.stringify([record.ownerId, record.name]);
     this.db.prepare('INSERT OR REPLACE INTO schema_meta(key,value) VALUES (?,?)')
       .run('member-tombstone:' + identity, record.agentId);
@@ -3280,15 +3643,113 @@ export class RosterStore {
     if (!removed) throw Object.assign(new Error('The roster record no longer matches this operation.'), { code: 'agent-not-found' });
     this.db.prepare('DELETE FROM leases WHERE key=? OR key=?').run(record.agentId, `worker:${record.agentId}`);
   }
-  remove(record, { deliveredReceipt = false } = {}) {
+  /** The exit id belongs to the original authenticated caller, even if the member is later adopted. */
+  readExitReceipt(ownerId, requestId, callerAgentId = null) {
+    const receipt = this.#readExitReceipt(ownerId, requestId, callerAgentId);
+    if (!receipt?.batch) return receipt;
+    const { entries, result, ...batch } = receipt;
+    if (result) return { ...batch, result };
+    const caller = { ownerId, callerAgentId };
+    return { ...batch, result: { items: entries.map((entry, index) => this.readBatchExitItem(caller, receipt, index)
+      ?? { action: 'kick', name: entry.inputName, ok: false, error: { code: 'write-outcome-unknown',
+        message: 'The original batch item has no completed exit receipt.' } }) } };
+  }
+
+  #readExitReceipt(ownerId, requestId, callerAgentId) {
+    if (typeof requestId !== 'string' || !requestId) return null;
+    const row = this.db.prepare(`SELECT baseline FROM task_keys WHERE owner=? AND request=? AND expiresAt>?
+      AND json_extract(baseline,'$.exit.callerAgentId') IS ?`)
+      .get(ownerId, `exit:${requestId}`, new Date().toISOString(), callerAgentId);
+    return row ? JSON.parse(row.baseline).exit : null;
+  }
+
+  readBatchExitItem(caller, batch, index) {
+    const entry = batch.entries[index];
+    if (entry.error) return { action: 'kick', name: entry.inputName, ok: false, error: entry.error };
+    const read = requestId => this.#readExitReceipt(caller.ownerId, requestId, caller.callerAgentId ?? null);
+    const item = read(entry.requestId);
+    if (item?.status === 'completed') return item.result;
+    if (['not-started', 'cleanup_failed'].includes(item?.status) && item.error) {
+      return { action: 'kick', name: item.name, ok: false, error: item.error };
+    }
+    for (const earlier of batch.entries.slice(0, index)) {
+      if (!earlier.requestId || earlier.requestId === entry.requestId) continue;
+      const exit = read(earlier.requestId);
+      const removed = exit?.members.find(member => member.agentId === entry.agentId && member.ownerId === entry.ownerId
+        && member.sessionId === entry.sessionId && member.taskId === entry.taskId
+        && member.process === 'stopped' && ['none', 'absent', 'removed'].includes(member.worktree) && member.roster === 'removed'
+        && (member.wal === 'complete' || (member.wal === undefined && exit.status === 'completed')));
+      if (removed) return { action: 'kick', ok: true, name: removed.name, agentId: removed.agentId,
+        keepChildren: false, promotedChildren: [], removedNames: [removed.name] };
+    }
+  }
+
+  listExitReceipts(ownerId, name, callerAgentId = null) {
+    if (typeof name !== 'string' || !name) return [];
+    return this.db.prepare(`SELECT baseline FROM task_keys WHERE owner=? AND key LIKE 'exit:%' AND expiresAt>?
+      AND json_extract(baseline,'$.exit.callerAgentId') IS ? AND json_extract(baseline,'$.exit.name')=? ORDER BY rowid DESC`)
+      .all(ownerId, new Date().toISOString(), callerAgentId, name).map(row => JSON.parse(row.baseline).exit);
+  }
+
+  beginExitReceipt(caller, requestId, record, members, options) {
+    const receipt = { requestId, name: record.name, agentId: record.agentId, callerAgentId: caller.callerAgentId ?? null,
+      status: 'not-started', options, members: members.map(member => ({
+        agentId: member.agentId, ownerId: member.ownerId, name: member.name, sessionId: member.sessionId,
+        taskId: member.task?.taskId ?? null, process: 'unknown', worktree: 'unknown', roster: 'unknown',
+      })) };
+    return this.#insertExitReceipt(caller.ownerId, record.agentId, receipt);
+  }
+
+  beginBatchExitReceipt(caller, requestId, entries) {
+    const receipt = { requestId, batch: true, callerAgentId: caller.callerAgentId ?? null, status: 'unknown', entries };
+    return this.#insertExitReceipt(caller.ownerId, caller.callerAgentId ?? entries.find(entry => entry.agentId)?.agentId
+      ?? caller.ownerId, receipt);
+  }
+
+  #insertExitReceipt(ownerId, agentId, receipt) {
+    const key = `exit:${receipt.requestId}`;
+    const expiry = new Date(Date.now() + REPORT_BODY_RETENTION_MS).toISOString();
+    const { changes } = this.db.prepare(`INSERT INTO task_keys(key,owner,agent,request,expiresAt,baseline)
+      VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+      .run(key, ownerId, agentId, key, expiry, JSON.stringify({ exit: receipt }));
+    return changes === 1 ? receipt : null;
+  }
+
+  saveExitReceipt(ownerId, receipt) {
+    const { changes } = this.db.prepare("UPDATE task_keys SET baseline=? WHERE owner=? AND request=? AND expiresAt>?")
+      .run(JSON.stringify({ exit: receipt }), ownerId, `exit:${receipt.requestId}`, new Date().toISOString());
+    if (changes !== 1) throw Object.assign(new Error('The original exit receipt is unavailable.'), { code: 'write-outcome-unknown' });
+  }
+
+  remove(record, { deliveredReceipt = false, recheck, exit, validate, deleteStub = false } = {}) {
+    const disposition = exit?.receipt.members.find(member => member.agentId === record.agentId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const current = this.get(record.agentId);
+      if (recheck && !recheck(current)) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      if (exitBindingVersion(current) !== exitBindingVersion(record)) {
+        throw handoverError('worktree-binding-changed', 'The original roster binding changed before removal.');
+      }
+      validate?.(current);
       if (deliveredReceipt) {
-        const current = this.get(record.agentId);
-        if (current?.task?.taskId === record.task?.taskId) this.#archiveReportRounds(current);
+        this.#archiveReportRounds(current);
         writeDeliveredReceipts(this.db, record);
       }
-      this.#deleteAgentRows(record);
+      if (deleteStub) this.deleteAgentStub(record.agentId);
+      this.#deleteAgentRows(record, exit?.reservation?.holder);
+      if (exit) {
+        const { receipt } = exit;
+        disposition.roster = 'removed';
+        disposition.wal = 'pending';
+        if (receipt.members.every(member => member.roster === 'removed')) {
+          receipt.status = 'cleanup_pending';
+          receipt.result ??= exit.finalResult();
+        }
+        this.saveExitReceipt(exit.ownerId, receipt);
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -3296,32 +3757,125 @@ export class RosterStore {
       throw error;
     }
     // Secure-delete overwrites freed database cells; checkpoint removes old WAL copies.
-    const checkpoint = this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    let checkpointPending;
+    try { checkpointPending = Boolean(this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()?.busy); }
+    catch { checkpointPending = true; }
     this.touched(record.agentId);
-    if (checkpoint?.busy) {
+    if (checkpointPending) {
       // The name comes back only as a marker telling the caller to delete again. Its
       // history is deliberately not restored: the delete has already erased it, and a
       // tombstone must not resurrect the task text this call was asked to remove.
-      this.insert({ agentId: record.agentId, ownerId: record.ownerId, name: record.name, lifetime: record.lifetime,
+      const marker = { agentId: record.agentId, ownerId: record.ownerId, name: record.name, lifetime: record.lifetime,
         ...(record.target ? { target: record.target } : {}),
         workspace: record.workspace, sessionId: record.sessionId, state: 'cleanup_failed', nativeDestroyed: true, history: [],
+        parentBaseline: record.parentAgentId ?? null,
         ...(record.parentAgentId ? { parentAgentId: record.parentAgentId } : {}),
         ...(record.worktreeMerge ? { worktreeMerge: record.worktreeMerge, worktreePath: record.worktreePath,
           rootWorkspace: record.rootWorkspace, repoRoot: record.repoRoot, callerWorkspace: record.callerWorkspace,
           ...(record.task ? { task: { taskId: record.task.taskId, state: record.task.state } } : {}) } : {}),
-        updatedAt: new Date().toISOString(), error: 'Database cleanup is waiting for another reader. Delete this name again to finish.' });
-      throw new Error('The session was removed; local database cleanup is still pending.');
+        updatedAt: new Date().toISOString(), error: 'Database cleanup is waiting for another reader. Delete this name again to finish.' };
+      const error = { code: 'cleanup-failed', message: 'The session was removed; local database cleanup is still pending.' };
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare('INSERT INTO agents(id,owner,name,body) VALUES (?,?,?,?) ON CONFLICT DO NOTHING')
+          .run(marker.agentId, marker.ownerId, marker.name, JSON.stringify(marker));
+        if (exit) {
+          exit.receipt.status = 'cleanup_failed';
+          exit.receipt.error = error;
+          disposition.roster = 'cleanup_failed';
+          disposition.wal = 'blocked';
+          this.saveExitReceipt(exit.ownerId, exit.receipt);
+        }
+        this.db.exec('COMMIT');
+      } catch (writeError) {
+        this.db.exec('ROLLBACK');
+        throw writeError;
+      } finally {
+        this.touched(record.agentId);
+      }
+      throw Object.assign(new Error(error.message), { code: error.code });
+    }
+    if (exit) {
+      disposition.wal = 'complete';
+      if (exit.receipt.status === 'cleanup_pending') exit.receipt.status = 'completed';
+      this.saveExitReceipt(exit.ownerId, exit.receipt);
     }
   }
 
-  async locked(key, action, { waitMs = 10000, leaseMs = 60000 } = {}) {
+  #exitMembersBusy(ids, holder = null) {
+    return this.db.prepare(`SELECT 1 FROM leases WHERE expires>? AND holder IS NOT ?
+      AND key IN (SELECT 'exit-member:' || value FROM json_each(?)) LIMIT 1`)
+      .get(Date.now(), holder, JSON.stringify(ids));
+  }
+
+  assertExitMembersAvailable(ids, holder) {
+    if (this.#exitMembersBusy(ids, holder)) throw busyExit();
+  }
+
+  reserveExitPlan(members, commonDirs, { verify, lockHolder = null, verified = true } = {}) {
+    const memberIds = members.map(member => member.agentId);
+    const repoKeys = verified ? commonDirs.map(exitRepoKey) : [unverifiedExitRepo, ...commonDirs.map(exitRepoKey)];
+    const keys = [...new Set([...memberIds.map(exitMemberKey), ...repoKeys])];
+    const holder = `${process.pid}:${randomUUID()}`;
+    const leaseMs = 60000;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (members.some(member => exitBindingVersion(this.get(member.agentId)) !== exitBindingVersion(member))
+          || verify?.() === false) {
+        throw handoverError('worktree-binding-changed', 'The exit topology changed before admission.');
+      }
+      const now = Date.now();
+      if (this.db.prepare(`SELECT 1 FROM leases WHERE expires>? AND (
+          key IN (SELECT value FROM json_each(?)) OR key=? OR (?=0 AND key GLOB 'exit-repo:*')
+          OR (holder IS NOT ? AND key IN (SELECT value FROM json_each(?)))) LIMIT 1`)
+        .get(now, JSON.stringify(keys), unverifiedExitRepo, Number(verified), lockHolder, JSON.stringify(memberIds))) {
+        throw busyExit();
+      }
+      const retain = this.db.prepare('INSERT OR REPLACE INTO leases(key,holder,expires) VALUES (?,?,?)');
+      for (const key of keys) retain.run(key, holder, now + leaseMs);
+      // Maintenance also checks the ordinary member lock. Keep its existing fence
+      // for every affected member and leave the caller's original root lock in place.
+      for (const id of memberIds) {
+        if (!lockHolder || !this.leaseHeld(id, lockHolder)) retain.run(id, holder, now + leaseMs);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    const beat = this.db.prepare('UPDATE leases SET expires=? WHERE holder=? AND expires>?');
+    const heartbeat = setInterval(() => {
+      const now = Date.now();
+      beat.run(now + leaseMs, holder, now);
+    }, Math.floor(leaseMs / 3));
+    heartbeat.unref();
+    const countHeld = this.db.prepare(`SELECT count(*) AS n FROM leases WHERE holder=? AND expires>?
+      AND key IN (SELECT value FROM json_each(?))`);
+    const encodedKeys = JSON.stringify(keys);
+    return {
+      holder,
+      assertHeld: () => {
+        if (countHeld.get(holder, Date.now(), encodedKeys).n !== keys.length) {
+          throw busyExit();
+        }
+      },
+      release: () => {
+        clearInterval(heartbeat);
+        this.db.prepare('DELETE FROM leases WHERE holder=?').run(holder);
+      },
+    };
+  }
+
+  async locked(key, action, { waitMs = 10000, leaseMs = 60000, exitHolder = null } = {}) {
+    if (exitHolder && this.leaseHeld(key, exitHolder)) return await action(exitHolder);
     const holder = `${process.pid}:${randomUUID()}`;
     const deadline = Date.now() + waitMs;
     while (true) {
       const now = Date.now();
-      const result = this.db.prepare(`INSERT INTO leases(key,holder,expires) VALUES (?,?,?)
+      const result = this.#pollStatement(`INSERT INTO leases(key,holder,expires) SELECT ?,?,?
+        WHERE NOT EXISTS (SELECT 1 FROM leases WHERE key=? AND expires>? AND holder IS NOT ?)
         ON CONFLICT(key) DO UPDATE SET holder=excluded.holder,expires=excluded.expires WHERE leases.expires<?`)
-        .run(key, holder, now + leaseMs, now);
+        .run(key, holder, now + leaseMs, exitMemberKey(key), now, exitHolder, now);
       this.settle(result.changes);
       if (result.changes) break;
       if (Date.now() >= deadline) throw Object.assign(new Error('This subagent is processing another operation. Try again shortly.'), { code: 'agent-busy' });
@@ -3332,10 +3886,10 @@ export class RosterStore {
       this.settle(beat.changes);
     }, Math.floor(leaseMs / 3));
     heartbeat.unref();
-    try { return await action(); }
+    try { return await action(holder); }
     finally {
       clearInterval(heartbeat);
-      this.settle(this.db.prepare('DELETE FROM leases WHERE key=? AND holder=?').run(key, holder).changes);
+      this.settle(this.#pollStatement('DELETE FROM leases WHERE key=? AND holder=?').run(key, holder).changes);
     }
   }
   postBoardMessage(input) {
@@ -3432,7 +3986,8 @@ export class RosterStore {
     } else {
       this.db.prepare(`WITH RECURSIVE descendants(id) AS (
         SELECT ? UNION
-        SELECT agent.id FROM descendants JOIN agents AS agent ON json_extract(agent.body,'$.parentAgentId')=descendants.id
+        SELECT agent.id FROM descendants CROSS JOIN agents AS agent INDEXED BY agents_parent_v2
+          ON json_extract(agent.body,'$.parentAgentId')=+descendants.id
         UNION SELECT stub.agentId FROM descendants JOIN team_agent_stubs AS stub ON stub.parentAgentId=descendants.id
       ) DELETE FROM team_board_peer_pairs WHERE rootOwner=? AND (
         firstAgent IN (SELECT id FROM descendants WHERE id<>?) OR secondAgent IN (SELECT id FROM descendants WHERE id<>?)
@@ -3534,12 +4089,14 @@ export class RosterStore {
     return { messages, latestSeq: latestRow?.latestSeq ?? 0 };
   }
 
-  boardRouteAgents() {
-    return this.db.prepare("SELECT DISTINCT targetAgent FROM team_board_routes WHERE status='pending'").all().map(row => row.targetAgent);
+  boardRouteAgents({ withUrgency = false } = {}) {
+    const rows = this.#pollStatement(`SELECT targetAgent,max(urgent) AS urgent FROM team_board_routes
+      WHERE status='pending' GROUP BY targetAgent`).all();
+    return withUrgency ? rows : rows.map(row => row.targetAgent);
   }
 
   boardRoutes(agentId) {
-    return this.db.prepare(`SELECT r.*,m.text,m.author,m.authorAgentId,m.authorTaskId,m.authorRequestId
+    return this.#pollStatement(`SELECT r.*,m.text,m.author,m.authorAgentId,m.authorTaskId,m.authorRequestId
       FROM team_board_routes AS r JOIN team_board_messages AS m ON m.seq=r.seq
       WHERE r.targetAgent=? AND r.status='pending' ORDER BY r.urgent DESC,r.seq`).all(agentId)
       .map(row => ({ ...JSON.parse(row.body), ...row, urgent: Boolean(row.urgent) }));
@@ -3646,9 +4203,6 @@ export class RosterStore {
     resumeSessionId = null,
     model = null,
     modelPin,
-    timeout,
-    turnTimeoutMs,
-    turnTimeoutMinutes,
     lastTaskSummary = null,
     closedAt = new Date().toISOString(),
     retentionMs = 2 * 60 * 60 * 1000,
@@ -3676,7 +4230,7 @@ export class RosterStore {
         workspace ?? null,
         resumeSessionId ?? null,
         model ?? null,
-        JSON.stringify({ modelPin, timeout, turnTimeoutMs, turnTimeoutMinutes }),
+        JSON.stringify({ modelPin }),
         lastTaskSummary ?? null,
         closedAt,
         expiresAt,
@@ -3706,6 +4260,7 @@ export class RosterStore {
   }
 
   #agentStubFromRow(row) {
+    const { timeout, turnTimeoutMs, turnTimeoutMinutes, ...settings } = row.settings ? JSON.parse(row.settings) : {};
     return {
       agentId: row.agentId,
       rootOwnerId: row.rootOwner,
@@ -3717,7 +4272,7 @@ export class RosterStore {
       workspace: row.workspace ?? null,
       resumeSessionId: row.resumeSessionId ?? null,
       model: row.model ?? null,
-      ...(row.settings ? JSON.parse(row.settings) : {}),
+      ...settings,
       lastTaskSummary: row.lastTaskSummary ?? null,
       closedAt: row.closedAt,
       expiresAt: row.expiresAt,
@@ -3771,6 +4326,8 @@ export class RosterStore {
         this.db.exec('ROLLBACK');
         return null;
       }
+      this.assertExitMembersAvailable([agentId, record.parentAgentId, targetParent,
+        ...this.descendantsOf([agentId]).map(member => member.agentId)]);
       if (record.worktreeMerge || record.task?.preemption) {
         throw Object.assign(new Error("Finish the current agent operation before moving it."), { code: "agent-busy" });
       }
@@ -3807,11 +4364,53 @@ export class RosterStore {
     }
   }
 
-  transferAgentsToOwner(agentIds, newOwnerId, { updateTimeout, nestedAgentIds = [] } = {}) {
+  #projectAdoptMatches({ members, parent, eligible }) {
+    const expected = new Map(members.map(member => [member.agentId, member]));
+    const matches = (live, old) => live && old && live.ownerId === old.ownerId && live.name === old.name
+      && live.parentAgentId === old.parentAgentId && live.sessionId === old.sessionId && live.target === old.target
+      && live.task?.taskId === old.task?.taskId;
+    const root = this.get(members[0].agentId);
+    if (!matches(root, members[0]) || !eligible(root)) return false;
+    const live = [root, ...this.descendantsOf([root.agentId])];
+    const locked = this.db.prepare('SELECT 1 FROM leases WHERE key=? AND expires>?');
+    const at = Date.now();
+    if (live.length !== expected.size || live.some(member => !matches(member, expected.get(member.agentId))
+        || member.closed || member.cleanupRosterTicket || member.worktreeMerge || member.task?.preemption
+        || ['running', 'creating', 'cleaning', 'cleanup_failed'].includes(member.state) || locked.get(member.agentId, at))) {
+      return false;
+    }
+    if (!parent) return true;
+    const target = this.get(parent.agentId);
+    return matches(target, parent) && !target.closed && !target.cleanupRosterTicket && !expected.has(target.agentId)
+      && eligible(root, target);
+  }
+
+  completeAdoptRelocation(agentId, ownerId, fromOwnerId) {
+    const result = this.db.prepare(`UPDATE agents SET body=json_remove(body,'$.adoptedFromOwner')
+      WHERE id=? AND owner=? AND json_extract(body,'$.adoptedFromOwner')=?`).run(agentId, ownerId, fromOwnerId);
+    if (result.changes) this.touched(agentId);
+  }
+
+  transferAgentsToOwner(agentIds, newOwnerId, { nestedAgentIds = [], projectTree, exitHolder, promotion } = {}) {
     const ids = [...new Set((Array.isArray(agentIds) ? agentIds : []).filter(id => typeof id === 'string' && id))];
     if (!ids.length || typeof newOwnerId !== 'string' || !newOwnerId) return { moved: [] };
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (projectTree && !this.#projectAdoptMatches(projectTree)) {
+        this.db.exec('ROLLBACK');
+        return { moved: [] };
+      }
+      const touchedIds = [...ids, ...nestedAgentIds, projectTree?.parent?.agentId,
+        ...this.descendantsOf(ids).map(member => member.agentId)];
+      if (this.#exitMembersBusy(touchedIds, exitHolder)) {
+        if (!projectTree) throw busyExit();
+        this.db.exec('ROLLBACK');
+        return { moved: [] };
+      }
+      if (promotion?.verify() === false) {
+        throw handoverError('worktree-binding-changed', 'The original member changed before promotion.');
+      }
+      const promoted = new Set(promotion?.children);
       const movingSet = new Set(ids);
       const usedNames = new Set(
         this.db.prepare('SELECT id, name FROM agents WHERE owner=?').all(newOwnerId)
@@ -3837,36 +4436,32 @@ export class RosterStore {
           nextName = `${base}${seq}`;
         }
         usedNames.add(nextName);
+        if (projectTree && oldOwnerId !== newOwnerId) {
+          record.adoptedFromOwner ??= oldOwnerId;
+          if (id === projectTree.members[0].agentId && projectTree.parent) {
+            record.parentAgentId = projectTree.parent.agentId;
+            record.parentBaseline = projectTree.parent.agentId;
+          }
+        }
+        if (promoted.has(id)) {
+          if (promotion.parentId) record.parentAgentId = promotion.parentId;
+          else delete record.parentAgentId;
+          record.parentBaseline = promotion.parentId;
+        }
         record.ownerId = newOwnerId;
         record.name = nextName;
         record.updatedAt = nowIso;
-        updateTimeout?.(record);
         this.db.prepare('UPDATE agents SET owner=?, name=?, body=? WHERE id=?')
           .run(newOwnerId, nextName, JSON.stringify(record), id);
         this.db.prepare('UPDATE supplements SET owner=? WHERE agent=?').run(newOwnerId, id);
         this.db.prepare('UPDATE submissions SET owner=? WHERE agent=?').run(newOwnerId, id);
         this.db.prepare('UPDATE report_bodies SET owner=? WHERE agent=?').run(newOwnerId, id);
-        this.db.prepare('UPDATE OR IGNORE task_keys SET owner=? WHERE agent=?').run(newOwnerId, id);
-        this.db.prepare('DELETE FROM task_keys WHERE agent=? AND owner<>?').run(id, newOwnerId);
+        this.db.prepare("UPDATE OR IGNORE task_keys SET owner=? WHERE agent=? AND key NOT LIKE 'exit:%'").run(newOwnerId, id);
+        this.db.prepare("DELETE FROM task_keys WHERE agent=? AND owner<>? AND key NOT LIKE 'exit:%'").run(id, newOwnerId);
         moved.push({ agentId: id, oldOwnerId, newOwnerId, oldName, name: nextName });
       }
-      const updated = moved.map(item => item.agentId);
-      if (updateTimeout) {
-        const read = this.db.prepare('SELECT body FROM agents WHERE id=?');
-        const save = this.db.prepare('UPDATE agents SET body=? WHERE id=?');
-        // A project recovery keeps nested member ownership while moving its team root.
-        for (const id of nestedAgentIds) {
-          if (movingSet.has(id)) continue;
-          const row = read.get(id);
-          if (!row) continue;
-          const record = this.#parseAgentBody(row.body);
-          updateTimeout(record);
-          save.run(JSON.stringify(record), id);
-          updated.push(id);
-        }
-      }
       this.db.exec('COMMIT');
-      for (const id of updated) this.touched(id);
+      for (const item of moved) this.touched(item.agentId);
       return { moved };
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -3874,28 +4469,29 @@ export class RosterStore {
     }
   }
 
-  transferOwnerTeamAssets(oldOwnerIds, newRootOwnerId, timeoutFields) {
+  transferOwnerTeamAssets(oldOwnerIds, newRootOwnerId, canTransfer) {
     const owners = [...new Set((Array.isArray(oldOwnerIds) ? oldOwnerIds : []).filter(id => typeof id === 'string' && id && id !== newRootOwnerId))];
-    if (!owners.length || typeof newRootOwnerId !== 'string' || !newRootOwnerId) return { boardMoved: 0, stubsMoved: 0 };
+    if (!owners.length || typeof newRootOwnerId !== 'string' || !newRootOwnerId) return { boardMoved: 0, stubsMoved: 0, transferredOwners: [] };
     this.db.exec('BEGIN IMMEDIATE');
     let boardMoved = 0;
     let stubsMoved = 0;
+    const transferredOwners = [];
     try {
-      const updateStubs = this.db.prepare(`UPDATE team_agent_stubs SET rootOwner=?, owner=?, name=agentPath,
-        settings=CASE WHEN ? IS NULL THEN settings ELSE json_patch(coalesce(settings,'{}'),?) END
+      const updateStubs = this.db.prepare(`UPDATE team_agent_stubs SET rootOwner=?, owner=?, name=agentPath
         WHERE rootOwner=? OR owner=?`);
-      const settingsPatch = timeoutFields ? JSON.stringify(timeoutFields) : null;
       for (const oldOwner of owners) {
+        if (canTransfer && !canTransfer(oldOwner)) continue;
         this.db.prepare('UPDATE team_board_routes SET rootOwner=? WHERE rootOwner=?').run(newRootOwnerId, oldOwner);
         boardMoved += this.db.prepare('UPDATE team_board_messages SET rootOwner=? WHERE rootOwner=?')
           .run(newRootOwnerId, oldOwner).changes;
-        stubsMoved += updateStubs.run(newRootOwnerId, newRootOwnerId, settingsPatch, settingsPatch, oldOwner, oldOwner).changes;
-        this.db.prepare('UPDATE OR IGNORE task_keys SET owner=? WHERE owner=?').run(newRootOwnerId, oldOwner);
+        stubsMoved += updateStubs.run(newRootOwnerId, newRootOwnerId, oldOwner, oldOwner).changes;
+        this.db.prepare("UPDATE OR IGNORE task_keys SET owner=? WHERE owner=? AND key NOT LIKE 'exit:%'").run(newRootOwnerId, oldOwner);
         this.db.prepare('UPDATE report_bodies SET owner=? WHERE owner=?').run(newRootOwnerId, oldOwner);
+        transferredOwners.push(oldOwner);
       }
       this.db.exec('COMMIT');
       this.dropProjections();
-      return { boardMoved, stubsMoved };
+      return { boardMoved, stubsMoved, transferredOwners };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -3913,27 +4509,53 @@ export class RosterStore {
   } = {}) {
     this.pruneExpiredTaskKeys();
     const removed = [];
-    const all = this.list();
-    for (const record of all) {
-      if (!record || record.cleanupRosterTicket || record.worktreePath || record.unmergedWorktree || record.worktreeMerge) continue;
-      if (!ACTIVE_TARGETS.includes(record.target)) continue;
-      const state = record.state;
-      if (!['idle', 'completed', 'failed', 'cancelled'].includes(state)) continue;
-      if (this.childrenOf(record.agentId).length > 0) continue;
-      const hold = this.autoCleanupHold(record.agentId);
-      if (hold.pending > 0 || hold.blocked > 0) continue;
-      if ((record.observation?.questions ?? []).some(q => q.state === 'pending')) continue;
-      if ((record.task?.reports ?? []).some(r => !['delivered', 'blocked'].includes(r.delivery?.state))) continue;
-      const stamp = Date.parse(record.task?.finishedAt ?? record.updatedAt ?? record.createdAt ?? '');
-      if (!Number.isFinite(stamp)) continue;
-      const threshold = record.lifetime === 'once' ? onceRetentionMs : idleRetentionMs;
-      if (nowMs - stamp < threshold) continue;
+    const eligible = `json_extract(body,'$.state') IN ('idle','completed','failed','cancelled')
+      AND json_extract(body,'$.target') IN (${ACTIVE_TARGETS.map(() => '?').join(',')})
+      AND coalesce(json_extract(body,'$.cleanupRosterTicket'),'')=''
+      AND coalesce(json_extract(body,'$.worktreePath'),'')=''
+      AND coalesce(json_extract(body,'$.unmergedWorktree'),0)=0
+      AND json_type(body,'$.worktreeMerge') IS NOT 'object'
+      AND NOT EXISTS (SELECT 1 FROM agents AS child WHERE json_extract(child.body,'$.parentAgentId')=agents.id)`;
+    const oldEnough = (stamp, lifetime) => nowMs - Date.parse(stamp ?? '') >= (lifetime === 'once' ? onceRetentionMs : idleRetentionMs);
+    const candidates = this.db.prepare(`SELECT id,coalesce(json_extract(body,'$.task.finishedAt'),
+      json_extract(body,'$.updatedAt'),json_extract(body,'$.createdAt')) AS stamp,json_extract(body,'$.lifetime') AS lifetime
+      FROM agents WHERE ${eligible} ORDER BY name`).all(...ACTIVE_TARGETS);
+    for (const candidate of candidates) {
+      if (!oldEnough(candidate.stamp, candidate.lifetime)) continue;
+      const record = this.get(candidate.id);
+      if (!record) continue;
+      const recheck = current => {
+        if (!current || current.ownerId !== record.ownerId || current.name !== record.name || current.task?.taskId !== record.task?.taskId
+            || current.turnRevision !== record.turnRevision || current.worktreeMerge || current.unmergedWorktree
+            || !oldEnough(current.task?.finishedAt ?? current.updatedAt ?? current.createdAt, current.lifetime)
+            || !this.db.prepare(`SELECT 1 FROM agents WHERE id=? AND ${eligible}`).get(candidate.id, ...ACTIVE_TARGETS)
+            || this.db.prepare('SELECT 1 FROM leases WHERE key IN (?,?) AND expires>?').get(candidate.id, 'worker:' + candidate.id, nowMs)
+            || this.db.prepare('SELECT 1 FROM wait_holds WHERE agent=? AND expires>? LIMIT 1').get(candidate.id, nowMs)
+            || current.observation?.questions?.some(q => q.state === 'pending')
+            || current.task?.reports?.some(r => !['delivered', 'blocked'].includes(r.delivery?.state))) return false;
+        const hold = this.autoCleanupHold(candidate.id);
+        return hold.pending === 0 && hold.blocked === 0;
+      };
       try {
-        this.remove(record, { deliveredReceipt: true });
+        if (this.remove(record, { deliveredReceipt: true, recheck }) === false) continue;
         removed.push({ agentId: record.agentId, ownerId: record.ownerId, name: record.name, target: record.target ?? 'dsh' });
       } catch { /* busy reader retries on next sweep */ }
     }
     return removed;
+  }
+
+  // Maintenance is explicit. Opening a compatible client never changes the on-disk format.
+  setColdHistoryMode(enabled, options) {
+    return migrateColdHistory(this.db, enabled, options);
+  }
+
+  // Only the archive consumer asks for message bodies. Polling uses the node topology.
+  childSnapshots(record, { history = false } = {}) {
+    return currentSnapshots(this.db, record, history);
+  }
+
+  observationWithHistory(record) {
+    return currentObservation(this.db, record);
   }
 
   close() { this.db.close(); }

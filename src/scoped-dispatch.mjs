@@ -4,10 +4,9 @@ import {
   effectiveTrustedCaller,
 } from './scoped-projections.mjs';
 import { actualModelName, agyFamily, resolveDispatchSelection, storedModelPin } from './model-selection.mjs';
-import { retryDelayMs } from './scoped-monitor.mjs';
+import { retryDelayMs, workerCapacityRetryMs } from './scoped-monitor.mjs';
 import { hostLabel } from './agent-backend.mjs';
 import { endedState, modelTurnError } from './control-errors.mjs';
-import { turnTimeoutFields } from './turn-timeout.mjs';
 
 const selectionText = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
 
@@ -170,7 +169,6 @@ export function createScopedDispatch({
       ...(dispatch.deliveryIntent?.expectedTurnId ? { expectedTurnId: dispatch.deliveryIntent.expectedTurnId } : {}),
       ...(dispatch.mode ? { mode: dispatch.mode } : {}),
       selectionExplicit: dispatch.selectionExplicit === true,
-      ...(dispatch.timeoutMs != null ? { timeoutMinutes: dispatch.timeoutMs / 60_000 } : {}),
       ...effortReceipt(dispatch.accepted ? dispatch.deliverySelection ?? dispatch.model : dispatch.model, dispatch.actualEffort, dispatch.effortAdjustment, dispatch.actualEffortSource),
     };
   }
@@ -221,7 +219,6 @@ export function createScopedDispatch({
       name: current.name, state: current.state, accepted, queued,
       requestId, taskKey: store.taskKeyForRequest(record.ownerId, requestId),
       ...(item?.priority || dispatch?.priority ? { priority: item?.priority ?? dispatch.priority } : {}),
-      ...(item?.timeoutMs != null ? { timeoutMinutes: item.timeoutMs / 60_000 } : {}),
       mode: item?.mode ?? stored.mode ?? fallback.mode ?? 'steer',
       delivery,
       ...(turnId ? { turnId } : {}),
@@ -458,16 +455,12 @@ export function createScopedDispatch({
     // The selection is frozen here: later pin changes must not rewrite an input that
     // is already queued or being recovered. `freezeModel` on a queued supplement
     // records that it had no pin when it was accepted, so a later pin cannot leak in.
-    const { model: frozenModel, freezeModel, mode, selectionExplicit, nativeAnswerIds, rememberSettings,
-      timeout, timeoutMs, ...dispatchExtra } = extra;
-    const effective = turnTimeoutFields(kind === 'task' && (task?.turnTimeoutMs != null || task?.turnTimeoutMinutes != null) ? task : record, { timeoutMs }, config);
-    const selectedTimeout = timeout ?? (timeoutMs == null ? effective.timeout : undefined);
+    const { model: frozenModel, freezeModel, mode, selectionExplicit, nativeAnswerIds, rememberSettings, ...dispatchExtra } = extra;
     let selected = frozenModel !== undefined ? frozenModel
       : freezeModel === true ? undefined : record.modelPin;
     if (dispatchExtra.reminder === true) selected = await resolveRequestedPin(record, {});
     const dispatch = { requestId, message, kind, answerIds, state: 'sending', afterSeq: baseline.throughSeq, startedAt: now(),
       priority: record.task?.priority ?? record.priority ?? 'normal',
-      timeout: selectedTimeout, timeoutMs: effective.turnTimeoutMs, timeoutMinutes: effective.turnTimeoutMinutes,
       ...(isHeadlessCli(targetOf(record)) ? { queuedOrder: kind === 'task'
         ? record.task?.queuedOrder ?? store.nextCapacityOrder() : store.nextCapacityOrder() } : {}),
       mode: mode === 'queue' ? 'queue' : mode === 'steer' ? 'steer' : record.task?.mode ?? 'steer',
@@ -479,10 +472,7 @@ export function createScopedDispatch({
     // own critical-point check refuses, and the subscription is restored by this write.
     const saveIntent = () => {
       invalidateRelease(record);
-      if (rememberSettings) {
-        Object.assign(record, effective, { timeout: selectedTimeout ?? effective.timeout });
-        if (selected) record.modelPin = nameModelPin(record, selected);
-      }
+      if (rememberSettings && selected) record.modelPin = nameModelPin(record, selected);
       task.dispatches.push(dispatch);
       if (task.preemption?.requestId === requestId) delete task.preemption;
       record.state = 'running'; task.state = 'running';
@@ -624,9 +614,6 @@ export function createScopedDispatch({
         row.task === record.task?.taskId && row.mode === 'queue' && row.status !== 'blocked');
       const allowStart = !(target === 'codex-desktop' && dispatch.kind === 'supplement'
         && dispatch.mode !== 'queue' && earlierQueue);
-      const { turnTimeoutMs: effectiveTimeoutMs, turnTimeoutMinutes: effectiveTimeoutMinutes } =
-        turnTimeoutFields(record.task?.turnTimeoutMs != null || record.task?.turnTimeoutMinutes != null ? record.task : record,
-          { timeoutMs: dispatch.timeoutMs, timeoutMinutes: dispatch.timeoutMinutes }, config);
       if (headless && store.canStartQueuedWorker?.(record.agentId, dispatch.requestId, config.configFile) === false) {
         Object.assign(dispatch, { state: 'queued', accepted: false, delivery: 'local-pending' });
         if (dispatch.kind === 'supplement') saveSupplementReceipt(dispatch.requestId, 'queued', null, dispatchReceipt(dispatch));
@@ -646,7 +633,6 @@ export function createScopedDispatch({
         writeBlockReason: reasonFor,
         allowStart,
         ...(startOnly ? { startOnly: true } : {}),
-        timeoutMs: effectiveTimeoutMs, timeoutMinutes: effectiveTimeoutMinutes,
         mode: dispatch.mode === 'queue' ? 'queue' : 'steer',
         ...(dispatch.selectionExplicit === undefined ? {}
           : { selectionExplicit: dispatch.selectionExplicit === true }),
@@ -712,7 +698,7 @@ export function createScopedDispatch({
         Object.assign(dispatch, { state: 'retrying', accepted: false, delivery: 'local-pending',
           error: { ...safeError(error), reason: error.reason, ...error.detail } });
         deferRetry(dispatch);
-        dispatch.nextAttemptAt = Math.min(dispatch.nextAttemptAt, Date.now() + 5000);
+        dispatch.nextAttemptAt = Math.min(dispatch.nextAttemptAt, Date.now() + workerCapacityRetryMs(dispatch));
         if (dispatch.kind === 'supplement') {
           saveSupplementReceipt(dispatch.requestId, 'queued', 'worker-capacity', dispatchReceipt(dispatch));
         }
@@ -885,6 +871,7 @@ export function createScopedDispatch({
   async function recoverDispatch(record, dispatch, { allowResend = true } = {}) {
     if (dispatch.expired) return;
     const headless = isHeadlessCli(targetOf(record));
+    const headlessSupplement = headless && dispatch.kind === 'supplement';
     if (dispatch.accepted) {
       if (headless && dispatch.admissionAttemptAt && !dispatch.admittedAt) {
         const receipt = await (await backendFor(record)).receipt({ requestId: dispatch.requestId });
@@ -915,6 +902,10 @@ export function createScopedDispatch({
     }
     dispatch.afterSeq = receipt.afterSeq ?? dispatch.afterSeq;
     if (headless) rememberExecutionStart(dispatch, receipt, receipt.status === 'accepted');
+    if (headlessSupplement && ['unknown', 'sending'].includes(receipt.status)) {
+      Object.assign(dispatch, { state: 'unknown', delivery: 'unknown' });
+      return;
+    }
     if (answer && (['unknown', 'sending'].includes(receipt.status)
         || (['waiting', 'retryable'].includes(receipt.status) && receipt.verifiedNotSent !== true))) {
       // The answer write may have landed; read-only recovery must never replay it.
@@ -970,9 +961,9 @@ export function createScopedDispatch({
     }
     if (receipt.status === 'retryable') {
 
-      // Other unknown inputs stay read-only unless the native receipt itself proves
-      // the write never started.
-      if (!answer && dispatch.state === 'unknown' && receipt.notSent !== true) return;
+      // Headless adapters return retryable only when the same request can be
+      // retried before the native write, including a missing attempt directory.
+      if (!answer && !headlessSupplement && dispatch.state === 'unknown' && receipt.notSent !== true) return;
       if (!allowResend) return 'not-sent';
       // The acknowledged thread may have an empty rollout until its first turn starts.
       // The adapter retries that exact start only after a receipt proves it was not sent.
@@ -1028,7 +1019,13 @@ export function createScopedDispatch({
           && ['waiting', 'retryable'].includes(receipt?.status)) {
         return receipt.verifiedNotSent === true ? 'not-sent' : 'unknown';
       }
-      if (['rejected', 'retryable', 'failed'].includes(receipt?.status)
+      if (dispatch.kind === 'supplement' && isHeadlessCli(targetOf(record))) {
+        // The CLI adapters persist a receipt before startup. Their retryable status
+        // also covers a saved intent whose native attempt never appeared.
+        if (!dispatch.admittedAt && !receipt?.executionPending
+            && (receipt?.verifiedNotSent === true || receipt?.notSent === true || receipt?.status === 'retryable'
+              || (!receipt && ['sending', 'retrying', 'queued'].includes(dispatch.state)))) return 'not-sent';
+      } else if (['rejected', 'retryable', 'failed'].includes(receipt?.status)
           || (!receipt && ['sending', 'retrying', 'failed'].includes(dispatch.state))) return 'not-sent';
       const turn = await backend.turn({ requestId: dispatch.requestId,
         ...(Number.isSafeInteger(dispatch.afterSeq) ? { afterSeq: dispatch.afterSeq } : {}),
@@ -1070,6 +1067,7 @@ export function createScopedDispatch({
           || (answer.questionIds ?? []).some(id => (dispatch.answerIds ?? []).includes(id)))));
     if (!sealed && (!(task.dispatches?.[0]?.accepted) || readyAnswers)) return;
     const target = targetOf(record);
+    const headless = isHeadlessCli(target);
     let view = suppliedView;
     const loadView = async () => view ??= await observe(record);
     let root;
@@ -1083,7 +1081,7 @@ export function createScopedDispatch({
       const current = store.get(record.agentId);
       if (!current || current.task?.taskId !== task.taskId) return undefined;
       // Re-read the target's own state before using legacy headless steer.
-      if (isHeadlessCli(target) && mode === 'steer') {
+      if (headless && mode === 'steer') {
         const latest = await observe(record);
         if (latest.running === true) {
           saveSupplementReceipt(item.requestId, 'blocked', 'mode-unsupported',
@@ -1098,9 +1096,10 @@ export function createScopedDispatch({
       const targetRecord = record.task?.taskId === task.taskId ? record : current;
       store.saveTaskKey(record.ownerId, record.agentId, item.requestId, task.taskId);
       const dispatch = await sendDispatch(targetRecord, item.message, 'supplement', [], item.requestId, view,
-        { model: item.selection, freezeModel: true, mode, timeout: item.timeout, timeoutMs: item.timeoutMs, ...(item.priority ? { priority: item.priority } : {}),
+        { model: item.selection, freezeModel: true, mode, ...(item.priority ? { priority: item.priority } : {}),
           ...(item.selectionExplicit === undefined ? {}
             : { selectionExplicit: item.selectionExplicit === true }) });
+      if (dispatch.expired) return dispatch;
       const receipt = dispatchReceipt(dispatch);
       if (dispatch.accepted) saveSupplementReceipt(item.requestId, 'accepted', null, receipt);
       else if (dispatch.delivery === 'after-current' || dispatch.delivery === 'local-pending'
@@ -1131,18 +1130,18 @@ export function createScopedDispatch({
       if (!current || current.ownerId !== item.owner || current.sessionId !== item.session || current.task?.taskId !== item.task) {
         store.setSupplement(item.requestId, 'blocked', current?.task?.taskId !== item.task ? 'task-changed' : current?.task?.cancelRequested ? 'task-cancelled' : 'task-closed'); return;
       }
-      if (dispatchExpired(item.created) && !(task.dispatches ?? []).some(dispatch => dispatch.requestId === item.requestId && dispatch.accepted === true)) {
-        const prior = (task.dispatches ?? []).find(dispatch => dispatch.requestId === item.requestId);
-        if (roundMovedOn(record)) throw dispatchRefused();
-        expireInput(record, prior, item);
+      const prior = (task.dispatches ?? []).find(dispatch => dispatch.requestId === item.requestId);
+      if (dispatchExpired(item.created) && prior?.accepted !== true) {
+        await expireQueuedInput(record, item, prior);
         saveDispatch(record);
         continue;
       }
-      const prior = (task.dispatches ?? []).find(dispatch => dispatch.requestId === item.requestId);
       if (prior) {
         // A queue request that was never written waits under its original id. When the
         // root is idle it starts; while the root runs it stays after the same turn.
-        if (prior.accepted !== true && (prior.state === 'queued' || prior.delivery === 'after-current' || prior.delivery === 'local-pending')) {
+        const checkCliReceipt = headless && (item.status !== 'queued' || ['sending', 'unknown'].includes(prior.state));
+        if (prior.accepted !== true && !checkCliReceipt
+            && (prior.state === 'queued' || prior.delivery === 'after-current' || prior.delivery === 'local-pending')) {
           if (sealed) {
             prior.state = 'blocked';
             saveSupplementReceipt(item.requestId, 'blocked', record.task.cancelRequested ? 'task-cancelled' : 'final-submitted');
@@ -1165,6 +1164,7 @@ export function createScopedDispatch({
             }
           }
           await dispatchOnce(record, prior, view);
+          if (prior.expired) continue;
           if (prior.accepted) {
             saveSupplementReceipt(item.requestId, 'accepted', null, dispatchReceipt(prior));
             continue;
@@ -1176,10 +1176,7 @@ export function createScopedDispatch({
           continue;
         }
         const recovered = await recoverDispatch(record, prior, { allowResend: false });
-        if (prior.expired) {
-          store.setSupplement(item.requestId, 'blocked', prior.expired);
-          continue;
-        }
+        if (prior.expired) continue;
         if (recovered === 'not-sent') {
           const latestView = sealed ? undefined : await loadView();
           if (sealed || (latestView.reports ?? []).some(report => report.final)) {
@@ -1189,6 +1186,7 @@ export function createScopedDispatch({
             continue;
           }
           await dispatchOnce(record, prior, latestView);
+          if (prior.expired) continue;
         }
         if (!prior.accepted && prior.state !== 'failed' && Number.isSafeInteger(prior.afterSeq)) {
           const observed = await (await backendFor(record)).turn({ requestId: prior.requestId,
@@ -1233,18 +1231,36 @@ export function createScopedDispatch({
       const mode = item.mode === 'queue' ? 'queue' : 'steer';
       const pendingQuestion = pendingIn(scheduled).length > 0 || store.openQuestions(record).unanswered > 0;
       if (pendingQuestion) {
+        if (headless && item.status !== 'queued') return;
         if (root?.running) saveSupplementReceipt(item.requestId, 'queued', null,
           { delivery: 'after-current', afterTurnId: root.turnId, mode: 'queue' });
         else saveSupplementReceipt(item.requestId, 'queued', null, { delivery: 'local-pending', mode: 'queue' });
         continue;
       }
-      if (isHeadlessCli(target)) {
+      if (headless) {
         // A headless CLI turn owns its session until the process exits. Every ordinary
         // supplement waits between turns; an explicit steer was refused at the entry.
+        // Let the monitor settle an actual CLI failure before scheduling another input.
+        if (scheduled.turnFailure
+            && scheduled.turnFailure.requestId === task.dispatches.findLast(dispatch => !dispatch.reminder)?.requestId) return;
         if (scheduled.running === true) {
-          saveSupplementReceipt(item.requestId, 'queued', null,
+          if (item.status === 'queued') saveSupplementReceipt(item.requestId, 'queued', null,
             { delivery: 'after-current', mode: 'queue' });
           return;
+        }
+        if (item.status !== 'queued') {
+          const receipt = await (await backendFor(record)).receipt({ requestId: item.requestId });
+          if (receipt?.status === 'accepted') {
+            saveSupplementReceipt(item.requestId, 'accepted', null, { delivery: 'accepted-route-unknown', accepted: true });
+            continue;
+          }
+          if (['rejected', 'failed'].includes(receipt?.status)) {
+            saveSupplementReceipt(item.requestId, 'blocked', receipt.error?.code ?? 'send-failed');
+            continue;
+          }
+          // The sending row is written before the dispatch intent. If neither
+          // intent nor native receipt exists, the write could never have started.
+          if (receipt?.status !== 'retryable' && (receipt || item.status === 'unknown')) return;
         }
         const started = await startItem(item, mode);
         if (started?.delivery === 'new-turn') retargetWaiting(item.requestId, started.turnId);
@@ -1322,7 +1338,8 @@ export function createScopedDispatch({
       }
     }
     if (item) {
-      store.setSupplement(item.requestId, 'blocked', reason);
+      store.setSupplement(item.requestId, 'blocked', reason,
+        !unconfirmed && isHeadlessCli(targetOf(record)) ? { verifiedNotSent: true } : undefined);
       const answer = record.task.answers?.find(entry => entry.answerId === item.requestId);
       if (answer) Object.assign(answer, { dispatched: true, undelivered: reason });
     }
@@ -1338,6 +1355,14 @@ export function createScopedDispatch({
         ...(unconfirmed ? { unconfirmed } : {}) };
       record.expired = { ...record.expired, retainBody: true };
     }
+  }
+
+  async function expireQueuedInput(record, item, prior) {
+    const outcome = item.receipt?.accepted === true ? 'accepted'
+      : !prior && item.status === 'unknown' ? 'unknown' : await expiredReceipt(record, prior);
+    if (roundMovedOn(record)) throw dispatchRefused();
+    if (outcome === 'accepted') store.setSupplement(item.requestId, 'accepted');
+    else expireInput(record, prior, item, outcome);
   }
 
   /**
@@ -1367,10 +1392,7 @@ export function createScopedDispatch({
     for (const item of store.supplements(record.agentId)) {
       if (item.status === 'blocked' || item.task !== task.taskId || !dispatchExpired(item.created)) continue;
       const prior = dispatched.find(dispatch => dispatch.requestId === item.requestId);
-      const outcome = await expiredReceipt(record, prior);
-      if (roundMovedOn(record)) throw dispatchRefused();
-      if (outcome === 'accepted') store.setSupplement(item.requestId, 'accepted');
-      else expireInput(record, prior, item, !prior && item.status === 'unknown' ? 'unknown' : outcome);
+      await expireQueuedInput(record, item, prior);
       changed = true;
     }
     for (const dispatch of dispatched) {
@@ -1406,7 +1428,7 @@ export function createScopedDispatch({
     return Boolean(task.expired);
   }
 
-  async function urgentSend(record, owner, extra, { message, pin, priority, timeout, timeoutMs, requestId = uid('request') }) {
+  async function urgentSend(record, owner, extra, { message, pin, priority, requestId = uid('request') }) {
     const task = record.task;
     const caller = effectiveTrustedCaller(extra);
     const existingKey = store.taskKeyForRequest(record.ownerId, requestId);
@@ -1414,7 +1436,7 @@ export function createScopedDispatch({
     if (existing && (existing.agentId !== record.agentId || existing.taskId !== task.taskId)) throw dispatchRefused();
     const route = {
       direct: true, urgent: true, rootOwner: resolveTeamRootOwnerId(owner, extra), taskId: task.taskId, requestId,
-      text: message, priority, timeout, timeoutMs, authorAgentId: owner.callerAgentId ?? null, ...(pin ? { model: pin } : {}),
+      text: message, priority, authorAgentId: owner.callerAgentId ?? null, ...(pin ? { model: pin } : {}),
       ...(caller?.source === 'managed-cli' ? {
         authorAgentId: owner.callerAgentId, authorTaskId: caller.callerTaskId, authorRequestId: caller.callerRequestId,
       } : {}),
@@ -1433,7 +1455,6 @@ export function createScopedDispatch({
     return {
       ...dispatchReceipt(dispatch ?? {}), name: record.name, requestId, taskKey: key, mode: 'urgent', priority,
       state: current?.state ?? record.state, accepted: dispatch?.accepted === true,
-      ...(timeoutMs != null ? { timeoutMinutes: (dispatch?.timeoutMs ?? timeoutMs) / 60_000 } : {}),
       ...(mapping?.failureReason ? { error: { code: mapping.failureReason } } : {}),
       ...(current?.task?.preemption?.requestId === requestId ? { retrying: true, error: { code: 'preemption-unconfirmed' } } : {}),
     };

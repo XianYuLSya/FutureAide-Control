@@ -66,7 +66,7 @@ export function codexResumeProviderFailure(cause) {
   return {
     code,
     message: 'The saved Codex thread’s model provider is unavailable in the current configuration.',
-    action: 'Check `codex login status` and the model provider configuration, or use `futureaide_run` with a new `name`.',
+    action: 'Check `codex login status` and the model provider configuration, or use `fac_run` with a new `name`.',
   };
 }
 
@@ -84,16 +84,10 @@ export function taskFailureError(cause, lifetime) {
   const code = typeof cause?.code === 'string' ? cause.code : 'turn-failed';
   const message = String((typeof cause === 'string' ? cause : cause?.message) ?? 'The task failed.');
   const retry = lifetime === 'persistent' ? 'Resume the member to retry.' : 'Run the task again.';
-  const legacyTimeoutAction = 'Increase the timeout. ' + retry;
-  if (code === 'turn-timeout' && (lifetime === 'once' || lifetime === 'persistent')
-      && (cause?.action === undefined || cause.action === legacyTimeoutAction)) {
-    return { ...detail, code, message,
-      action: 'Increase the timeout. Resume with `futureaide_team({ action: "resume", name, timeout: "medium" })`.' };
-  }
   const cliAuth = /^(claude-cli|codex-cli|agy-cli)-auth-required$/.exec(code);
-  const action = cause?.action ?? (cliAuth ? cliLoginGuidance(cliAuth[1])
-    : code === 'turn-timeout'
-    ? legacyTimeoutAction
+  const previousAction = code === 'turn-timeout' && cause?.action?.startsWith('Increase the timeout.')
+    ? undefined : cause?.action;
+  const action = previousAction ?? (cliAuth ? cliLoginGuidance(cliAuth[1])
     : code === 'headless-callback-missing' ? 'Call report_parent with final=true or ask_parent before exiting. ' + retry
       : code === 'cleanup-failed' || code.endsWith('-cage-unverified')
         ? 'Check the remaining processes and retry cleanup.'

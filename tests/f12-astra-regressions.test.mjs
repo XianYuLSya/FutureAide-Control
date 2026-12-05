@@ -512,8 +512,8 @@ test('batch inheritance drives both reservations and the authorization of each e
   assert.ok(result.items.every(item => item.created && !item.error), json(result));
   const a = f.get('inherited');
   const b = f.get('overridden');
-  assert.deepEqual([a.target, a.lifetime, a.worktreeBaseHead, a.turnTimeoutMinutes], ['claude-cli', 'persistent', f.base, 2]);
-  assert.deepEqual([b.target, b.lifetime, b.worktreeBaseHead, b.turnTimeoutMinutes], ['codex-cli', 'persistent', f.base, 3]);
+  assert.deepEqual([a.target, a.lifetime, a.worktreeBaseHead, a.turnTimeoutMinutes], ['claude-cli', 'persistent', f.base, undefined]);
+  assert.deepEqual([b.target, b.lifetime, b.worktreeBaseHead, b.turnTimeoutMinutes], ['codex-cli', 'persistent', f.base, undefined]);
   const parent = await f.run('parent');
   const caller = verifyManagedCaller(f.store, binding(parent));
   assert.equal(authorizeManagedTool(f.store, caller, 'futureaide_run_agent',
@@ -531,8 +531,8 @@ test('reviving a stored scout by mention preserves the read-only execution flag'
     const revived = f.get(name);
     assert.equal(revived.parentAgentId, parent.agentId);
     assert.ok(post.routed[0].taskKey);
-    assert.equal(revived.timeout, timeout);
-    assert.equal(f.deliveries.findLast(item => item.agentId === revived.agentId).timeoutMs, turnTimeoutMs);
+    assert.equal(revived.timeout, undefined);
+    assert.equal(f.deliveries.findLast(item => item.agentId === revived.agentId).timeoutMs, undefined);
   }
 });
 
@@ -603,7 +603,7 @@ test('managed bridge forwards the external role table and callbacks can resolve 
   const bridge = createCliCallbackServer({ ...b, roster: f.store.location, configFile: f.configFile,
     port: report.port, env: { FUTUREAIDE_MANAGED_CLI: '1' } });
   f.cleanups.push(() => bridge.close());
-  assert.ok((await bridge.listTools()).some(tool => tool.name === 'futureaide_run'));
+  assert.ok((await bridge.listTools()).some(tool => tool.name === 'fac_run'));
   assert.equal((await bridge.callTool('futureaide_list_agents')).isError, undefined);
 });
 
@@ -632,7 +632,7 @@ test('Antigravity CLI keeps a turn open until its process cage stop is verified'
   const dir = await scratch(t);
   const { turn, state, terminal } = AGY_TURN_FILES;
   await writeFile(path.join(dir, turn), json({ requestId: 'fixture-request', workspace: dir,
-    route: { mode: 'proxy', proxyUrl: 'http://localhost:1000' } }));
+    routeConfig: { cliRoutes: { 'agy-cli': 'http://localhost:1000' } } }));
   let attempts = 0;
   await assert.rejects(runAgyTurn({ directory: dir, checkProxy: async () => ({ ok: false, error: 'fixture offline' }),
     killCage: async () => { attempts++; return { ok: false }; },
@@ -730,7 +730,7 @@ async function assertWorktreeMcp(t, { cache = false } = {}) {
   await client.connect(request);
   const call = (name, args) => client.callTool({ name, arguments: args });
   const dispatch = async name => {
-    const response = await call('futureaide_run', { name, message: 'Prepare delivery', target: 'codex-cli', lifetime: 'once', worktree: true });
+    const response = await call('fac_run', { name, message: 'Prepare delivery', target: 'codex-cli', lifetime: 'once', worktree: true });
     const result = payload(response);
     assert.equal(response.isError, undefined, json(result));
     assert.ok(result.taskKey, json(result));
@@ -742,7 +742,7 @@ async function assertWorktreeMcp(t, { cache = false } = {}) {
   };
   const deliver = async (name, taskKey) => {
     await f.finish(f.get(name));
-    const waited = payload(await call('futureaide_wait', { taskKeys: [taskKey], timeout_seconds: 5, detail: true }));
+    const waited = payload(await call('fac_wait', { taskKeys: [taskKey], timeout_seconds: 5, detail: true }));
     assert.ok(waited.events?.some(event => event.type === 'final' && event.message === 'Worktree ready'), json(waited));
     await f.service.flushSettlements();
     assert.equal(f.get(name)?.task.state, 'completed');
@@ -760,7 +760,7 @@ async function assertWorktreeMcp(t, { cache = false } = {}) {
   await writeFile(path.join(source, 'tracked.txt'), 'delivered bytes\n');
   await deliver('trusted', taskKey);
   const requestMerge = { action: 'merge', target: record.name, taskKey };
-  const merged = payload(await call('futureaide_team', requestMerge));
+  const merged = payload(await call('fac_team', requestMerge));
   assert.deepEqual([merged.ok, merged.applied, merged.worktreeRemoved, merged.recordClosed, merged.stubSaved],
     [true, true, true, true, true], json(merged));
   assert.equal(await readFile(path.join(f.workspace, 'tracked.txt'), 'utf8'), 'delivered bytes\n');
@@ -770,7 +770,7 @@ async function assertWorktreeMcp(t, { cache = false } = {}) {
   assert.equal(f.store.get(record.agentId), undefined);
   assert.equal(f.store.getAgentStub(record.ownerId, record.name).agentId, record.agentId);
   assert.equal(f.store.mergeReceipt(taskKey).stub.agentId, record.agentId);
-  assert.deepEqual(payload(await call('futureaide_team', requestMerge)), merged);
+  assert.deepEqual(payload(await call('fac_team', requestMerge)), merged);
   if (cache) return;
   await git(f.workspace, ['commit', '-qm', 'accept delivery']);
 
@@ -784,8 +784,8 @@ async function assertWorktreeMcp(t, { cache = false } = {}) {
   await writeFile(path.join(other, 'coverage', '.ownership'), json([[name, fakeProof]]));
   await deliver('forged', refused.taskKey);
   const forgedMerge = { action: 'merge', target: 'forged', taskKey: refused.taskKey };
-  assert.equal((await call('futureaide_team', { ...forgedMerge, worktreeArtifacts: [[name, fakeProof]] })).isError, true);
-  const retained = payload(await call('futureaide_team', forgedMerge));
+  assert.equal((await call('fac_team', { ...forgedMerge, worktreeArtifacts: [[name, fakeProof]] })).isError, true);
+  const retained = payload(await call('fac_team', forgedMerge));
   assert.deepEqual([retained.ok, retained.worktreeRemoved, retained.recordClosed, retained.stubSaved], [false, false, false, false], json(retained));
   assert.equal(retained.error?.code, 'worktree-retained');
   assert.equal(retained.recoveryPath, other);

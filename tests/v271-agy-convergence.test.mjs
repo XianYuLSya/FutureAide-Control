@@ -10,6 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AGY_TURN_FILES, processAlive, startAgyTurn } from '../src/agy-cli-runner.mjs';
 import { runAgyTurn } from '../src/agy-cli-worker.mjs';
+import { probeClaudeCli } from '../src/claude-cli-runner.mjs';
 import { killProcessCage } from '../src/process-cage.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { CALLBACK_EXIT_GRACE_MS } from '../src/worker-exit-grace.mjs';
@@ -21,17 +22,73 @@ const agentId = 'fixture-agent';
 const taskId = 'fixture-task';
 const requestId = 'fixture-request';
 const ownerId = 'fixture-owner';
+const sessionId = 'fixture-session';
+const directConfig = { cliRoutes: { 'claude-cli': 'direct', 'agy-cli': 'direct' } };
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  !/^(?:FUTUREAIDE|CODEX|ANTIGRAVITY|AGY|CLAUDE|FASWITCH)_/i.test(key)));
+  !/^(?:FUTUREAIDE|CODEX|ANTIGRAVITY|AGY|CLAUDE)_/i.test(key)));
+
+test('Claude preserves native login evidence independently of execution readiness', async t => {
+  const { directory } = await fixture(t);
+  const script = path.join(directory, 'fake-claude-auth.mjs');
+  await writeFile(script, String.raw`
+const [reply, ...argv] = process.argv.slice(2);
+const { status, raw, code, helpFailed } = JSON.parse(reply);
+if (argv.join(' ') === 'auth status') {
+  process.stdout.write(raw ?? JSON.stringify(status));
+  process.exitCode = code ?? 0;
+} else if (argv.join(' ') === '--help') {
+  if (helpFailed) process.exitCode = 1;
+  else console.log('--permission-mode <mode> (choices: "auto")\n--permission-prompts <target> (choices: "none")');
+} else {
+  process.exitCode = 2;
+}
+`);
+  const signedIn = { loggedIn: true, authMethod: 'claude.ai' };
+  const probe = reply => probeClaudeCli({ config: directConfig, env: cleanEnv, findCli: async () => ({
+    command: process.execPath, prefixArgs: [script, JSON.stringify(reply)],
+  }) });
+  await t.test('signed in', async () => assert.equal((await probe({ status: signedIn })).authReady, true));
+
+  for (const [label, reply, code, authReady] of [
+    ['signed out', { status: { loggedIn: false }, code: 1 }, 'claude-cli-auth-required', false],
+    ['missing loggedIn', { status: { authMethod: 'claude.ai' } }, 'claude-cli-auth-required', null],
+    ['nonboolean loggedIn', { status: { loggedIn: 'false' } }, 'claude-cli-auth-required', null],
+    ['bad JSON', { raw: 'not JSON' }, 'claude-cli-probe-failed', null],
+    ['failed auth command', { status: signedIn, code: 2 }, 'claude-cli-probe-failed', null],
+    ['failed command reports false', { status: { loggedIn: false }, code: 2 }, 'claude-cli-auth-required', null],
+    ['unsupported auth method', { status: { ...signedIn, authMethod: 'apiKey' } }, 'claude-cli-auth-unsupported', true],
+    ['failed permission probe', { status: signedIn, helpFailed: true }, 'claude-cli-probe-failed', true],
+  ]) {
+    await t.test(label, async () => assert.rejects(probe(reply), { code, authReady }));
+  }
+
+  await t.test('interrupted status with partial stdout', async () => assert.rejects(probeClaudeCli({
+    config: directConfig, env: cleanEnv, findCli: async () => 'fixture.exe',
+    exec: async () => { throw Object.assign(new Error('fixture timeout'), {
+      killed: true, signal: 'SIGTERM', stdout: '{"loggedIn":false}',
+    }); },
+  }), { code: 'claude-cli-auth-required', authReady: null }));
+  await t.test('missing CLI', async () => assert.rejects(probeClaudeCli({
+    config: directConfig, env: cleanEnv, findCli: async () => undefined,
+  }), { code: 'claude-cli-not-found', authReady: null }));
+  await t.test('unreachable proxy', async () => assert.rejects(probeClaudeCli({
+    env: cleanEnv, resolveRoute: async () => ({ ok: false, code: 'proxy-unavailable' }),
+    findCli: async () => assert.fail('failed proxy must not reach discovery'),
+  }), { code: 'proxy-unavailable', authReady: null }));
+});
 
 async function fixture(t, roster = false) {
   const directory = await mkdtemp(path.join(tmpdir(), 'agy-convergence-'));
   t.after(() => rm(directory, { force: true, recursive: true }));
   const store = roster ? new RosterStore(path.join(directory, 'roster.sqlite')) : null;
+  store?.insert({ agentId, ownerId, sessionId, name: 'fixture', target: 'agy-cli', workspace: directory,
+    state: 'running', task: { taskId, dispatches: [{ requestId }] } });
   const input = {
-    directory, workspace: directory, cli: 'fixture', message: 'fixture', timeout: 'max',
-    agentId, taskId, requestId, sessionId: 'fixture-session',
-    ...(store ? { callerEnv: { FUTUREAIDE_ROSTER_PATH: store.location, FUTUREAIDE_CALLER_OWNER_ID: ownerId } } : {}),
+    config: directConfig, directory, workspace: directory, cli: 'fixture', message: 'fixture', timeout: 'max',
+    agentId, taskId, requestId, sessionId,
+    ...(store ? { callerEnv: { FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_ROSTER_PATH: store.location,
+      FUTUREAIDE_CALLER_OWNER_ID: ownerId, FUTUREAIDE_PARENT_AGENT_ID: agentId, FUTUREAIDE_PARENT_TASK_ID: taskId,
+      FUTUREAIDE_PARENT_REQUEST_ID: requestId, FUTUREAIDE_SESSION_ID: sessionId } } : {}),
   };
   const read = async file => JSON.parse(await readFile(path.join(directory, file), 'utf8'));
   const marker = id => writeFile(path.join(directory, AGY_TURN_FILES.cancel), JSON.stringify({ requestId: id, stopped: true }));
@@ -46,7 +103,7 @@ async function runFixture(f, { stdout = '', stderr = '', onPoll, onReap, killRes
   const child = Object.assign(new EventEmitter(), { pid: 1_234_567, exitCode: null, signalCode: null });
   await startAgyTurn(f.input, { spawnWorker: async () => ({ pid: process.pid }), env: cleanEnv });
   const turn = await f.read(AGY_TURN_FILES.turn);
-  assert.equal(turn.timeoutMs, 0);
+  assert.ok(!Object.hasOwn(turn, 'timeoutMs'));
   if (timeoutMs) {
     await writeFile(path.join(f.directory, AGY_TURN_FILES.turn), JSON.stringify({ ...turn, timeoutMs }));
   }
@@ -91,7 +148,7 @@ test('AGY max keeps running through progress and an unrelated MCP error', async 
   assert.equal((await f.read(AGY_TURN_FILES.state)).resultText, 'fixture reply');
 });
 
-test('AGY reads a buffered success before declaring a finite timeout during stdout backoff', async t => {
+test('AGY reads a buffered success across an old finite cutoff during stdout backoff', async t => {
   const f = await fixture(t);
   let polls = 0;
   const result = await runFixture(f, {
@@ -104,6 +161,32 @@ test('AGY reads a buffered success before declaring a finite timeout during stdo
   assert.equal(result.state, 'ended');
   assert.equal((await f.read(AGY_TURN_FILES.state)).resultText, 'fixture reply');
 });
+
+for (const [name, resultFrame, expected] of [
+  ['without a native result', '', 'failed'],
+  ['with an accepted native result snapshot', JSON.stringify(succeeded) + '\n', 'ended'],
+]) {
+  test(`AGY records the actual native exit ${name}`, async t => {
+    const f = await fixture(t);
+    let beforeExit;
+    let afterExit;
+    const result = await runFixture(f, {
+      stdout: resultFrame,
+      onPoll({ child }) {
+        beforeExit = Date.now();
+        child.emit('exit', 0);
+        afterExit = Date.now();
+      },
+      onReap: () => delay(80),
+    });
+    assert.equal(result.state, expected);
+    const snapshot = await f.read(AGY_TURN_FILES.state);
+    const ended = Date.parse(snapshot.executionEndedAt);
+    assert.ok(Date.parse(snapshot.executionStartedAt) <= ended);
+    assert.ok(beforeExit <= ended && ended <= afterExit);
+    assert.ok(Date.parse(snapshot.endedAt) - ended >= 75, 'terminal publication followed slow cleanup');
+  });
+}
 
 for (const [name, stdout, stderr, code] of [
   ['failed result', JSON.stringify(failed), '', 'agy-cli-turn-failed'],
@@ -140,7 +223,9 @@ test('AGY max only reaps on its own final submission and accepts an already cons
       onReap: () => assert.ok(inserted, 'no other submission triggered reaping'),
     });
     assert.equal(result.state, 'ended');
-    assert.equal((await f.read(AGY_TURN_FILES.state)).error, null);
+    const state = await f.read(AGY_TURN_FILES.state);
+    assert.equal(state.error, null);
+    assert.equal(state.executionEndedAt, undefined);
   } finally {
     f.store.close();
   }

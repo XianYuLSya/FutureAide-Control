@@ -5,7 +5,7 @@
 // For `ask_parent` / `report_parent`, verify the loopback roster before sending
 // `POST /futureaide/cli-callback` for zero-polling wakeup, with a local
 // `RosterStore.submitParentMessage(...)` fallback.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -21,15 +21,49 @@ import { readReportStatus, retryLoopbackRead } from './report-endpoint.mjs';
 import { authorizeManagedTool, managedBoardRoutes, managedTokenFile, MANAGED_CLI_TARGETS, MANAGED_TOKEN_FILENAME,
   verifyManagedCaller, managedBindingFromEnv, restrictManagedBoard } from './managed-cli-policy.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
-import { CURRENT_CONTRACT, CURRENT_SURFACE, SERVER_VERSION, MCP_WAIT_SECONDS, currentContractHeaders, PUBLIC_TOOLS,
+import { CURRENT_CONTRACT, FAC_SURFACE, LEGACY_SURFACE, SERVER_VERSION, currentContractHeaders, v25ContractHeaders, isPublicTool, needsV25Directory,
   MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS, MCP_WAIT_TRANSPORT_MS, askParentSchema, reportParentSchema, managedFeedbackSchema,
-  isBoardPost, isBoardRead, isWaitTool, forwardCall, normalizeForwardedAliases, parseInput, requiresContractDiscovery,
+  canonicalToolName, publicToolName, isBatchKick, isBoardPost, isBoardRead, isWaitTool, forwardCall, normalizeForwardedAliases, parseInput, requiresContractDiscovery,
   readOnlyCall, validateManagedToolArgs } from './tool-contract.mjs';
-import { compactBoardPost, compactBoardRead, compactCurrentList } from './tool-view.mjs';
+import { compactBoardPost, compactBoardRead, compactCurrentList, compactCurrentTeam } from './tool-view.mjs';
 
 export const CLI_CALLBACK_PATH = '/futureaide/cli-callback';
 export const MCP_HTTP_PATH = '/mcp';
 export const DEFAULT_REPORT_PORT = 17654;
+
+export const exitRequestFor = (name, args) => canonicalToolName(name) === 'futureaide_team' && args.action === 'kick' ? randomUUID() : undefined;
+
+export function confirmedExitResult(receipt, requestId, args) {
+  if (!receipt || receipt.requestId !== requestId) return;
+  if (receipt.batch || isBatchKick('futureaide_team', args)) {
+    if (receipt.batch && isBatchKick('futureaide_team', args) && Array.isArray(receipt.result?.items)) {
+      return { content: [{ type: 'text', text: JSON.stringify(compactCurrentTeam(receipt.result, args)) }] };
+    }
+    return;
+  }
+  if (receipt.status === 'completed' && receipt.result?.ok === true) {
+    return { content: [{ type: 'text', text: JSON.stringify(compactCurrentTeam(receipt.result, args)) }] };
+  }
+  if (receipt.status === 'cleanup_failed' && receipt.error) {
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: receipt.error }) }] };
+  }
+  if (receipt.status === 'not-started') {
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: {
+      code: receipt.error?.code ?? 'exit-not-started', message: 'The original exit did not start cleanup.',
+    } }) }] };
+  }
+}
+
+export async function inspectLostExit(requestId, args, read) {
+  if (!requestId) return;
+  try {
+    const name = isBatchKick('futureaide_team', args) ? 'member' : args.name ?? args.target ?? 'member';
+    const result = await read({ name: 'fac_inspect', arguments: { name, view: 'summary' },
+      _meta: { 'futureaide/inspectExitRequestId': requestId } });
+    const payload = result?.structuredContent ?? JSON.parse(result?.content?.[0]?.text ?? '{}');
+    return confirmedExitResult(payload.exitReceipt, requestId, args);
+  } catch { /* A missing or failed read leaves the write outcome unknown. */ }
+}
 
 export class ReleasingStdioServerTransport extends StdioServerTransport {
   processReadBuffer() {
@@ -116,6 +150,7 @@ function postManagedMcpRpc({
   timeoutMs = 60000,
   signal,
   onProgress,
+  contractHeaders = currentContractHeaders,
 } = {}) {
   signal?.throwIfAborted();
   const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
@@ -125,7 +160,7 @@ function postManagedMcpRpc({
     accept: 'application/json, text/event-stream',
     authorization: `Bearer ${token}`,
     'x-futureaide-caller': 'managed-cli',
-    ...currentContractHeaders,
+    ...contractHeaders,
     'x-futureaide-roster-id': rosterId,
     'x-futureaide-agent-id': binding.agentId,
     'x-futureaide-task-id': binding.taskId,
@@ -267,7 +302,7 @@ const replayableLoopbackRead = (name, args) => !isWaitTool(name) && readOnlyCall
 
 function loopbackFailureMessage(code, statusCode) {
   if (code === 'write-outcome-unknown') {
-    return 'The service did not confirm the write. Check futureaide_list or futureaide_inspect for its outcome before retrying.';
+    return 'The service did not confirm the write. Check fac_list or fac_inspect for its outcome before retrying.';
   }
   if (code === 'report-service-foreign-roster') {
     return 'The loopback endpoint belongs to another roster. Restore the token files published by this dispatch’s monitor.';
@@ -279,9 +314,9 @@ function loopbackFailureMessage(code, statusCode) {
     return 'The managed CLI token is missing. Start this roster’s monitor to publish its caller token files.';
   }
   if (code === 'report-service-connect-failed') {
-    return 'The loopback service could not be reached. Start this roster’s monitor and check futureaide_status.';
+    return 'The loopback service could not be reached. Start this roster’s monitor and check fac_status.';
   }
-  return 'The loopback service could not complete the call. Check this roster’s monitor and futureaide_status.';
+  return 'The loopback service could not complete the call. Check this roster’s monitor and fac_status.';
 }
 
 const AUTHORITATIVE_REJECTION_CODES = new Set([
@@ -317,6 +352,21 @@ function readConfirmedQuestionReceipt(roster, { agentId, taskId, requestId, targ
         || (target ? record.target !== target : !MANAGED_CLI_TARGETS.includes(record.target))
         || isCancelledRound(record) || ['idle', 'failed'].includes(record.state)) return undefined;
     return { accepted: true, name: record.name, taskId, submissionId, kind: 'ask' };
+  } finally {
+    db.close();
+  }
+}
+
+function readConfirmedFinalReceipt(roster, { agentId, taskId, requestId, target, message }) {
+  const db = new DatabaseSync(roster, { readOnly: true });
+  try {
+    const row = db.prepare(`SELECT s.id,a.body FROM submissions AS s JOIN agents AS a ON a.id=s.agent AND a.owner=s.owner
+      WHERE s.agent=? AND s.task=? AND s.callbackRequest=? AND s.kind='report' AND s.final=1 AND s.message=?`)
+      .get(agentId, taskId, requestId, message);
+    if (!row) return;
+    const record = JSON.parse(row.body);
+    if (target ? record.target !== target : !MANAGED_CLI_TARGETS.includes(record.target)) return;
+    return { accepted: true, name: record.name, taskId, submissionId: row.id, kind: 'report' };
   } finally {
     db.close();
   }
@@ -492,9 +542,11 @@ export async function submitCliCallback({
         payload,
       }).catch(error => {
         signal?.throwIfAborted();
-        if (error?.code === 'write-outcome-unknown' && error.truncatedSuccess && kind === 'ask' && !payload.final) {
+        const readReceipt = payload.final && kind === 'report' ? readConfirmedFinalReceipt
+          : kind === 'ask' && error.truncatedSuccess ? readConfirmedQuestionReceipt : undefined;
+        if (error?.code === 'write-outcome-unknown' && readReceipt) {
           let receipt;
-          try { receipt = readConfirmedQuestionReceipt(roster, payload); }
+          try { receipt = readReceipt(roster, payload); }
           catch (cause) { error.cause = cause; }
           if (receipt) return { receipt };
         }
@@ -640,7 +692,7 @@ export function createCliCallbackServer({
     if (diagnostic !== lastDiagnostic) log(diagnostic);
     lastDiagnostic = diagnostic;
   };
-  const postRpc = (auth, method, params, extra) => postManagedMcpRpc({ ...auth, binding, rosterId, method, params,
+  const postRpc = (auth, method, params, extra, contractHeaders) => postManagedMcpRpc({ ...auth, binding, rosterId, method, params, contractHeaders,
     signal: extra?.signal, onProgress: extra?.onProgress,
     timeoutMs: isWaitTool(params.name) ? MCP_WAIT_TRANSPORT_MS : method === 'tools/list' ? 3000 : 60000,
   });
@@ -672,13 +724,13 @@ export function createCliCallbackServer({
     let auth = await retryLoopbackRead(() => resolve(), isTransientRead, signal);
     signal?.throwIfAborted();
     if (!auth.token) return auth;
-    const discover = candidate => retryLoopbackRead(async () => {
+    const discover = (candidate, contractHeaders = currentContractHeaders) => retryLoopbackRead(async () => {
       try {
         await verifyBinding();
         signal?.throwIfAborted();
         withStore(store => verifyManagedCaller(store, binding));
       } catch { return { code: 'permission-denied' }; }
-      const response = await postRpc(candidate, 'tools/list', {}, extra);
+      const response = await postRpc(candidate, 'tools/list', {}, extra, contractHeaders);
       signal?.throwIfAborted();
       if (response.code) return { ...response, uncertain: false };
       if (response.body.error) {
@@ -687,27 +739,30 @@ export function createCliCallbackServer({
       if (!ListToolsResultSchema.safeParse(response.body.result).success) {
         return { code: 'report-service-invalid-rpc', statusCode: response.statusCode };
       }
-      return { tools: response.body.result.tools, surface: candidate.surface };
+      return { tools: response.body.result.tools, contractHeaders };
     }, isTransientRead, signal);
     const invoke = async () => {
       if (method === 'tools/list') return discover(auth);
       let routed = { ...params, arguments: normalizeForwardedAliases(params.name, params.arguments) };
-      if (isWaitTool(params.name) && auth.version !== SERVER_VERSION) {
-        routed.arguments = { timeout_seconds: MCP_WAIT_SECONDS, ...routed.arguments };
-      }
-      const checkCapability = requiresContractDiscovery(params.name, params.arguments);
-      if (auth.version !== SERVER_VERSION && (checkCapability || (PUBLIC_TOOLS.includes(params.name) && auth.surface !== CURRENT_SURFACE))) {
-        const discovery = await discover(auth);
-        if (discovery.code) return discovery;
-        routed = { ...forwardCall(params.name, params.arguments, discovery.tools),
-          ...(params._meta ? { _meta: params._meta } : {}) };
+      let contractHeaders;
+      if (auth.surface !== FAC_SURFACE && (isPublicTool(params.name) || requiresContractDiscovery(params.name, params.arguments))) {
+        let directory = await discover(auth);
+        if (auth.surface !== LEGACY_SURFACE && directory.tools && needsV25Directory(directory.tools)) directory = await discover(auth, v25ContractHeaders);
+        if (directory.code) return directory;
+        contractHeaders = directory.contractHeaders;
+        routed = { ...params, ...forwardCall(params.name, params.arguments, directory.tools) };
       }
       await verifyBinding();
       signal?.throwIfAborted();
-      if (verified) withStore(store =>
-        authorizeManagedTool(store, verified, params.name, params.arguments, { contract: CURRENT_CONTRACT }));
-      const rpc = await postRpc(auth, method, routed, extra);
-      if (rpc?.body?.result && routed.name === 'futureaide_list_agents' && params.name === 'futureaide_list') {
+      if (verified) withStore(store => {
+        if (isBatchKick(params.name, params.arguments)) {
+          if (verifyManagedCaller(store, binding).rootOwnerId === verified.rootOwnerId) return;
+          throw Object.assign(new Error('The caller’s team binding changed. Reopen the active dispatch.'), { code: 'permission-denied' });
+        }
+        authorizeManagedTool(store, verified, params.name, params.arguments, { contract: CURRENT_CONTRACT });
+      });
+      const rpc = await postRpc(auth, method, routed, extra, contractHeaders);
+      if (rpc?.body?.result && routed.name === 'futureaide_list_agents' && params.name === 'fac_list') {
         const result = rpc.body.result;
         try {
           const source = JSON.parse(result.content[0].text);
@@ -763,6 +818,7 @@ export function createCliCallbackServer({
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => ({ tools: await listTools(extra) }));
 
   const callTool = async (toolName, args = {}, extra = {}) => {
+    toolName = publicToolName(toolName);
     try {
       const signal = requestSignal(extra.signal);
       signal.throwIfAborted();
@@ -771,6 +827,7 @@ export function createCliCallbackServer({
       const caller = managedEnabled ? withStore(store => {
         const who = verifyManagedCaller(store, binding, { allowFinal: toolName === 'report_parent' && args.final === true });
         args = validateManagedToolArgs(toolName, args);
+        if (isBatchKick(toolName, args)) return who;
         return authorizeManagedTool(store, who, toolName, args, { contract: CURRENT_CONTRACT });
       }) : undefined;
       if (toolName === 'ask_parent') {
@@ -794,11 +851,20 @@ export function createCliCallbackServer({
       if (caller && toolName !== 'feedback') {
         const boardPost = isBoardPost(toolName, args);
         const progressToken = extra._meta?.progressToken;
+        const exitRequestId = exitRequestFor(toolName, args);
         const result = await throughLoopback('tools/call', { name: toolName, arguments: args,
-          ...(progressToken !== undefined ? { _meta: { progressToken } } : {}) }, {
+          ...(progressToken !== undefined || exitRequestId ? { _meta: { ...(progressToken !== undefined ? { progressToken } : {}),
+            ...(exitRequestId ? { 'futureaide/exitRequestId': exitRequestId } : {}) } } : {}) }, {
           signal, onProgress: params => extra.sendNotification?.({ method: 'notifications/progress', params }).catch(() => {}),
         }, caller);
         if (result.body?.result) return result.body.result;
+        if (exitRequestId && result.uncertain) {
+          const recovered = withStore(store => {
+            const live = verifyManagedCaller(store, binding);
+            return confirmedExitResult(store.readExitReceipt(live.ownerId, exitRequestId, live.callerAgentId), exitRequestId, args);
+          });
+          if (recovered) return recovered;
+        }
         if (result.body?.error) {
           const code = result.code === 'managed-cli-token-rejected' ? result.code
             : result.body.error.data?.code ?? 'mcp-error';

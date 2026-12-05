@@ -277,7 +277,6 @@ function makeScopedForTest(stateDir, workspace, mock, extraConfig = {}) {
     {
       workspace,
       stateDirectory: stateDir,
-      faswitchHome: path.join(stateDir, 'isolated-faswitch'),
       disabledTargets: ['dsh'],
       idleSessionCleanup: false,
       ...extraConfig,
@@ -305,17 +304,17 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   const oldBoss = agyExtra('conv-old-session', ws);
   const newBoss = agyExtra('conv-new-session', ws);
 
-  // Old Boss creates 团队长1 (persistent) and child 后端1 (paused on ask_parent), plus a finished 前端1 stub
-  const tlRun = await scoped.run({ name: '团队长1', lifetime: 'persistent', message: '拆解后端模块' }, oldBoss);
+  // Old Boss creates team-1 (persistent) and child member-1 (paused on ask_parent), plus a finished helper-1 stub
+  const tlRun = await scoped.run({ name: 'team-1', lifetime: 'persistent', message: '拆解后端模块' }, oldBoss);
   await scoped.poll(scoped.store.named(ownerIdForSource('antigravity', 'conv-old-session'), tlRun.name).agentId);
-  const tlRec = scoped.store.named(ownerIdForSource('antigravity', 'conv-old-session'), '团队长1');
-  scoped.store.submitParentMessage(tlRec.agentId, { kind: 'report', message: '已完成拆解，准备派出后端1', final: false });
+  const tlRec = scoped.store.named(ownerIdForSource('antigravity', 'conv-old-session'), 'team-1');
+  scoped.store.submitParentMessage(tlRec.agentId, { kind: 'report', message: '已完成拆解，准备派出member-1', final: false });
   await scoped.poll(tlRec.agentId);
 
   const activeLead = scoped.store.get(tlRec.agentId);
   assert.equal(mock.liveStates.get(tlRec.agentId).running, true);
   assert.equal(activeLead.state, 'running');
-  const beRun = await scoped.run({ name: '后端1', message: '实现订单仓储层' }, leadExtra(activeLead));
+  const beRun = await scoped.run({ name: 'member-1', message: '实现订单仓储层' }, leadExtra(activeLead));
   const beRec = scoped.store.list().find(r => r.name === beRun.name);
   await scoped.poll(beRec.agentId);
   mock.liveStates.set(beRec.agentId, { running: false });
@@ -331,14 +330,14 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   // Post a message on the old session's team board
   await scoped.postBoard({ message: '老会话黑板纪要：接口冻结在 v2' }, oldBoss);
 
-  // Save a finished veteran stub (前端1) under old Boss with a resumable sessionId
+  // Save a finished veteran stub (helper-1) under old Boss with a resumable sessionId
   const oldOwnerId = ownerIdForSource('antigravity', 'conv-old-session');
   scoped.store.saveAgentStub({
     agentId: 'agent-fe-veteran-1',
     rootOwnerId: oldOwnerId,
     ownerId: oldOwnerId,
-    name: '前端1',
-    agentPath: '前端1',
+    name: 'helper-1',
+    agentPath: 'helper-1',
     target: 'claude-cli',
     workspace: ws,
     resumeSessionId: 'claude-sess-veteran-99',
@@ -365,7 +364,7 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   const strayCheck = await scoped.manageTeam({ action: 'strays' }, newBoss);
   assert.equal(strayCheck.ok, true);
   assert.equal(strayCheck.total, 2);
-  assert.deepEqual(strayCheck.strays.map(s => s.name).sort(), ['后端1', '团队长1'].sort());
+  assert.deepEqual(strayCheck.strays.map(s => s.name).sort(), ['member-1', 'team-1'].sort());
   assert.equal(strayCheck.strays.every(s => s.strayReason === 'stale-session'), true);
 
   // New Boss runs whole-project adopt -> transfers team, task_keys, board messages, and stubs!
@@ -376,7 +375,7 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   assert.equal(adopted.boardMessagesTransferred, 1);
   assert.equal(adopted.stubsTransferred, 1);
   for (const id of [tlRec.agentId, beRec.agentId]) {
-    assert.equal(scoped.store.get(id).turnTimeoutMinutes, 48);
+    assert.equal(scoped.store.get(id).turnTimeoutMinutes, undefined);
   }
 
   // Verify new Boss sees the transferred board, team hierarchy, and can wait on old taskKey
@@ -387,10 +386,10 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   const waitQuestion = await scoped.wait({ taskKeys: [beRun.taskKey], timeoutSeconds: 1 }, newBoss);
   assert.equal(waitQuestion.events.some(e => e.type === 'question' && e.message.includes('ORD 还是 PAY')), true);
 
-  // Revive finished veteran stub 前端1 with a continuation task -> preserves claude-sess-veteran-99!
+  // Revive finished veteran stub helper-1 with a continuation task -> preserves claude-sess-veteran-99!
   const revived = await scoped.manageTeam({
     action: 'adopt',
-    target: '前端1',
+    target: 'helper-1',
     message: '把按钮圆角统一改成 8px',
   }, newBoss);
   assert.equal(revived.ok, true);
@@ -399,8 +398,8 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
   assert.equal(revived.resumedSession, true);
   assert.ok(revived.taskKey);
 
-  const revivedRec = scoped.store.named(ownerIdForSource('antigravity', 'conv-new-session'), '前端1');
-  assert.equal(revivedRec.task.turnTimeoutMinutes, 48);
+  const revivedRec = scoped.store.named(ownerIdForSource('antigravity', 'conv-new-session'), 'helper-1');
+  assert.equal(revivedRec.task.turnTimeoutMinutes, undefined);
   await scoped.poll(revivedRec.agentId);
   const feNative = scoped.store.backendState(revivedRec.agentId);
   assert.equal(feNative.sessionId, 'claude-sess-veteran-99');
@@ -411,7 +410,7 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
     agentId: 'agent-broken-stray',
     ownerId: oldOwnerId,
     sessionId: 'sess-broken',
-    name: '孤儿调查员1',
+    name: 'unlinked-1',
     lifetime: 'once',
     target: 'codex-cli',
     workspace: ws,
@@ -422,11 +421,11 @@ test('1. cross-session whole-team adopt + veteran stub revival + strays & sweep'
     history: [],
   });
   const brokenStrays = await scoped.manageTeam({ action: 'strays' }, newBoss);
-  assert.equal(brokenStrays.strays.some(s => s.name === '孤儿调查员1' && s.strayReason === 'broken-parent'), true);
+  assert.equal(brokenStrays.strays.some(s => s.name === 'unlinked-1' && s.strayReason === 'broken-parent'), true);
 
   const swept = await scoped.manageTeam({ action: 'sweep' }, newBoss);
   assert.equal(swept.ok, true);
-  assert.deepEqual(swept.sweptNames, ['孤儿调查员1']);
+  assert.deepEqual(swept.sweptNames, ['unlinked-1']);
   assert.equal(scoped.store.get('agent-broken-stray'), undefined);
   assert.ok(scoped.store.get(beRec.agentId), 'Adopted active team member must survive sweep');
 });
@@ -445,27 +444,27 @@ test('2. kick(keepChildren:true 撤将留兵 vs keepChildren:false 斩立决) an
   const boss = agyExtra('conv-kick-boss', ws);
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-kick-boss');
 
-  await scoped.run({ name: '团队长1', message: '带一队' }, boss);
-  await scoped.run({ name: '团队长2', message: '带二队' }, boss);
-  const tl1 = scoped.store.named(bossOwnerId, '团队长1');
-  const tl2 = scoped.store.named(bossOwnerId, '团队长2');
+  await scoped.run({ name: 'team-1', message: '带一队' }, boss);
+  await scoped.run({ name: 'team-2', message: '带二队' }, boss);
+  const tl1 = scoped.store.named(bossOwnerId, 'team-1');
+  const tl2 = scoped.store.named(bossOwnerId, 'team-2');
   await scoped.poll(tl1.agentId);
   await scoped.poll(tl2.agentId);
 
   const lead = leadExtra(scoped.store.get(tl1.agentId));
-  await scoped.run({ name: '后端1', message: '做接口 A' }, lead);
-  await scoped.run({ name: '后端2', message: '做接口 B' }, lead);
-  const be1 = scoped.store.named(bossOwnerId, '后端1');
-  const be2 = scoped.store.named(bossOwnerId, '后端2');
+  await scoped.run({ name: 'member-1', message: '做接口 A' }, lead);
+  await scoped.run({ name: 'member-2', message: '做接口 B' }, lead);
+  const be1 = scoped.store.named(bossOwnerId, 'member-1');
+  const be2 = scoped.store.named(bossOwnerId, 'member-2');
   await scoped.poll(be1.agentId);
   await scoped.poll(be2.agentId);
 
-  // Default kick (keepChildren: true) promotes 后端1 & 后端2 to Boss direct and only purges 团队长1
-  const kickedKeep = await scoped.manageTeam({ action: 'kick', target: '团队长1', keepChildren: true }, boss);
+  // Default kick (keepChildren: true) promotes member-1 & member-2 to Boss direct and only purges team-1
+  const kickedKeep = await scoped.manageTeam({ action: 'kick', target: 'team-1', keepChildren: true }, boss);
   assert.equal(kickedKeep.ok, true);
   assert.equal(kickedKeep.keepChildren, true);
-  assert.deepEqual(kickedKeep.removedNames, ['团队长1']);
-  assert.deepEqual(kickedKeep.promotedChildren.sort(), ['后端1', '后端2'].sort());
+  assert.deepEqual(kickedKeep.removedNames, ['team-1']);
+  assert.deepEqual(kickedKeep.promotedChildren.sort(), ['member-1', 'member-2'].sort());
   assert.equal(scoped.store.get(tl1.agentId), undefined);
 
   const be1After = scoped.store.get(be1.agentId);
@@ -475,33 +474,33 @@ test('2. kick(keepChildren:true 撤将留兵 vs keepChildren:false 斩立决) an
   assert.equal(be1After.state, 'running');
   assert.equal(be2After.state, 'running');
 
-  // Reparent 后端2 under 团队长2
-  const reparented = await scoped.manageTeam({ action: 'reparent', target: '后端2', parent: '团队长2' }, boss);
+  // Reparent member-2 under team-2
+  const reparented = await scoped.manageTeam({ action: 'reparent', target: 'member-2', parent: 'team-2' }, boss);
   assert.equal(reparented.ok, true);
-  assert.equal(reparented.parentName, '团队长2');
-  assert.equal(reparented.agentPath, '团队长2/后端2');
+  assert.equal(reparented.parentName, 'team-2');
+  assert.equal(reparented.agentPath, 'team-2/member-2');
 
-  // Cycle check: cannot reparent 团队长2 under its own child 团队长2/后端2 or under itself
+  // Cycle check: cannot reparent team-2 under its own child team-2/member-2 or under itself
   await assert.rejects(
-    () => scoped.manageTeam({ action: 'reparent', target: '团队长2', parent: '团队长2/后端2' }, boss),
+    () => scoped.manageTeam({ action: 'reparent', target: 'team-2', parent: 'team-2/member-2' }, boss),
     err => err?.code === 'reparent-cycle',
   );
   await assert.rejects(
-    () => scoped.manageTeam({ action: 'reparent', target: '团队长2', parent: '团队长2' }, boss),
+    () => scoped.manageTeam({ action: 'reparent', target: 'team-2', parent: 'team-2' }, boss),
     err => err?.code === 'reparent-cycle',
   );
 
-  // kick with keepChildren: false (斩立决) purges 团队长2 AND its descendant 后端2, leaving 后端1 untouched
-  const kickedTree = await scoped.manageTeam({ action: 'kick', target: '团队长2', keepChildren: false }, boss);
+  // kick with keepChildren: false (斩立决) purges team-2 AND its descendant member-2, leaving member-1 untouched
+  const kickedTree = await scoped.manageTeam({ action: 'kick', target: 'team-2', keepChildren: false }, boss);
   assert.equal(kickedTree.ok, true);
   assert.equal(kickedTree.keepChildren, false);
-  assert.deepEqual(kickedTree.removedNames.sort(), ['后端2', '团队长2'].sort());
+  assert.deepEqual(kickedTree.removedNames.sort(), ['member-2', 'team-2'].sort());
   assert.equal(scoped.store.get(tl2.agentId), undefined);
   assert.equal(scoped.store.get(be2.agentId), undefined);
   assert.equal(scoped.store.get(be1.agentId)?.state, 'running');
 });
 
-test('3. cross-level grandchild path addressing ("团队长1/后端1") across answer/send/inspect/changes/cancel with disambiguation', async t => {
+test('3. cross-level grandchild path addressing ("team-1/member-1") across answer/send/inspect/changes/cancel with disambiguation', async t => {
   const { dir, beforeCleanup } = await makeTempDir(t, 'grandchild-ctrl-');
   const ws = path.join(dir, 'workspace');
   await mkdir(ws, { recursive: true });
@@ -515,62 +514,62 @@ test('3. cross-level grandchild path addressing ("团队长1/后端1") across an
   const boss = agyExtra('conv-grand-boss', ws);
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-grand-boss');
 
-  await scoped.run({ name: '团队长1', message: '一队推进' }, boss);
-  await scoped.run({ name: '团队长2', message: '二队推进' }, boss);
-  const tl1 = scoped.store.named(bossOwnerId, '团队长1');
-  const tl2 = scoped.store.named(bossOwnerId, '团队长2');
+  await scoped.run({ name: 'team-1', message: '一队推进' }, boss);
+  await scoped.run({ name: 'team-2', message: '二队推进' }, boss);
+  const tl1 = scoped.store.named(bossOwnerId, 'team-1');
+  const tl2 = scoped.store.named(bossOwnerId, 'team-2');
   await scoped.poll(tl1.agentId);
   await scoped.poll(tl2.agentId);
 
   const tl1ChildExtra = leadExtra(scoped.store.get(tl1.agentId));
 
-  await scoped.run({ name: '后端1', message: '一队缓存实现' }, tl1ChildExtra);
-  await scoped.run({ name: '后端特遣', message: '一队专项压测' }, tl1ChildExtra);
+  await scoped.run({ name: 'member-1', message: '一队缓存实现' }, tl1ChildExtra);
+  await scoped.run({ name: 'member-special', message: '一队专项压测' }, tl1ChildExtra);
   const other = agyExtra('conv-grand-adopted-owner', ws);
-  await scoped.run({ name: '后端1', message: '二队网关实现' }, other);
-  const adopted = scoped.store.named(ownerIdForSource('antigravity', 'conv-grand-adopted-owner'), '后端1');
+  await scoped.run({ name: 'member-1', message: '二队网关实现' }, other);
+  const adopted = scoped.store.named(ownerIdForSource('antigravity', 'conv-grand-adopted-owner'), 'member-1');
   assert.equal(scoped.store.reparentAgent(adopted.agentId, tl2.agentId).parentAgentId, tl2.agentId);
 
-  const tl1Be1 = scoped.store.childrenOf(tl1.agentId).find(c => c.name === '后端1');
-  const tl1Unique = scoped.store.childrenOf(tl1.agentId).find(c => c.name === '后端特遣');
-  const tl2Be1 = scoped.store.childrenOf(tl2.agentId).find(c => c.name === '后端1');
+  const tl1Be1 = scoped.store.childrenOf(tl1.agentId).find(c => c.name === 'member-1');
+  const tl1Unique = scoped.store.childrenOf(tl1.agentId).find(c => c.name === 'member-special');
+  const tl2Be1 = scoped.store.childrenOf(tl2.agentId).find(c => c.name === 'member-1');
   await scoped.poll(tl1Be1.agentId);
   await scoped.poll(tl1Unique.agentId);
   await scoped.poll(tl2Be1.agentId);
 
-  // 团队长1/后端1 asks a question and records a changed file
+  // team-1/member-1 asks a question and records a changed file
   mock.changedFilesByAgent.set(tl1Be1.agentId, [{ path: 'src/cache.mjs', operation: 'modified' }]);
   mock.liveStates.set(tl1Be1.agentId, { running: false });
   scoped.store.submitParentMessage(tl1Be1.agentId, { kind: 'ask', message: 'Redis 缓存 TTL 用 60s 还是 300s？', final: false });
   await scoped.poll(tl1Be1.agentId);
 
-  // Ambiguous short name "后端1" from Boss must throw node-ambiguous suggesting team paths
+  // Ambiguous short name "member-1" from Boss must throw node-ambiguous suggesting team paths
   await assert.rejects(
-    () => scoped.answer({ name: '后端1', message: '300s' }, boss),
+    () => scoped.answer({ name: 'member-1', message: '300s' }, boss),
     err => err?.code === 'node-ambiguous'
       && Array.isArray(err.paths)
-      && err.paths.includes('团队长1/后端1')
-      && err.paths.includes('团队长2/后端1'),
+      && err.paths.includes('team-1/member-1')
+      && err.paths.includes('team-2/member-1'),
   );
 
-  // Cross-level inspect & changes via "团队长1/后端1"
-  const inspected = await scoped.inspect({ name: '团队长1/后端1' }, boss);
-  assert.equal(inspected.name, '后端1');
-  const changed = await scoped.changes({ name: '团队长1/后端1' }, boss);
+  // Cross-level inspect & changes via "team-1/member-1"
+  const inspected = await scoped.inspect({ name: 'team-1/member-1' }, boss);
+  assert.equal(inspected.name, 'member-1');
+  const changed = await scoped.changes({ name: 'team-1/member-1' }, boss);
   assert.equal(changed.changes.some(f => f.path === 'src/cache.mjs'), true);
 
-  // Cross-level answer via "团队长1/后端1" directly from Boss!
-  const ans = await scoped.answer({ name: '团队长1/后端1', message: '统一设为 300s' }, boss);
+  // Cross-level answer via "team-1/member-1" directly from Boss!
+  const ans = await scoped.answer({ name: 'team-1/member-1', message: '统一设为 300s' }, boss);
   assert.equal(ans.answered, true);
   await scoped.poll(tl1Be1.agentId);
   assert.match(mock.dispatches.at(-1).message, /统一设为 300s/);
 
-  // Unique grandchild short-name "后端特遣" works directly from Boss without path prefix!
-  const sentUnique = await scoped.send({ name: '后端特遣', message: '顺带压测并发 500 QPS' }, boss);
+  // Unique grandchild short-name "member-special" works directly from Boss without path prefix!
+  const sentUnique = await scoped.send({ name: 'member-special', message: '顺带压测并发 500 QPS' }, boss);
   assert.ok(sentUnique.taskKey);
 
-  // Cross-level cancel on "团队长2/后端1" stops only 二队's 后端1
-  const cancelled = await scoped.cancel({ name: '团队长2/后端1' }, boss);
+  // Cross-level cancel on "team-2/member-1" stops only 二队's member-1
+  const cancelled = await scoped.cancel({ name: 'team-2/member-1' }, boss);
   assert.equal(cancelled.state, 'cancelling');
   mock.liveStates.set(tl2Be1.agentId, { running: false });
   await scoped.poll(tl2Be1.agentId);
@@ -578,20 +577,14 @@ test('3. cross-level grandchild path addressing ("团队长1/后端1") across an
   assert.equal(scoped.store.get(tl1Be1.agentId).state, 'running');
 });
 
-test('4. resume supports native-resume and FAswitch account-switch automatic handoff-new-account without error', async t => {
-  const { dir, beforeCleanup } = await makeTempDir(t, 'resume-faswitch-');
+test('4. resume supports native-resume and account-switch automatic handoff-new-account without error', async t => {
+  const { dir, beforeCleanup } = await makeTempDir(t, 'resume-account-');
   const ws = path.join(dir, 'workspace');
-  const faswitchHome = path.join(dir, 'FAswitch');
-  await mkdir(path.join(faswitchHome, 'state'), { recursive: true });
   await mkdir(ws, { recursive: true });
 
   let activeProfile = 'prof-acc-A';
-  await writeFile(path.join(faswitchHome, 'state', 'current-profile.json'), JSON.stringify({
-    active: { profile_id: activeProfile, name: '账号A' },
-  }), 'utf8');
-
   const mock = createGovernanceMockAdapters({ getActiveProfile: () => activeProfile });
-  const scoped = makeScopedForTest(path.join(dir, 'state'), ws, mock, { faswitchHome });
+  const scoped = makeScopedForTest(path.join(dir, 'state'), ws, mock);
   beforeCleanup(async () => {
     await scoped.drainPolls();
     scoped.close();
@@ -601,8 +594,8 @@ test('4. resume supports native-resume and FAswitch account-switch automatic han
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-resume-boss');
 
   // Case A: Same account native-resume on a failed once agent
-  await scoped.run({ name: '后端1', message: '实现结算流水与幂等锁' }, boss);
-  const be1 = scoped.store.named(bossOwnerId, '后端1');
+  await scoped.run({ name: 'member-1', message: '实现结算流水与幂等锁' }, boss);
+  const be1 = scoped.store.named(bossOwnerId, 'member-1');
   await scoped.poll(be1.agentId);
   const origThreadId = scoped.store.backendState(be1.agentId).threadId;
   assert.ok(origThreadId);
@@ -615,38 +608,34 @@ test('4. resume supports native-resume and FAswitch account-switch automatic han
   assert.equal(scoped.store.get(be1.agentId).state, 'failed');
 
   mock.liveStates.set(be1.agentId, { running: false });
-  const nativeResumed = await scoped.manageTeam({ action: 'resume', target: '后端1' }, boss);
+  const nativeResumed = await scoped.manageTeam({ action: 'resume', target: 'member-1' }, boss);
   assert.equal(nativeResumed.ok, true);
   assert.equal(nativeResumed.mode, 'native-resume');
   assert.ok(nativeResumed.taskKey);
-  assert.match(nativeResumed.wakeCmd, /futureaide-wait --conv "conv-resume-boss"/);
+  assert.match(nativeResumed.wakeCmd, /fac-wait --conv "conv-resume-boss"/);
   await scoped.poll(be1.agentId);
   assert.equal(mock.dispatches.at(-1).threadId, origThreadId, 'native-resume must reuse original threadId');
 
-  // Case B: FAswitch switches to a brand-new account (prof-acc-B) -> automatic handoff-new-account!
+  // Case B: Switch to a brand-new account (prof-acc-B) -> automatic handoff-new-account!
   scoped.store.submitParentMessage(be1.agentId, { kind: 'ask', message: '锁超时定 15s 可以吗？', final: false });
   mock.liveStates.set(be1.agentId, { running: false });
   await scoped.poll(be1.agentId);
-  await scoped.answer({ name: '后端1', message: '可以，用 15s' }, boss);
+  await scoped.answer({ name: 'member-1', message: '可以，用 15s' }, boss);
   await scoped.poll(be1.agentId);
   scoped.store.submitParentMessage(be1.agentId, { kind: 'report', message: '幂等锁核心代码已落盘', final: false });
   mock.liveStates.set(be1.agentId, { running: false, failed: true, errorCode: 'quota-exhausted', errorMessage: '429 quota exceeded' });
   await scoped.poll(be1.agentId);
 
-  // Switch FAswitch active profile to prof-acc-B!
   activeProfile = 'prof-acc-B';
-  await writeFile(path.join(faswitchHome, 'state', 'current-profile.json'), JSON.stringify({
-    active: { profile_id: activeProfile, name: '账号B' },
-  }), 'utf8');
 
   const handoffResumed = await scoped.manageTeam({
     action: 'resume',
-    target: '后端1',
+    target: 'member-1',
     message: '在新账号下补完单测并提交最终汇报',
   }, boss);
   assert.equal(handoffResumed.ok, true);
   assert.equal(handoffResumed.mode, 'handoff-new-account');
-  assert.equal(handoffResumed.name, '后端1');
+  assert.equal(handoffResumed.name, 'member-1');
   assert.ok(handoffResumed.taskKey);
 
   await scoped.poll(be1.agentId);
@@ -765,11 +754,11 @@ test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI wi
   assert.equal(scoped.store.claimLease(MONITOR_LEASE, 'fixture-monitor', 120_000), true);
   const boss = agyExtra('conv-canvas-seed', ws);
   const bossOwnerId = ownerIdForSource('antigravity', 'conv-canvas-seed');
-  await scoped.run({ name: '团队长1', message: '统筹任务' }, boss);
-  const tl1 = scoped.store.named(bossOwnerId, '团队长1');
+  await scoped.run({ name: 'team-1', message: '统筹任务' }, boss);
+  const tl1 = scoped.store.named(bossOwnerId, 'team-1');
   await scoped.poll(tl1.agentId);
-  await scoped.run({ name: '后端1', message: '开发 API' }, leadExtra(scoped.store.get(tl1.agentId)));
-  const be1 = scoped.store.named(bossOwnerId, '后端1');
+  await scoped.run({ name: 'member-1', message: '开发 API' }, leadExtra(scoped.store.get(tl1.agentId)));
+  const be1 = scoped.store.named(bossOwnerId, 'member-1');
   await scoped.poll(be1.agentId);
 
   // Also insert a broken-parent stray to test cli team strays & sweep
@@ -777,7 +766,7 @@ test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI wi
     agentId: 'agent-cli-stray',
     ownerId: 'owner-lost-old',
     sessionId: 'sess-cli-stray',
-    name: '散人前端1',
+    name: 'unregistered-1',
     lifetime: 'once',
     target: 'claude-cli',
     workspace: ws,
@@ -817,21 +806,21 @@ test('5. cli.mjs team and board subcommands work out-of-the-box for Canvas UI wi
   // 2) cli team strays / reparent / kick / sweep
   const straysOut = await runCli(['--workspace', ws, 'team', 'strays']);
   assert.equal(straysOut.ok, true);
-  assert.equal(straysOut.strays.some(s => s.name === '散人前端1'), true);
+  assert.equal(straysOut.strays.some(s => s.name === 'unregistered-1'), true);
 
-  const reparentOut = await runCli(['--workspace', ws, 'team', 'reparent', '团队长1/后端1', '--parent', 'root']);
+  const reparentOut = await runCli(['--workspace', ws, 'team', 'reparent', 'team-1/member-1', '--parent', 'root']);
   assert.equal(reparentOut.ok, true);
   assert.equal(reparentOut.parentAgentId, null);
-  assert.equal(reparentOut.agentPath, '后端1');
+  assert.equal(reparentOut.agentPath, 'member-1');
 
-  const kickOut = await runCli(['--workspace', ws, 'team', 'kick', '团队长1', '--kill-tree']);
+  const kickOut = await runCli(['--workspace', ws, 'team', 'kick', 'team-1', '--kill-tree']);
   assert.equal(kickOut.ok, true);
   assert.equal(kickOut.keepChildren, false);
-  assert.deepEqual(kickOut.removedNames, ['团队长1']);
+  assert.deepEqual(kickOut.removedNames, ['team-1']);
 
   const sweepOut = await runCli(['--workspace', ws, 'team', 'sweep']);
   assert.equal(sweepOut.ok, true);
-  assert.deepEqual(sweepOut.sweptNames, ['散人前端1']);
+  assert.deepEqual(sweepOut.sweptNames, ['unregistered-1']);
 
   // 3) Empty workspace with zero existing owners still works out-of-the-box via deterministic canvas owner!
   const emptyPost = await runCli(['--workspace', emptyWs, 'board', 'post', '全新空工作区首条留言']);

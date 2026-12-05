@@ -38,8 +38,8 @@ test('installed MCP exposes only name-addressed tools and forwards trusted reque
   try {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
-      'futureaide_answer', 'futureaide_board', 'futureaide_inspect',
-      'futureaide_list', 'futureaide_run', 'futureaide_status', 'futureaide_team', 'futureaide_wait',
+      'fac_answer', 'fac_board', 'fac_inspect',
+      'fac_list', 'fac_run', 'fac_status', 'fac_team', 'fac_wait',
     ]);
     assert.ok(!tools.some(tool => /spawn_agent|register_peer|create_session|profile_create/.test(tool.name)));
     for (const tool of tools) {
@@ -86,8 +86,8 @@ test('creation advertises one optional target and never repeats it on later call
     const cliProxy = tools.find(tool => tool.name === 'futureaide_cli_proxy');
     assert.deepEqual(cliProxy.inputSchema.properties.target.enum, ['codex-cli', 'claude-cli', 'agy-cli', 'all']);
     const runTool = tools.find(tool => tool.name === 'futureaide_run_agent');
-    assert.ok('timeout_minutes' in runTool.inputSchema.properties);
-    assert.ok(!runTool.inputSchema.required?.includes('timeout_minutes'));
+    assert.ok(!('timeout_minutes' in runTool.inputSchema.properties));
+    assert.ok(!('timeout' in runTool.inputSchema.properties));
     const teamTool = tools.find(tool => tool.name === 'futureaide_team');
     assert.ok(teamTool.inputSchema.properties.action.enum.includes('merge'));
     // Only creation/run, cli_proxy, and team governance accept a target field; per-agent tools stay name-addressed.
@@ -194,14 +194,14 @@ test('a compact view still reports a failed status as an error', async () => {
     backends: { dsh: { ready: true, connected: true }, 'codex-desktop': { ready: true, present: true, methods: ['probe', 'create'], treeProtocol: 1 } } };
   const { client, close } = await connected({ async resume() {}, async status() { return response; } });
   try {
-    const shown = await client.callTool({ name: 'futureaide_status', arguments: {} });
+    const shown = await client.callTool({ name: 'fac_status', arguments: {} });
     assert.notEqual(shown.isError, true);
     const status = JSON.parse(shown.content[0].text);
     assert.deepEqual(status, { ready: true, backends: ['codex-desktop'], capacity: {} });
-    const full = JSON.parse((await client.callTool({ name: 'futureaide_status', arguments: { detail: true } })).content[0].text);
+    const full = JSON.parse((await client.callTool({ name: 'fac_status', arguments: { detail: true } })).content[0].text);
     assert.deepEqual(full, status);
     response = { ...response, ready: false, backends: { ...response.backends, dsh: { ready: false, connected: false, reason: { code: 'managed-host-required' } } } };
-    const refused = await client.callTool({ name: 'futureaide_status', arguments: {} });
+    const refused = await client.callTool({ name: 'fac_status', arguments: {} });
     assert.equal(refused.isError, true, 'isError is decided on the full result, not the view');
   } finally { await close(); }
 });
@@ -264,10 +264,10 @@ test('inspect keeps each message list once and clips only long text', async () =
     const oneNodeDetail = JSON.parse((await client.callTool({ name: 'futureaide_inspect_agent',
       arguments: { name: '助手', node: 'helper', detail: true } })).content[0].text);
     assert.equal(oneNodeDetail.tree.nodes[1].messages[0].text.length, 5000, 'detail filters by node as well');
-    const summary = JSON.parse((await client.callTool({ name: 'futureaide_inspect',
+    const summary = JSON.parse((await client.callTool({ name: 'fac_inspect',
       arguments: { name: '助手', view: 'summary' } })).content[0].text);
     assert.doesNotMatch(JSON.stringify(summary), /"role(?:Tier)?":/);
-    const messages = JSON.parse((await client.callTool({ name: 'futureaide_inspect',
+    const messages = JSON.parse((await client.callTool({ name: 'fac_inspect',
       arguments: { name: '助手', view: 'messages' } })).content[0].text);
     assert.deepEqual(messages.tree.nodes[1].messages.map(message => message.role), ['assistant', 'user', 'tool']);
     assert.equal('role' in messages.tree.nodes[1], false);
@@ -356,7 +356,7 @@ test('every tool keeps its own annotations: a write is never advertised as a rea
       assert.equal(annotations.openWorldHint, !readOnly, `${tool} openWorldHint`);
     }
     assert.deepEqual(current.filter(tool => tool.annotations.readOnlyHint).map(tool => tool.name).sort(),
-      ['futureaide_inspect', 'futureaide_list', 'futureaide_status', 'futureaide_wait']);
+      ['fac_inspect', 'fac_list', 'fac_status', 'fac_wait']);
   } finally { await legacy.close(); await close(); }
 });
 

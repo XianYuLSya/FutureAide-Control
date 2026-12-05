@@ -20,6 +20,7 @@ import { taskFailureError } from '../src/control-errors.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { activeManagedRequestId, RosterStore, submissionRef } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
+import { currentContractHeaders } from '../src/tool-contract.mjs';
 import { compactCurrentWait, compactWait } from '../src/tool-view.mjs';
 
 const exec = promisify(execFile);
@@ -289,10 +290,10 @@ test('managed CLI wait claims a child final through both task-key flags during c
     const asked = await f.cli(wait('--task-keys', [child.taskKey]), lead);
     assert.equal(asked.status, 0, JSON.stringify(asked.result));
     assert.ok(asked.result.events.some(event => event.type === 'question'));
-    const answer = await f.call(lead, 'futureaide_answer', { name: child.name,
+    const answer = await f.call(lead, 'fac_answer', { name: child.name,
       question_id: submissionRef(question.submissionId), message: 'Answer before the final' });
     assert.ok(answer.taskKey, JSON.stringify(answer));
-    const accepted = await f.call(child, 'futureaide_wait', { timeout_seconds: 0 });
+    const accepted = await f.call(child, 'fac_wait', { timeout_seconds: 0 });
     assert.match(accepted.parentAnswers?.[0]?.message ?? '', /Answer before the final/);
     assert.ok(f.store.get(child.agentId).task.answers.some(answer => answer.dispatched && answer.accepted));
     const message = 'Child finished for ' + flag;
@@ -318,7 +319,7 @@ test('managed CLI wait claims a child final through both task-key flags during c
   const complete = f.seed('complete-child', { parent: lead });
   const report = await f.submit(complete, 'Final from named selection');
   f.ready(complete, report);
-  const result = await f.call(lead, 'futureaide_wait', { name: [active.name, complete.name], barrier: 'any', timeout_seconds: 0 });
+  const result = await f.call(lead, 'fac_wait', { name: [active.name, complete.name], barrier: 'any', timeout_seconds: 0 });
   assert.ok(result.events?.some(event => event.message === 'Final from named selection'), JSON.stringify(result));
 });
 
@@ -371,13 +372,13 @@ test('the managed parent dispatch that signed a persistent final can replay it a
   const parent = f.seed('gc-parent');
   const child = f.seed('gc-child', { parent });
   const message = 'Final signed by the original managed dispatch. '.repeat(100);
-  const preview = message.slice(0, 4000) + '…';
   const id = await f.submit(child, message);
   f.ready(child, id);
   const args = wait('--task-keys', [child.taskKey]);
   const raced = await f.cli(args, parent, { args, agentId: child.agentId, taskKey: child.taskKey, change: 'gc' });
   const [final] = finalEvents(raced);
-  assert.equal(final.message, preview);
+  assert.equal(final.message, message);
+  assert.equal(final.truncated, undefined);
   assert.equal(final.delivery, 'delivered');
   assert.equal(final.body.submissionId, id);
   assert.equal(f.store.get(child.agentId), undefined);
@@ -396,8 +397,8 @@ test('the managed parent dispatch that signed a persistent final can replay it a
     const [retained] = finalEvents(await f.cli(read, parent));
     assert.equal(retained.type, 'delivered');
     assert.equal(retained.submissionId, id);
-    assert.equal(retained.message, preview);
-    assert.equal(retained.truncated, true);
+    assert.equal(retained.message, message);
+    assert.equal(retained.truncated, undefined);
     assert.equal(retained.body.submissionId, id);
     const denied = await f.cli(read, rival);
     assert.equal(denied.status, 1);
@@ -406,7 +407,7 @@ test('the managed parent dispatch that signed a persistent final can replay it a
   const compact = await f.cli(['wait', '--task-keys', child.taskKey, '--timeout', '0'], parent);
   assert.equal(compact.status, 0, JSON.stringify(compact.result));
   assert.equal(compact.result.results[0].message, message);
-  const inspect = await f.call(parent, 'futureaide_inspect', { view: 'report', task_key: child.taskKey });
+  const inspect = await f.call(parent, 'fac_inspect', { view: 'report', task_key: child.taskKey });
   assert.equal(inspect.error?.code, 'permission-denied');
 });
 
@@ -510,7 +511,7 @@ test('a top-level wait drops a final claimed and archived by a new reader in the
       const answer = await f.service.answer({ name: child.name, questionId: submissionRef(ask.submissionId),
         message: 'Answer from the original recipient' }, f.host);
       assert.equal(answer.answered, true, JSON.stringify(answer));
-      const childWait = await f.call(child, 'futureaide_wait', { timeout_seconds: 0 });
+      const childWait = await f.call(child, 'fac_wait', { timeout_seconds: 0 });
       assert.match(childWait.parentAnswers?.[0]?.message ?? '', /Answer from the original recipient/);
     }
     const message = 'Final for the new reader';
@@ -789,6 +790,7 @@ async function managedFixture(t) {
     clients.push(client);
     if (direct) {
       await client.connect(new StreamableHTTPClientTransport(new URL(listener.url), { requestInit: { headers: {
+        ...currentContractHeaders,
         authorization: `Bearer ${token}`, 'x-futureaide-caller': 'managed-cli', 'x-futureaide-roster-id': store.identity(),
         'x-futureaide-agent-id': record.agentId, 'x-futureaide-task-id': record.task.taskId,
         'x-futureaide-request-id': activeManagedRequestId(record.task), 'x-futureaide-target': record.target,
@@ -818,16 +820,20 @@ test('managed MCP discovers run and answer and round-trips dispatch, wait and qu
   const parent = await connect(parentRecord);
   const loopback = await connect(parentRecord, { direct: true });
   const { tools } = await parent.listTools();
-  const schema = suffix => tools.find(tool => tool.name === `futureaide_${suffix}`).inputSchema;
+  const schema = (name, directory = tools) => {
+    const tool = directory.find(entry => entry.name === name);
+    assert.ok(tool, `Expected ${name} in the managed MCP tool directory`);
+    return tool.inputSchema;
+  };
   const names = ['first', 'second', 'third'];
   const tasks = names.map(name => ({ name, message: `Do ${name}` }));
-  const receipt = await call(parent, 'futureaide_run', { tasks, target: 'codex-cli', lifetime: 'persistent', mode: 'queue' });
+  const receipt = await call(parent, 'fac_run', { tasks, target: 'codex-cli', lifetime: 'persistent', mode: 'queue' });
   assert.deepEqual(receipt.items?.map(({ name }) => name), names, JSON.stringify(receipt));
   assert.ok(receipt.items.every(item => item.taskKey && !item.error), JSON.stringify(receipt));
   for (const name of names) await service.poll(store.named('owner-parent', name).agentId);
   assert.deepEqual(dispatches.map(entry => entry.name).sort(), names);
   const selection = { name: names, barrier: 'any', timeout_seconds: 0 };
-  const wait = await call(parent, 'futureaide_wait', selection);
+  const wait = await call(parent, 'fac_wait', selection);
   assert.equal(wait.error, undefined, JSON.stringify(wait));
   assert.equal(wait.timedOut, true, JSON.stringify(wait));
 
@@ -835,18 +841,18 @@ test('managed MCP discovers run and answer and round-trips dispatch, wait and qu
   const worker = await connect(child);
   const ask = await call(worker, 'ask_parent', { message: 'Which option?' });
   assert.equal(ask.accepted, true, JSON.stringify(ask));
-  const notice = await call(parent, 'futureaide_wait', selection);
+  const notice = await call(parent, 'fac_wait', selection);
   assert.ok(notice.events?.some(event => event.name === 'second' && event.message === 'Which option?'), JSON.stringify(notice));
-  const answer = await call(parent, 'futureaide_answer', { name: 'second', message: 'Use the first option.' });
+  const answer = await call(parent, 'fac_answer', { name: 'second', message: 'Use the first option.' });
   assert.ok(answer.taskKey && !answer.error, JSON.stringify(answer));
   const saved = store.get(child.agentId).task.answers;
   assert.ok(saved.some(item => item.message === 'Use the first option.'), JSON.stringify(saved));
   assert.match(Object.values(backendAnswers.get(child.agentId).answers)[0].continuation, /Use the first option\./);
-  const received = await call(worker, 'futureaide_wait', { timeout_seconds: 0 });
+  const received = await call(worker, 'fac_wait', { timeout_seconds: 0 });
   assert.match(received.parentAnswers?.[0]?.message ?? '', /Use the first option\./, JSON.stringify(received));
 
-  const run = schema('run');
-  assert.deepEqual((await loopback.listTools()).tools.find(tool => tool.name === 'futureaide_run').inputSchema, run);
+  const run = schema('fac_run');
+  assert.deepEqual(schema('fac_run', (await loopback.listTools()).tools), run);
   for (const key of ['oneOf', 'anyOf', 'not']) assert.equal(Object.hasOwn(run, key), false, key);
   assert.deepEqual(run.properties.mode.enum, ['steer', 'queue', 'urgent']);
   assert.equal(run.properties.baseSha.type, 'string');
@@ -857,25 +863,25 @@ test('managed MCP discovers run and answer and round-trips dispatch, wait and qu
   assert.deepEqual(run.properties.lifetime.enum, ['once', 'persistent']);
   assert.deepEqual(run.properties.target.enum, ['codex-cli', 'claude-cli', 'agy-cli']);
   assert.deepEqual(run.properties.tasks.items.required, ['name', 'message']);
-  assert.deepEqual(schema('wait').properties.name.anyOf.map(field => field.type), ['string', 'array']);
-  assert.deepEqual(Object.keys(schema('answer').properties), ['name', 'message', 'question_id']);
+  assert.deepEqual(schema('fac_wait').properties.name.anyOf.map(field => field.type), ['string', 'array']);
+  assert.deepEqual(Object.keys(schema('fac_answer').properties), ['name', 'message', 'question_id']);
   for (const [client, suffix] of [[parent, 'bridge'], [loopback, 'loopback']]) {
     for (const args of [
       { ...tasks[0], mode: 'unknown' }, { ...tasks[0], baseSha: 'abc' }, { ...tasks[0], tasks },
       { ...tasks[0], target: 'codex-desktop' },
       { tasks: [{ ...tasks[0], target: 'codex-desktop', timeout_minutes: 15 }] },
     ]) {
-      const invalid = await call(client, 'futureaide_run', args);
+      const invalid = await call(client, 'fac_run', args);
       assert.equal(invalid.error?.code, 'invalid-arguments', JSON.stringify(invalid));
     }
-    const cached = await call(client, 'futureaide_run', {
+    const cached = await call(client, 'fac_run', {
       role: 'cached-batch-default', client: 'codex-cli',
       tasks: [{ role: `cached-${suffix}`, timeout_minutes: 15, message: 'Run' }],
     });
     assert.deepEqual(cached.items?.map(item => item.name), [`cached-${suffix}`], JSON.stringify(cached));
     assert.ok(cached.items[0].taskKey && !cached.items[0].error, JSON.stringify(cached));
   }
-  const invalidBase = await call(parent, 'futureaide_run', {
+  const invalidBase = await call(parent, 'fac_run', {
     name: 'invalid-base', message: 'Run', target: 'codex-cli', worktree: false, baseSha: uppercaseSha,
   });
   assert.equal(invalidBase.error?.code, 'invalid-base-sha', JSON.stringify(invalidBase));
@@ -891,21 +897,21 @@ test('managed dispatch scopes a bare name across live and archived branches', { 
     agentPath: 'root/first/worker-x' });
   const client = await connect(second);
   const params = { target: 'codex-cli', lifetime: 'persistent', message: 'Start work.' };
-  const rejected = await call(client, 'futureaide_run', { ...params, name: 'root/first/worker-x' });
+  const rejected = await call(client, 'fac_run', { ...params, name: 'root/first/worker-x' });
   assert.equal(rejected.error?.code, 'permission-denied', JSON.stringify(rejected));
-  const created = await call(client, 'futureaide_run', { ...params, name: 'worker-x' });
+  const created = await call(client, 'fac_run', { ...params, name: 'worker-x' });
   assert.ok(created.taskKey, JSON.stringify(created));
   assert.equal(store.named(second.ownerId, 'worker-x').parentAgentId, second.agentId);
   assert.equal(store.named(first.ownerId, 'worker-x').agentId, member.agentId);
 
   store.saveAgentStub({ ...member, name: 'retired', ownerId: second.ownerId, agentId: 'agent-retired',
     rootOwnerId: root.ownerId, agentPath: 'root/first/retired' });
-  const retired = await call(client, 'futureaide_run', { ...params, name: 'retired' });
+  const retired = await call(client, 'fac_run', { ...params, name: 'retired' });
   assert.ok(retired.taskKey, JSON.stringify(retired));
   assert.equal(store.named(second.ownerId, 'retired').parentAgentId, second.agentId);
 
   seed('agent-conflict', 'taken', second.ownerId, first.agentId);
-  const conflict = await call(client, 'futureaide_run', { ...params, name: 'taken' });
+  const conflict = await call(client, 'fac_run', { ...params, name: 'taken' });
   assert.deepEqual(conflict.error, { code: 'permission-denied', message: 'This member name is already in use. Choose a new name.' });
 });
 
@@ -914,14 +920,18 @@ test('a saved Codex provider error gives the same repair action in both compact 
     action: 'Resume the member to retry.' };
   const normalized = taskFailureError(failure, 'persistent');
   assert.equal(normalized.code, 'codex-cli-resume-provider-unavailable');
+  assert.equal(normalized.message, 'The saved Codex thread’s model provider is unavailable in the current configuration.');
   assert.match(normalized.action, /new `name`/);
   assert.match(normalized.action, /codex login status.*provider configuration/);
+  const item = { name: 'worker', state: 'failed', lifetime: 'persistent', error: failure };
+  const snapshot = { items: [item] };
+  const streamed = { ...snapshot, events: [{ name: 'worker', type: 'failed', error: failure }] };
   for (const compact of [compactWait, compactCurrentWait]) {
-    const item = { name: 'worker', state: 'failed', lifetime: 'persistent', error: failure };
-    for (const args of [{}, { events: [] }, { events: [{ name: 'worker', type: 'failed', error: failure }] }]) {
-      const view = compact({ items: [item], ...args });
-      assert.deepEqual(view.events[0].error, normalized);
+    for (const result of [snapshot, streamed]) {
+      const view = compact(result);
+      assert.deepEqual(view.events, [{ name: 'worker', type: 'failed', taskKey: null, error: normalized }]);
       assert.doesNotMatch(JSON.stringify(view), /Resume the member to retry/);
     }
+    assert.deepEqual(compact({ ...snapshot, events: [] }).events, []);
   }
 });

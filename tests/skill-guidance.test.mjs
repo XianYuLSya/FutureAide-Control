@@ -14,7 +14,7 @@ test('the default skill is self-contained and gives only common dispatch and cal
   assert.deepEqual(files, reference ? ['REFERENCE.md', 'SKILL.md'] : ['SKILL.md']);
   const guidance = reference ? skill + '\n' + await read('../skills/futureaide-control/REFERENCE.md') : skill;
   for (const tool of ['run', 'answer', 'list', 'wait', 'board', 'team', 'inspect', 'status']) {
-    assert.match(guidance, new RegExp('\\bfutureaide_' + tool + '\\b'));
+    assert.match(guidance, new RegExp('\\bfac_' + tool + '\\b'));
   }
   assert.match(skill, /explicit.*name.*nonempty.*message/i);
   assert.match(guidance, /same name[\s\S]*distinct names/i);
@@ -29,11 +29,11 @@ test('the skill and README explain dispatch, waiting, and recovery', async () =>
   assert.match(skill, /\bwakeCmd\b/);
   assert.match(skill, /\bask_parent\b/);
   const readme = await read('../README.md');
-  assert.match(readme, /^# FutureAide Control v2\.7\.1$/m);
-  assert.match(readme, /futureaide_run.*name.*message/);
+  assert.match(readme, /^# FutureAide Control v3\.0\.0$/m);
+  assert.match(readme, /fac_run.*name.*message/);
   assert.match(readme, /\.cmd.*Git Bash/);
   assert.match(readme, /`wakeCmd` in the background.*final reports, questions, and failures/);
-  assert.match(readme, /45 seconds.*futureaide_wait\(\{\}\).*once.*still pending.*wakeCmd/);
+  assert.match(readme, /45 seconds.*fac_wait\(\{\}\).*once.*still pending.*wakeCmd/);
   assert.match(readme, /report_parent.*final: false.*report_parent.*final: true/);
   assert.match(readme, /board mentions.*active siblings with the same parent/);
   assert.match(readme, /\(REFERENCE\.md\)/);

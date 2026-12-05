@@ -1,34 +1,29 @@
-import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 // Headless Codex CLI (`codex exec --json`) runner utilities for FutureAide Control.
 //
 // Runs one detached worker per turn inside the agent's private request directory,
 // following the same durable snapshot, heartbeat, fail-closed proxy enforcement, and
 // Windows CIM process-tree cancellation architecture as claude-cli-runner.mjs.
 //
-// Network & profile boundary:
-//   Every probe and turn resolves its active route via `resolveCliRoute({ target: 'codex-cli' })`:
-//     1. Explicit manual port/proxy override in config.json / env
-//     2. Active FAswitch profile & managed proxy port (with profile_id consistency check)
-//     3. Inherit environment when FAswitch is not installed
-//   Whenever a proxy is selected, TCP reachability is verified fail-closed BEFORE spawning
-//   codex.exe, and `buildCliProxyEnv()` injects clean proxy vars + loopback NO_PROXY.
+// Each probe and turn requires an explicit direct route or a verified proxy.
+// buildCliProxyEnv isolates child proxy settings and preserves loopback NO_PROXY.
 import { COMPACT_SWITCH_SERVER, managedCompactSwitchServer } from './compact-switch-managed.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { appendFile, lstat, mkdir, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import {
-  buildCliProxyEnv, checkProxyReachable, findCredentialedProxyUrls, redactConfiguredProxyUrl, redactProxyCredentials,
-  publicRouteSummary, resolveCliRoute, splitProxyUrlUserInfo,
+  buildCliProxyEnv, findCredentialedProxyUrls, redactConfiguredProxyUrl, redactProxyCredentials,
+  publicRouteSummary, splitProxyUrlUserInfo,
 } from './cli-proxy.mjs';
-import { resolveCodexFallbackHomes, resolveCodexHomeCooldownMs, usesExplicitCodexHomes } from './config.mjs';
+import { cliLaunchConfig, cliTurnConfig, loadConfig, prepareCliTurnRoute, recheckCliProbeRoute, resolveCliLaunchRoute, resolveCodexFallbackHomes,
+  resolveCodexHomeCooldownMs, usesExplicitCodexHomes } from './config.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
 import { attachCurrentProcessToJobCage, headlessWorkerEnvironment, killProcessCage, killVerifiedProcessTree, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
@@ -39,6 +34,41 @@ import {
 
 const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|hit your usage limit|usage limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
 const CODEX_AUTH_FAILURE = /\b(?:not\s+logged\s+in|needs?\s+a\s+login|codex-cli-auth-required|authentication\s+required|401\s+unauthorized)\b/i;
+const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
+
+function validWeeklyReset(at, exhaustedAt) {
+  return Number.isSafeInteger(at) && Number.isSafeInteger(exhaustedAt)
+    && at > exhaustedAt && at <= exhaustedAt + CODEX_WEEKLY_WINDOW_MINUTES * 60_000;
+}
+
+function codexWeeklyReset(error, exhaustedAt) {
+  if (error?.type !== 'usage_limit_reached' || error.limit_window_minutes !== CODEX_WEEKLY_WINDOW_MINUTES
+      || !Number.isSafeInteger(error.resets_at)) return undefined;
+  const at = error.resets_at * 1000;
+  if (validWeeklyReset(at, exhaustedAt)) return at;
+}
+
+function codexWeeklyResetFromText(text, exhaustedAt) {
+  if (typeof text !== 'string' || !text.includes('usage_limit_reached')) return undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes('usage_limit_reached')) continue;
+    const body = line.trim().replace(/^(?:HTTP\s+)?429\s*:\s*/i, '');
+    try {
+      const at = codexWeeklyReset(JSON.parse(body)?.error, exhaustedAt);
+      if (at !== undefined) return at;
+    } catch { /* The CLI can emit a human-readable retry hint instead of the response body. */ }
+  }
+}
+
+function recordCodexWeeklyReset(state, error, text) {
+  const exhaustedAt = Date.now();
+  const reset = codexWeeklyReset(error, exhaustedAt) ?? codexWeeklyResetFromText(text, exhaustedAt);
+  if (reset !== undefined && state.weeklyResetAt === undefined) {
+    state.weeklyResetAt = reset;
+    state.weeklyResetExhaustedAt = exhaustedAt;
+  }
+  return reset;
+}
 
 export function quotaTurnError(code, message) {
   const error = modelTurnError({ kind: 'error', error: { code, message } });
@@ -57,7 +87,6 @@ export const CODEX_CLI_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh'
 export const DEFAULT_CODEX_SERVICE_TIER = null;
 export const CODEX_SERVICE_TIER_ENV = 'FUTUREAIDE_CODEX_SERVICE_TIER';
 export const DEFAULT_CODEX_CALLBACK_SERVER = 'futureaide_report';
-export const DEFAULT_TURN_TIMEOUT_MS = resolveTurnTimeoutMs();
 export const MAX_MESSAGE_TEXT = 8000;
 export const MAX_LAST_STEP_CHARS = 50;
 const MAX_SHELL_TOOL_COMMAND_CHARS = 80;
@@ -90,6 +119,32 @@ async function readJson(filename) {
   catch (error) { if (error?.code === 'ENOENT') return undefined; throw error; }
 }
 
+function unreadableTurnRecord(file, error) {
+  return fail(error.code, `Codex CLI ${file} record could not be read (${error.code ?? error.name}).`);
+}
+
+export async function readTurnRecord(directory, file, { required = false } = {}) {
+  let text;
+  try { text = await readFile(path.join(directory, file), 'utf8'); }
+  catch (error) {
+    if (error.code === 'ENOENT' && !required) return undefined;
+    throw unreadableTurnRecord(file, error);
+  }
+  return parseTurnRecord(text, file);
+}
+
+function parseTurnRecord(text, file) {
+  try { return JSON.parse(text); }
+  catch {
+    const error = new SyntaxError(`Codex CLI ${file} record contains invalid JSON.`);
+    // These records are atomically replaced JSON objects. An unfinished object
+    // can still be read again without deciding that the request has ended.
+    const record = text.trim();
+    if (record && (!record.startsWith('{') || record.endsWith('}'))) error.completeRecordFile = file;
+    throw error;
+  }
+}
+
 async function isRegularFile(candidate) {
   try { return (await lstat(candidate)).isFile(); }
   catch (error) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false; throw error; }
@@ -119,7 +174,7 @@ export async function writeJsonFile(directory, name, value, { retryMs = 0, mode,
       }
     }
     if (!diagnostics) {
-      const turn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
+      const turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn);
       diagnostics = await snapshotDiagnosticContext(directory, { ...turn, route: turn?.route ?? value.route }, value);
     }
     value = redactCodexSnapshot(value, diagnostics);
@@ -173,7 +228,6 @@ export function normalizeCliSpec(cli) {
   return undefined;
 }
 
-export { resolveTurnTimeoutMs } from './turn-timeout.mjs';
 
 function toNonNegInt(value, fallback = 0) {
   const num = Number(value);
@@ -281,6 +335,7 @@ export function resolveCodexHome({ route, env = process.env } = {}) {
 }
 
 const BASE_CODEX_ROUTE = Symbol('baseCodexRoute');
+const PROBED_CODEX_ACTIVE_HOME = Symbol('probedCodexActiveHome');
 const CODEX_HOMES_STATE = 'codex-homes-state.json';
 const CODEX_OWNED_THREADS = 'owned-threads.json';
 const CODEX_THREAD_HOME_LIMIT = 500;
@@ -484,6 +539,7 @@ const PROXY_ARGUMENT_PREFIX = String.raw`((?:^|[\s[("'=])(?:--proxy(?:-(?:user|p
 const OPEN_PROXY_ARGUMENT = String.raw`${PROXY_ARGUMENT_PREFIX}(?:${PROXY_LABEL_USER}[ \t]*:[ \t]*)?(["'])(?:(?!\2)[^\\\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029])*\\?(?=$)`;
 const JSON_STRING_TOKEN = String.raw`"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"`;
 const VALID_JSON_STRING = new RegExp(`^${JSON_STRING_TOKEN}$`);
+const DIAGNOSTIC_STRING_OMITTED = '[diagnostic omitted]';
 const JSON_SPACE = String.raw`[ \t\r\n]*`;
 const JSON_COLON = new RegExp(`${JSON_SPACE}:${JSON_SPACE}`, 'y');
 const JSON_NUMBER_SUFFIX = String.raw`(?:\.\d+)?(?:[eE][+-]?\d+)?`;
@@ -493,12 +549,13 @@ const VALID_JSON_SCALAR = new RegExp(String.raw`^(?:true|false|null|-?(?:0|[1-9]
 const JSON_VALUE = new RegExp(`${JSON_STRING_TOKEN}|${JSON_SCALAR}`, 'y');
 // Scan malformed strings and numbers for redaction. The grammar validates prefixes.
 const JSON_CONTAINER_STRING = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*"?`;
+const DIAGNOSTIC_STRING = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*"`;
 const JSON_CONTAINER_TOKEN = new RegExp(String.raw`${JSON_CONTAINER_STRING}|${JSON_SCALAR}|[ \t\r\n]+|[\[\]{},:]`, 'y');
 const AUTH_HEADER = String.raw`(?<![A-Za-z0-9_@:/.-])proxy-authorization[ \t]*[:=][ \t]*`;
 const BASIC_AUTH_PREFIX = /^basic(?:[ \t]+|$)/i;
 const AUTH_FOLD = new RegExp(String.raw`(?:${DIAGNOSTIC_LINE_BREAK})[ \t]+([^\r\n\u2028\u2029]*)`, 'y');
 const DIAGNOSTIC_BOUNDARY = new RegExp(
-  String.raw`${OPEN_PROXY_ARGUMENT}|(?<field>${JSON_STRING_TOKEN})${JSON_COLON.source}|(?<header>${AUTH_HEADER})|(?<![^\s:=])(?:(?<container>[\[{])|(?<quoted>${JSON_STRING_TOKEN}))`, 'gim');
+  String.raw`${OPEN_PROXY_ARGUMENT}|(?<field>${DIAGNOSTIC_STRING})${JSON_COLON.source}|(?<header>${AUTH_HEADER})|(?<![^\s:=])(?:(?<container>[\[{])|(?<quoted>${DIAGNOSTIC_STRING}))`, 'gim');
 const TEXT_PROXY_LABEL = new RegExp(
   String.raw`((?<![A-Za-z0-9_@:/.-])proxy-authorization(?:[ \t]*[:=][ \t]*|[ \t]+)|(?:(?<![A-Za-z0-9_@:/.-])proxy[ -]+(?:user(?:name)?|credentials?)|代理(?:用户(?:名)?|凭据))(?:[ \t]*[:=：][ \t]*|[ \t]+(?=["']|\[redacted\]|[\w.%+@-]+:(?!\/\/))))${PROXY_LABEL_VALUE}`, 'gi');
 
@@ -719,7 +776,11 @@ function validJsonContainer(text, start, end) {
 
 function scanJsonContainer(text, start, grammar) {
   const result = scanJsonTokens(text, start, 0, grammar);
-  if (result.complete) result.complete = validJsonContainer(text, start, result.end);
+  if (result.complete && !validJsonContainer(text, start, result.end)) {
+    result.complete = false;
+    const strings = text.slice(start, result.end).matchAll(new RegExp(JSON_CONTAINER_STRING, 'g'));
+    result.malformedString = Array.from(strings).some(([token]) => !VALID_JSON_STRING.test(token));
+  }
   return result;
 }
 
@@ -801,7 +862,8 @@ function scanAuthorizationHeader(text, start) {
 function redactAuthorizationValue(text, start, { field = false, header = false, quoteStart = start } = {}) {
   const first = text[start];
   if (first === '[' || first === '{') {
-    const { end, complete } = scanJsonContainer(text, start);
+    const { end, complete, malformedString } = scanJsonContainer(text, start);
+    if (malformedString) return { end, edits: [[start, end, JSON.stringify(DIAGNOSTIC_STRING_OMITTED)]] };
     const last = text[end] === '"' ? text.slice(end).search(/[\r\n\u2028\u2029]/) : 0;
     const cutoff = last < 0 ? text.length : end + last;
     const container = text.slice(start, cutoff);
@@ -849,7 +911,8 @@ function redactJsonStrings(text, redact, view) {
   let safe = '';
   for (let match; (match = strings.exec(text)); ) {
     const token = match[0];
-    const value = JSON.parse(token);
+    const value = decodeDiagnosticString(token);
+    if (value === undefined) return omittedDiagnostic(view);
     const valueStart = jsonFieldValueStart(text, strings.lastIndex);
     if (valueStart !== undefined && value.toLowerCase() === 'proxy-authorization') {
       const { end, edits } = redactAuthorizationValue(text, valueStart, { field: true });
@@ -861,6 +924,15 @@ function redactJsonStrings(text, redact, view) {
     }
   }
   return safe + sourceSlice(text, view, start, text.length);
+}
+
+function decodeDiagnosticString(token) {
+  try { return JSON.parse(token); }
+  catch { return undefined; }
+}
+
+function omittedDiagnostic(view) {
+  return view?.encode(DIAGNOSTIC_STRING_OMITTED) ?? DIAGNOSTIC_STRING_OMITTED;
 }
 
 function foldedAuthorizationEdit(text, start) {
@@ -895,15 +967,27 @@ function redactDiagnosticText(text, redact, options, view) {
       const edits = quotedProxyEdits(ending, match.index + match[1].length);
       replacement = { ...ending, end, quote: match[2], safe: renderDiagnosticEdits(text, view, edits, match.index, end) };
     } else if (container) {
-      const { end, complete } = scanJsonContainer(text, match.index);
+      const { end, complete, malformedString } = scanJsonContainer(text, match.index);
       if (complete) replacement = { end, safe: redactJsonStrings(text.slice(match.index, end), redact, shiftDiagnosticView(view, match.index)) };
+      else if (malformedString) replacement = { end, safe: omittedDiagnostic(view) };
     } else if (quoted) {
-      const value = JSON.parse(quoted);
+      const value = decodeDiagnosticString(quoted);
+      if (value === undefined) {
+        // Assistant text has already been decoded from its event or snapshot.
+        if (options?.decodedAssistantText) continue;
+        return omittedDiagnostic(view);
+      }
       if (value.includes('"')) {
         const safe = redactJsonToken(text, match.index, valueStart, value, redact, view);
         if (safe !== sourceSlice(text, view, match.index, valueStart)) replacement = { end: valueStart, safe };
       }
-    } else if (header || JSON.parse(field).toLowerCase() === 'proxy-authorization') {
+    } else {
+      const name = header ? 'proxy-authorization' : decodeDiagnosticString(field)?.toLowerCase();
+      if (name === undefined) {
+        if (options?.decodedAssistantText) continue;
+        return omittedDiagnostic(view);
+      }
+      if (name !== 'proxy-authorization') continue;
       const opening = header && scanAuthorizationHeader(text, valueStart);
       const value = redactAuthorizationValue(text, valueStart, {
         field: Boolean(field), header: Boolean(header), quoteStart: opening?.quoteStart,
@@ -1017,6 +1101,7 @@ function redactMessages(messages, diagnostics) {
     const safe = { ...message };
     if (tool) safe.tool = redactToolName(message.tool, diagnostics);
     if (text) safe.text = redactSnapshotText(message.text, diagnostics, {
+      decodedAssistantText: message.role === 'assistant',
       allowTruncated: message.textTruncated === true,
       allowTruncatedProxy: message.textTruncated === true,
     });
@@ -1026,10 +1111,13 @@ function redactMessages(messages, diagnostics) {
 
 function redactSnapshotError(error, diagnostics) {
   if (!error || !Object.hasOwn(error, 'message')) return error;
-  if (diagnostics.omitLegacyDiagnostics && error.code) {
-    return { ...error, message: `Legacy diagnostic omitted (${error.code}).` };
+  if (diagnostics.omitLegacyDiagnostics) {
+    const message = error.code ? `Legacy diagnostic omitted (${error.code}).` : LEGACY_DIAGNOSTIC_OMITTED;
+    return { ...error, message };
   }
-  const message = diagnostics.omitLegacyDiagnostics ? LEGACY_DIAGNOSTIC_OMITTED : redactSnapshotDiagnostic(error.message, diagnostics);
+  const checked = diagnostics.legacyErrorMessage;
+  const message = checked && checked.source === error.message
+    ? checked.safe : redactSnapshotDiagnostic(error.message, diagnostics);
   return { ...error, message };
 }
 
@@ -1070,16 +1158,16 @@ function resolveCodexHomesStatePath(codexHome, configFile, statePath) {
   return path.resolve(statePath ?? path.join(root, CODEX_HOMES_STATE));
 }
 
-export function codexLaunchEnvironment({ workspace, route, reportConfig, callerEnv, codexHomePool }, env, directory) {
+export function codexLaunchEnvironment({ workspace, route, reportConfig, callerEnv, codexHomePool, codexHome }, env, directory) {
   const launchEnv = buildCliProxyEnv(env, route, reportConfig?.callerEnv, callerEnv, reportConfig?.env);
   const windows = process.platform === 'win32';
   // Node passes the first lexically sorted spelling of a Windows environment key.
   const keys = windows ? Object.keys(launchEnv).sort() : [];
   const value = name => launchEnv[windows ? keys.find(key => key.toUpperCase() === name) : name];
-  const home = (codexHomePool && route?.codexHome) || value('CODEX_HOME');
+  const home = codexHome ?? ((codexHomePool && route?.codexHome) || value('CODEX_HOME'));
   const profile = value(windows ? 'USERPROFILE' : 'HOME') || homedir();
   const selected = typeof home === 'string' && home.trim() ? home : path.join(profile, '.codex');
-  for (const key of keys) {
+  for (const key of codexHome === undefined ? keys : Object.keys(launchEnv)) {
     if (key !== 'CODEX_HOME' && key.toUpperCase() === 'CODEX_HOME') delete launchEnv[key];
   }
   launchEnv.CODEX_HOME = path.resolve(workspace || directory || process.cwd(), selected);
@@ -1230,48 +1318,48 @@ async function hasNativeCodexThread(directory, threadId) {
   return false;
 }
 
-async function canResumeCodexThread(codexHome, threadId, threadHomes) {
+export async function canResumeCodexThread(codexHome, threadId, threadHomes) {
   if (Object.hasOwn(threadHomes ?? {}, threadId) && typeof threadHomes[threadId] === 'string'
       && codexHomeKey(threadHomes[threadId]) === codexHomeKey(codexHome)) return true;
   const owned = await readOwnedCodexThreads(ownedCodexThreadsPath(codexHome)).catch(() => []);
   return owned.includes(threadId) || hasNativeCodexThread(path.join(codexHome, 'sessions'), threadId);
 }
 
-function selectCodexHome(pool, state, { attempted = new Set(), allowCooling = false, preferredHome } = {}) {
+function evidencedWeeklyReset(record) {
+  if (validWeeklyReset(record?.weeklyResetAt, record?.exhaustedAt)) return record.weeklyResetAt;
+}
+
+function selectCodexHome(pool, state, { attempted = new Set(), allowCooling = false, readinessOnly = false, preferredHome } = {}) {
   const now = Date.now();
   const available = pool.homes.filter(({ codexHome }) => !attempted.has(codexHome));
-  const healthy = available.filter(({ codexHome }) => !(state.exhaustedHomes[codexHome]?.cooldownUntil > now));
+  const healthy = available.filter(({ codexHome }) => {
+    const exhausted = state.exhaustedHomes[codexHome];
+    return !((evidencedWeeklyReset(exhausted) ?? exhausted?.cooldownUntil) > now);
+  });
   const preferred = healthy.find(({ codexHome }) => codexHomeKey(codexHome) === codexHomeKey(preferredHome))
     ?? healthy.find(({ codexHome }) => codexHomeKey(codexHome) === codexHomeKey(state.activeHome));
   if (preferred || healthy.length || !allowCooling) return preferred ?? healthy[0];
-  return available.sort((a, b) =>
-    state.exhaustedHomes[a.codexHome].exhaustedAt - state.exhaustedHomes[b.codexHome].exhaustedAt)[0];
+  const shortCooling = available.filter(({ codexHome }) => !(evidencedWeeklyReset(state.exhaustedHomes[codexHome]) > now));
+  const candidates = readinessOnly && !shortCooling.length ? available : shortCooling;
+  const exhaustedAt = ({ codexHome }) => state.exhaustedHomes[codexHome].exhaustedAt
+    ?? state.exhaustedHomes[codexHome].cooldownUntil;
+  return candidates.sort((a, b) => exhaustedAt(a) - exhaustedAt(b))[0];
 }
 
-async function resolveCodexHomeRoute(home, baseRoute, { config = {}, env = process.env, resolveRoute = resolveCliRoute } = {}) {
-  const override = home.proxy ?? home.proxyPort;
-  const route = override === undefined ? baseRoute : await resolveRoute({
-    target: 'codex-cli',
-    client: 'codex',
-    config: { ...config, cliRoutes: { ...config.cliRoutes, 'codex-cli': override } },
-    env: Object.fromEntries(Object.entries(env).filter(([key]) => !CODEX_ROUTE_ENV.test(key))),
-    requireProxy: true,
-  });
-  return { ...route, codexHome: home.codexHome };
-}
-
-async function validateInheritedCodexProxy(route, env) {
-  if (route.mode !== 'inherit' || route.ok === false) return route;
-  const proxies = new Set(Object.entries(env).filter(([key, value]) =>
-    INHERITED_PROXY_ENV.test(key) && typeof value === 'string' && value.trim()).map(([, value]) => value.trim()));
-  for (const proxy of proxies) {
-    const checked = await checkProxyReachable(proxy);
-    if (!checked.ok) {
-      return { ...route, ok: false, code: 'proxy-unavailable', proxyReachable: false,
-        error: 'Inherited Codex CLI proxy is unreachable: ' + redactProxyCredentials(checked.error) };
-    }
+function resolveCodexHomeRoute(home, { config, env = process.env, resolveRoute, checkProxy } = {}) {
+  const override = home?.proxy ?? home?.proxyPort;
+  if (override !== undefined) {
+    config = { ...config, cliRoutes: { ...config?.cliRoutes, 'codex-cli': override } };
+    env = Object.fromEntries(Object.entries(env).filter(([key]) => !CODEX_ROUTE_ENV.test(key)));
   }
-  return route;
+  return resolveCliLaunchRoute({ target: 'codex-cli', config, env, checkProxy,
+    resolveRoute: resolveRoute && (options => resolveRoute({ ...options, codexHome: home?.codexHome })) });
+}
+
+export async function resolveCodexTurnRoute(turn, { env, checkProxy, home } = {}) {
+  const config = await cliTurnConfig(turn, env);
+  const route = await resolveCodexHomeRoute(home, { config, env, checkProxy });
+  return home ? { ...route, codexHome: home.codexHome } : route;
 }
 
 function parseTopLevelTomlString(content, key) {
@@ -1369,19 +1457,65 @@ async function runCliCommand(cliSpec, args, { cwd, env, exec = execFileAsync, ti
     return {
       code: Number.isFinite(error?.code) ? Number(error.code) : 1,
       stdout: String(error?.stdout ?? ''),
-      stderr: String(error?.stderr ?? error?.message ?? ''),
+      stderr: String(error?.stderr ?? ''),
+      fallbackError: error?.stderr == null ? String(error?.message ?? '') : undefined,
+      interrupted: !Number.isInteger(error?.code) || Boolean(error?.killed || error?.signal),
     };
   }
 }
 
-export async function resolveCodexProbeRoute({ config = {}, env = process.env, resolveRoute = resolveCliRoute } = {}) {
-  return resolveRoute({
-    target: 'codex-cli',
-    client: 'codex',
-    config,
-    env,
-    ...(config?.requireProxy === true ? { requireProxy: true } : {}),
-  });
+function codexLoginEvidence({ code, stdout, stderr, interrupted }) {
+  if (interrupted || (code !== 0 && code !== 1)) return null;
+  // Codex can print the status to stderr. Both streams can also carry diagnostics.
+  const lines = `${stdout}\n${stderr}`.split(/\r?\n/).map(line => line.trim());
+  const loggedOut = lines.some(line => /^not logged in$/i.test(line));
+  const loggedIn = lines.some(line => /^logged in(?: as \S+| using \S.*)?$/i.test(line));
+  if (loggedOut === loggedIn) return null;
+  if (loggedOut) return false;
+  return code === 0 ? true : null;
+}
+
+export function resolveCodexProbeRoute({ config, env, resolveRoute } = {}) {
+  return resolveCliLaunchRoute({ target: 'codex-cli', config, env,
+    ...(resolveRoute ? { resolveRoute: options => resolveRoute({ ...options, client: 'codex' }) } : {}) });
+}
+
+export async function statusProbeRouteGuard({ target, config, env, resolveRoute }) {
+  const filename = config?.configFile || env.FUTUREAIDE_CONFIG;
+  if (!filename) return { config, recheck: recheckCliProbeRoute };
+  const configPath = path.resolve(filename);
+  const read = () => lstat(configPath).then(() => loadConfig(configPath, config?.profile ?? undefined)).catch(() => undefined);
+  const initial = await read();
+  const withMemberOverride = disk => {
+    const override = config?.readMemberProxyOverride?.();
+    return override === undefined ? disk : { ...disk, cliRoutes: { ...disk.cliRoutes, [target]: override } };
+  };
+  const homeBinding = (snapshot, home) => {
+    const entry = resolveCodexFallbackHomes(snapshot, env, path.dirname(configPath))
+      ?.find(entry => codexHomeKey(entry.codexHome) === codexHomeKey(home.codexHome));
+    return entry && { enabled: entry.enabled !== false, proxy: entry.proxy ?? entry.proxyPort };
+  };
+  return {
+    config: initial ? withMemberOverride(initial) : {},
+    async recheck(resolve, expected, home) {
+      const current = await recheckCliProbeRoute(resolve, expected);
+      if (!current.ok) return current;
+      const disk = await read();
+      if (initial && disk && isDeepStrictEqual(
+        cliLaunchConfig(initial, undefined, target), cliLaunchConfig(disk, undefined, target),
+      ) && (!home || isDeepStrictEqual(homeBinding(initial, home), homeBinding(disk, home)))) {
+        if (!resolveRoute) return current;
+        // A custom resolver can close over a superseded binding. Check its actual
+        // result against the authorized route without invoking that resolver.
+        const authorized = withMemberOverride(disk);
+        return recheckCliProbeRoute(() => home
+          ? resolveCodexHomeRoute(home, { config: authorized, env })
+          : resolveCliLaunchRoute({ target, config: authorized, env }), current);
+      }
+      return { ...current, ok: false, code: 'proxy-unavailable', proxyReachable: false,
+        error: 'The CLI route configuration changed or could not be read during the status probe. Retry status for the current route.' };
+    },
+  };
 }
 
 function codexProbeHomePool({ route, config, workspace, env, codexHomesStatePath, allowPartial }) {
@@ -1407,13 +1541,13 @@ export async function resolveCodexPoolHome({
   if (owned) return owned.codexHome;
   if (pool.validationError) throw pool.validationError;
   if (ownedOnly) return undefined;
-  const home = state ? selectCodexHome(pool, state, { allowCooling: true }) : pool.homes[0];
+  const home = state ? selectCodexHome(pool, state, { allowCooling: true, readinessOnly: true }) : pool.homes[0];
   return home.codexHome;
 }
 
 /**
  * Probe Codex CLI readiness:
- *   1. Resolve and verify network route (manual bind or FAswitch active profile) FAIL-CLOSED.
+ *   1. Resolve and verify network route (manual proxy or explicit direct) FAIL-CLOSED.
  *   2. Discover codex.exe binary.
  *   3. Check `codex --version` and `codex login status` with clean proxy env.
  */
@@ -1424,63 +1558,70 @@ export async function probeCodexCli({
   workspace = config.workspace ?? process.cwd(),
   env = process.env,
   findCli = findCodexCli,
-  resolveRoute = resolveCliRoute,
+  resolveRoute,
   exec = execFileAsync,
   read = readFile,
   timeoutMs = PROBE_TIMEOUT_MS,
   codexHomesStatePath,
 } = {}) {
-  const baseRoute = await resolveCodexProbeRoute({ config, env, resolveRoute });
+  const guard = await statusProbeRouteGuard({ target: 'codex-cli', config, env, resolveRoute });
+  const resolveBase = () => resolveCodexProbeRoute({ config: guard.config, env, resolveRoute });
+  const baseRoute = await resolveBase();
   let pool;
   try {
-    pool = await codexProbeHomePool({ route: baseRoute, config, workspace, env, codexHomesStatePath });
+    pool = await codexProbeHomePool({ route: baseRoute, config: guard.config, workspace, env, codexHomesStatePath });
   } catch (error) {
     if (error.code !== 'codex-cli-no-enabled-home') throw error;
-    return { ok: false, code: error.code, error: error.message, cli: null, version: null };
+    return { ok: false, code: error.code, error: error.message, cli: null, version: null, authReady: null };
   }
   let spec = normalizeCliSpec(cli ?? cliPath);
   const getSpec = async () => spec ??= normalizeCliSpec(await findCli({
     explicitPath: typeof cliPath === 'string' ? cliPath : undefined, env,
   }));
-  const probeRoute = route => probeCodexRoute(route, { pool, workspace, env, getSpec, exec, read, timeoutMs });
-  if (!pool) return probeRoute(baseRoute);
+  const probeRoute = (route, resolve, binding = route, home) =>
+    probeCodexRoute(route, { pool, workspace, env, getSpec, exec, read, timeoutMs,
+      recheck: () => guard.recheck(resolve, binding, home) });
+  if (!pool) return probeRoute(baseRoute, resolveBase);
 
   const homesState = await readCodexHomesState(pool.statePath);
   const attempted = new Set();
-  let sharedRoute;
   let firstFailure;
   while (attempted.size < pool.homes.length) {
-    const home = selectCodexHome(pool, homesState, { attempted, allowCooling: true });
+    const home = selectCodexHome(pool, homesState, { attempted, allowCooling: true, readinessOnly: true });
     attempted.add(home.codexHome);
-    const usesSharedRoute = (home.proxy ?? home.proxyPort) === undefined;
-    if (usesSharedRoute) sharedRoute ??= await validateInheritedCodexProxy(baseRoute, env);
-    let route = await resolveCodexHomeRoute(home, usesSharedRoute ? sharedRoute : baseRoute, { config, env, resolveRoute });
-    if (!usesSharedRoute) route = await validateInheritedCodexProxy(route, env);
-    route[BASE_CODEX_ROUTE] = baseRoute;
-    const result = await probeRoute(route);
-    if (result.ok || result.code === 'codex-cli-not-found') return result;
+    const hasOverride = (home.proxy ?? home.proxyPort) !== undefined;
+    const resolve = hasOverride ? () => resolveCodexHomeRoute(home, { config: guard.config, env, resolveRoute }) : resolveBase;
+    const binding = hasOverride ? await resolve() : baseRoute;
+    const route = { ...binding, codexHome: home.codexHome, [BASE_CODEX_ROUTE]: baseRoute,
+      [PROBED_CODEX_ACTIVE_HOME]: homesState.activeHome };
+    const result = await probeRoute(route, resolve, binding, home);
+    if (result.ok || result.code === 'codex-cli-not-found' || (route.ok && result.route?.ok === false)) return result;
     firstFailure ??= result;
   }
   return firstFailure;
 }
 
-async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, read, timeoutMs }) {
+async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, read, timeoutMs, recheck }) {
   const launch = { route, workspace, codexHomePool: pool };
   const diagnostics = codexDiagnosticContext(launch, env);
   const diagnostic = value => redactCodexDiagnostic(value, diagnostics);
-  if (!route.ok) {
-    const error = diagnostic(route.error || 'Codex CLI proxy route is unavailable.');
+  const routeFailure = current => {
+    const error = diagnostic(current.error || 'Codex CLI proxy route is unavailable.');
     return {
       ok: false,
-      code: route.code || 'proxy-unavailable',
+      code: current.code || 'proxy-unavailable',
       error,
-      route: { ...route, error },
+      route: { ...current, error },
       cli: null,
       version: null,
+      authReady: null,
     };
-  }
+  };
+  if (!route.ok) return routeFailure(route);
 
   const spec = await getSpec();
+  const beforeVersion = await recheck();
+  if (!beforeVersion.ok) return routeFailure(beforeVersion);
   if (!spec) {
     return {
       ok: false,
@@ -1489,6 +1630,7 @@ async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, rea
       route,
       cli: null,
       version: null,
+      authReady: null,
     };
   }
 
@@ -1498,21 +1640,25 @@ async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, rea
     return {
       ok: false,
       code: 'codex-cli-probe-failed',
-      error: `codex --version failed (code ${ver.code}): ${diagnostic(ver.stderr || ver.stdout || 'no output').trim().slice(0, 400)}`,
+      error: `codex --version failed (code ${ver.code}): ${diagnostic(ver.fallbackError || ver.stderr || ver.stdout || 'no output').trim().slice(0, 400)}`,
       route,
       cli: spec.command,
       version: null,
+      authReady: null,
       codexHome: childEnv.CODEX_HOME,
     };
   }
   const version = diagnostic(ver.stdout).trim().split(/\r?\n/).find(line => line.trim())?.trim() ?? null;
 
+  const beforeAuth = await recheck();
+  if (!beforeAuth.ok) return routeFailure(beforeAuth);
   const auth = await runCliCommand(
     spec,
     ['login', 'status'],
     { env: childEnv, exec, timeoutMs },
   );
-  const authText = `${auth.stdout}\n${auth.stderr}`.trim();
+  const authReady = codexLoginEvidence(auth);
+  const authText = `${auth.stdout}\n${auth.fallbackError ?? auth.stderr}`.trim();
   if (auth.code !== 0 || /not\s+logged\s+in/i.test(authText)) {
     if (readNonEmptyEnv(childEnv, 'OPENAI_API_KEY')) {
       return {
@@ -1521,6 +1667,7 @@ async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, rea
         cli: spec.command,
         spec,
         version,
+        authReady,
         auth: { loggedIn: true, detail: 'env:OPENAI_API_KEY' },
         route,
         codexHome: childEnv.CODEX_HOME,
@@ -1534,6 +1681,7 @@ async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, rea
         cli: spec.command,
         spec,
         version,
+        authReady,
         auth: { loggedIn: true, detail: `model_provider:${customProvider.provider}` },
         route,
         codexHome: childEnv.CODEX_HOME,
@@ -1546,6 +1694,7 @@ async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, rea
       route,
       cli: spec.command,
       version,
+      authReady,
       ...(childEnv.CODEX_HOME ? { codexHome: childEnv.CODEX_HOME } : {}),
     };
   }
@@ -1556,6 +1705,7 @@ async function probeCodexRoute(route, { pool, workspace, env, getSpec, exec, rea
     cli: spec.command,
     spec,
     version,
+    authReady,
     auth: { loggedIn: true, detail: diagnostic(authText).split(/\r?\n/)[0]?.trim() ?? 'Logged in' },
     route,
     codexHome: childEnv.CODEX_HOME,
@@ -2072,7 +2222,9 @@ function clipLastStep(value) {
 }
 
 function pushMessage(state, message, diagnostics) {
-  const { text, truncated } = bounded(codexStateDiagnostic(message.text, state, diagnostics));
+  const { text, truncated } = bounded(codexStateDiagnostic(message.text, state, diagnostics, {
+    decodedAssistantText: message.role === 'assistant',
+  }));
   state.messages ??= [];
   state.messages.push({ time: new Date().toISOString(), ...message, text,
     ...(truncated ? { textTruncated: true } : {}),
@@ -2165,7 +2317,8 @@ function appendRawDiagnostic(state, value, raw) {
   if (raw.quote || raw.header) rawDiagnosticContexts.set(state, raw);
   else rawDiagnosticContexts.delete(state);
   if (!safe) return;
-  if (!state.rawQuota && CODEX_QUOTA_PATTERN.test(safe)) state.rawQuota = quotaTurnError(undefined, safe);
+  const reset = recordCodexWeeklyReset(state, undefined, value);
+  if (reset || CODEX_QUOTA_PATTERN.test(safe)) state.rawQuota ??= quotaTurnError(undefined, reset ? value : safe);
   state.rawTail = [...(state.rawTail ?? []), previewRawDiagnostic(safe)].slice(-20);
 }
 
@@ -2402,7 +2555,10 @@ export function applyCodexLine(state, line) {
       ? value.error
       : (typeof value.error?.message === 'string' ? value.error.message : (typeof value.message === 'string' ? value.message : 'Codex turn failed.'));
     if (type === 'turn.failed') state.turnFailed = true;
-    state.failureQuota ??= quotaTurnError(value.error?.code ?? value.code, message);
+    const nativeError = value.error && typeof value.error === 'object' ? value.error : value;
+    if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, nativeError, message);
+    const quotaCode = nativeError.type === 'usage_limit_reached' ? nativeError.type : value.error?.code ?? value.code;
+    state.failureQuota ??= quotaTurnError(quotaCode, message);
     if (CODEX_AUTH_FAILURE.test(value.error?.code ?? value.code) || CODEX_AUTH_FAILURE.test(message)) state.failureAuth = true;
     state.failureMessage = codexStateDiagnostic(message, state).slice(0, 1200);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
@@ -2433,6 +2589,7 @@ export function codexTurnOutcome({ state, exitCode = null, cancelled = false, st
   const pending = rawDiagnosticContexts.get(state);
   if (pending?.json) flushRawJson(state, pending);
   if (state.turnFailed || (exitCode !== 0 && !state.turnCompleted)) {
+    if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, undefined, stderrTail);
     state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail);
   }
   if (state.failureQuota && (state.turnFailed || !state.turnCompleted)) {
@@ -2492,95 +2649,80 @@ function rememberCodexThread(state, threadId, home) {
 }
 
 async function readTurnCancellation(directory) {
-  return readJson(path.join(directory, CODEX_TURN_FILES.cancel));
+  return readTurnRecord(directory, CODEX_TURN_FILES.cancel);
 }
 
-function withoutCodexRouteEnv(env, route) {
+function withoutCodexRouteEnv(env) {
   if (!env) return env;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !/^CODEX_HOME$/i.test(key)
-    && !(route.mode !== 'inherit' && /^(?:http|https|all|no)_proxy$/i.test(key))));
+    && !/^(?:http|https|all|no)_proxy$/i.test(key)));
 }
 
 async function prepareCodexSnapshot(directory, snapshot) {
-  if (snapshot.phase === 'exited' && ['codex-cli-turn-failed', 'codex-cli-exit-nonzero', 'codex-cli-no-events']
-    .includes(snapshot.error?.code)) {
+  const generic = ['codex-cli-turn-failed', 'codex-cli-exit-nonzero', 'codex-cli-no-events'].includes(snapshot.error?.code);
+  if (snapshot.phase === 'exited' && (generic || (snapshot.error?.code === 'insufficient_quota' && !snapshot.weeklyResetAt))) {
     // The worker supplies a bounded stderr tail. Classify and redact with the
     // full text so earlier quota evidence and complete URLs are available.
     const stderr = await readFile(path.join(directory, CODEX_TURN_FILES.stderr), 'utf8').catch(error => {
       if (error.code !== 'ENOENT') throw error;
       return '';
     });
-    snapshot.error = codexTurnOutcome({ state: snapshot, exitCode: snapshot.exitCode, stderrTail: stderr }).error;
+    const outcome = codexTurnOutcome({ state: snapshot, exitCode: snapshot.exitCode, stderrTail: stderr });
+    if (generic) snapshot.error = outcome.error;
     if (CODEX_AUTH_FAILURE.test(stderr)) snapshot.failureAuth = true;
   }
 }
 
 async function runCodexHomeTurn(directory, turn, runCodexTurn) {
   const pool = turn.codexHomePool;
-  const deadline = turn.timeoutMs ? Date.now() + turn.timeoutMs : Infinity;
   const attempted = new Set();
   const initial = await updateCodexHomesState(pool.statePath, state => {
-    const home = selectCodexHome(pool, state, { allowCooling: true, preferredHome: turn.route?.ok ? turn.route.codexHome : undefined });
+    // Readiness may have completed before another process selected a healthy Home.
+    const currentSelection = !Object.hasOwn(turn, 'probedActiveHome')
+      || codexHomeKey(turn.probedActiveHome) === codexHomeKey(state.activeHome);
+    const preferredHome = currentSelection && turn.route?.ok ? turn.route.codexHome : undefined;
+    const home = selectCodexHome(pool, state, { allowCooling: true, preferredHome });
+    if (!home) return undefined;
     const switched = hasCodexHomeSwitched(state, pool.defaultHome)
       || codexHomeKey(home.codexHome) !== codexHomeKey(pool.defaultHome);
     if (switched) state.hasSwitched = true;
     state.activeHome = home.codexHome;
     return { home, threadHomes: state.threadHomes };
   });
+  if (!initial) {
+    const cancelled = await readTurnCancellation(directory);
+    const now = new Date().toISOString();
+    const state = createCodexTurnState({ ...turn, message: turn.rawMessage });
+    await writeJsonFile(directory, CODEX_TURN_FILES.state, {
+      ...state, workerPid: process.pid, startedAt: turn.startedAt, phase: 'exited',
+      state: cancelled ? 'cancelled' : 'failed', endedAt: now, updatedAt: now,
+      ...(cancelled ? {} : { error: { ...quotaTurnError('insufficient_quota'), notSent: true } }),
+    }, { retryMs: 3000, diagnostics: codexDiagnosticContext(turn) });
+    return;
+  }
   let home = initial.home;
   let resume = Boolean(turn.resume && turn.threadId
     && await canResumeCodexThread(home.codexHome, turn.threadId, initial.threadHomes));
   let anyLaunched = false;
   for (;;) {
     const codexHome = home.codexHome;
-    let route = await resolveCodexHomeRoute(home, pool.baseRoute);
+    const route = { ...(pool.baseRoute ?? {}), codexHome };
     const diagnostics = codexDiagnosticContext({ ...turn, route });
     const reportConfig = turn.reportConfig && {
       ...turn.reportConfig,
-      callerEnv: withoutCodexRouteEnv(turn.reportConfig.callerEnv, route),
-      env: withoutCodexRouteEnv(turn.reportConfig.env, route),
+      callerEnv: withoutCodexRouteEnv(turn.reportConfig.callerEnv),
+      env: withoutCodexRouteEnv(turn.reportConfig.env),
     };
-    const callerEnv = withoutCodexRouteEnv(turn.callerEnv, route);
-    let cancelled = await readTurnCancellation(directory);
-    if (!cancelled && Date.now() < deadline && route.mode === 'inherit') {
-      const proxyEnv = { ...process.env };
-      for (const extra of [reportConfig?.callerEnv, callerEnv, reportConfig?.env]) {
-        for (const [key, value] of Object.entries(extra ?? {})) {
-          if (INHERITED_PROXY_ENV.test(key) && value != null) proxyEnv[key] = String(value);
-        }
-      }
-      route = await validateInheritedCodexProxy(route, proxyEnv);
-      cancelled = await readTurnCancellation(directory);
-    }
-    if (route.ok === false && !cancelled && Date.now() < deadline) {
-      attempted.add(codexHome);
-      const next = await updateCodexHomesState(pool.statePath, state => {
-        const selected = selectCodexHome(pool, state, { attempted });
-        if (selected) {
-          state.activeHome = selected.codexHome;
-          if (codexHomeKey(selected.codexHome) !== codexHomeKey(pool.defaultHome)) state.hasSwitched = true;
-        }
-        return selected;
-      });
-      if (next) {
-        home = next;
-        resume = false;
-        continue;
-      }
-    }
-    if (route.error) route = { ...route, error: redactCodexDiagnostic(route.error, diagnostics) };
+    const callerEnv = withoutCodexRouteEnv(turn.callerEnv);
     const threadId = resume ? turn.threadId : null;
     const state = createCodexTurnState({ ...turn, threadId, message: turn.rawMessage, route,
       requestedModel: turn.model, requestedEffort: turn.effort }, diagnostics);
     state.startedAt = turn.startedAt;
     state.workerPid = process.pid;
-    if (route.ok === false || cancelled || Date.now() >= deadline) {
+    if (await readTurnCancellation(directory)) {
       const now = new Date().toISOString();
       await writeJsonFile(directory, CODEX_TURN_FILES.state, {
-        ...state, phase: 'exited', state: cancelled ? 'cancelled' : 'failed', endedAt: now, updatedAt: now,
-        ...(cancelled ? {} : { error: route.ok === false
-          ? { code: route.code ?? 'proxy-unavailable', message: route.error, notSent: !anyLaunched }
-          : { code: 'turn-timeout', message: 'Codex CLI turn exceeded its timeout.' } }),
+        ...state, phase: 'exited', state: 'cancelled', endedAt: now, updatedAt: now,
       }, { retryMs: 3000, diagnostics });
       return;
     }
@@ -2606,8 +2748,7 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
     }, { retryMs: 3000 });
     await writeJsonFile(directory, CODEX_TURN_FILES.state, state, { retryMs: 3000, diagnostics });
 
-    const launchEnv = codexLaunchEnvironment({ ...turn, route, callerEnv, reportConfig }, process.env, directory);
-    const recordOwnedThread = recordOwnedCodexThreads(launchEnv.CODEX_HOME);
+    const recordOwnedThread = recordOwnedCodexThreads(codexHome);
     let nextHome;
     let deferredState;
     let cageStopped = false;
@@ -2621,9 +2762,9 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       const succeeded = terminal && snapshot.state === 'ended';
       const authFailed = terminal && snapshot.state === 'failed' && (snapshot.failureAuth
         || snapshot.error?.code === 'codex-cli-auth-required' || CODEX_AUTH_FAILURE.test(snapshot.error?.message));
-      const proxyNotSent = terminal && snapshot.state === 'failed' && snapshot.error?.code === 'proxy-unavailable'
+      const proxyNotSent = terminal && snapshot.state === 'failed' && ['proxy-unavailable', 'proxy-required', 'invalid-proxy-config'].includes(snapshot.error?.code)
         && notSent && !snapshot.sessionStarted;
-      const canRetry = (quota || authFailed || proxyNotSent) && !snapshot.toolMayHaveSideEffects && Date.now() < deadline
+      const canRetry = (quota || authFailed || proxyNotSent) && !snapshot.toolMayHaveSideEffects
         && !(await readTurnCancellation(directory));
       if (terminal && notSent && anyLaunched) {
         if (snapshot.notSent === true) snapshot.notSent = false;
@@ -2632,13 +2773,23 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       if (!newThread && !quota && !succeeded && !canRetry) return false;
       nextHome = await updateCodexHomesState(pool.statePath, state => {
         if (newThread) rememberCodexThread(state, newThread, codexHome);
-        if (succeeded && state.exhaustedHomes[codexHome]?.exhaustedAt <= attemptStarted) {
+        const previous = state.exhaustedHomes[codexHome];
+        const recordedAt = previous?.exhaustedAt ?? previous?.cooldownUntil;
+        if (succeeded && Number.isFinite(recordedAt) && recordedAt <= attemptStarted) {
           delete state.exhaustedHomes[codexHome];
         }
         if (quota) {
           const now = Date.now();
+          const received = { weeklyResetAt: snapshot.weeklyResetAt, exhaustedAt: snapshot.weeklyResetExhaustedAt };
+          const previousReset = evidencedWeeklyReset(previous) ?? 0;
+          const receivedReset = evidencedWeeklyReset(received) ?? 0;
+          const reset = Math.max(receivedReset, previousReset);
+          const evidence = receivedReset >= previousReset ? received : previous;
           state.exhaustedHomes[codexHome] = {
-            exhaustedAt: now, cooldownUntil: now + pool.cooldownMs, code: snapshot.error.code,
+            code: snapshot.error.code,
+            ...(reset > now
+              ? { exhaustedAt: evidence.exhaustedAt, cooldownUntil: reset, weeklyResetAt: reset }
+              : { exhaustedAt: now, cooldownUntil: now + pool.cooldownMs }),
           };
         }
         const next = canRetry ? selectCodexHome(pool, state, { attempted }) : undefined;
@@ -2654,8 +2805,7 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
     };
 
     await codexAttemptState.run({ directory, diagnostics, beforePublish }, () => runCodexTurn({
-      directory, launchEnv,
-      timeoutMs: Number.isFinite(deadline) ? Math.max(1, deadline - Date.now()) : 0,
+      directory, home,
       killCage: async options => {
         const result = await killProcessCage(options);
         cageStopped = result.ok === true;
@@ -2706,12 +2856,11 @@ async function startCodexTurnWithSlot({
   route: inputRoute,
   config,
   codexHomesStatePath,
-  timeout, timeoutMs, timeoutMinutes,
   managedResources,
   priority,
   writeBlockReason,
 } = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission, priority: depsPriority,
-  codexHomesStatePath: depsStatePath, resolveRoute = resolveCliRoute, checkProxy } = {}) {
+  codexHomesStatePath: depsStatePath, resolveRoute, checkProxy } = {}) {
   const spec = normalizeCliSpec(cli);
   if (!spec) throw fail('invalid-cli', 'A Codex CLI path is required.');
   if (!directory || !path.isAbsolute(directory)) throw fail('invalid-turn-dir', 'Turn directory must be an absolute path.');
@@ -2730,13 +2879,11 @@ async function startCodexTurnWithSlot({
   };
   const requestedPrompt = codexCallbackPrompt({ ...promptInput, isResume: resume });
   const resolvedCallerEnv = callerEnv ?? reportConfig?.callerEnv ?? null;
-  const route = inputRoute ?? await resolveRoute({
-    target: 'codex-cli', config, env, requireProxy: config?.requireProxy === true,
-    ...(checkProxy ? { checkProxy } : {}),
-  });
-  const baseRoute = route[BASE_CODEX_ROUTE] ?? route;
+  const { routeConfig, route: baseRoute, config: launchConfig } = await prepareCliTurnRoute({
+    target: 'codex-cli', config, inputRoute, env, resolveRoute, checkProxy });
+  const route = inputRoute?.[BASE_CODEX_ROUTE] && inputRoute.codexHome ? { ...baseRoute, codexHome: inputRoute.codexHome } : baseRoute;
   const configFile = config?.configFile || env.FUTUREAIDE_CONFIG;
-  const entries = resolveCodexFallbackHomes(config, env, configFile ? path.dirname(path.resolve(configFile)) : workspace);
+  const entries = resolveCodexFallbackHomes(launchConfig, env, configFile ? path.dirname(path.resolve(configFile)) : workspace);
   const routeFailure = failed => fail(failed.code || 'proxy-unavailable',
     failed.error || 'Codex CLI proxy route is unavailable.',
     { terminal: true, notSent: true, route: publicRouteSummary(failed) });
@@ -2751,7 +2898,7 @@ async function startCodexTurnWithSlot({
     throw routeFailure(baseRoute);
   }
   const pool = await codexHomePool(entries, { route: baseRoute, env: { ...baseWorkerEnv, ...extraEnv }, directory: workspace,
-    config: config ?? {}, statePath: codexHomesStatePath ?? depsStatePath, explicitHomes: usesExplicitCodexHomes(config, env) });
+    config: launchConfig ?? {}, statePath: codexHomesStatePath ?? depsStatePath, explicitHomes: usesExplicitCodexHomes(launchConfig, env) });
   if (baseRoute.ok === false && pool?.homes.every(home => (home.proxy ?? home.proxyPort) === undefined)) {
     throw routeFailure(baseRoute);
   }
@@ -2802,7 +2949,10 @@ async function startCodexTurnWithSlot({
     taskId: taskId ?? null,
     sessionId: sessionId ?? null,
     workspace,
-    ...(pool ? { name, codexHomePool: pool, compactSwitch } : {}),
+    name, compactSwitch,
+    ...(pool ? { codexHomePool: pool } : { preparedCodexHome: codexHome }),
+    ...(pool && Object.hasOwn(inputRoute ?? {}, PROBED_CODEX_ACTIVE_HOME)
+      ? { probedActiveHome: inputRoute[PROBED_CODEX_ACTIVE_HOME] } : {}),
     prompt: fullPrompt,
     rawMessage: message,
     threadId: threadId ?? null,
@@ -2810,11 +2960,10 @@ async function startCodexTurnWithSlot({
     model: model ?? null,
     effort: effort ?? null,
     serviceTier: resolvedServiceTier,
-    timeoutMs: resolveTurnTimeoutMs({ timeout, timeoutMs, timeoutMinutes, config }),
     reportConfig: reportConfig ?? null,
     args,
     callerEnv: resolvedCallerEnv,
-    route: route ?? null,
+    route, routeConfig,
     command: spec.command,
     prefixArgs: spec.prefixArgs,
     startedAt,
@@ -2834,7 +2983,7 @@ async function startCodexTurnWithSlot({
   let worker;
   try {
     worker = await spawnWorker(directory, {
-      env: pool ? baseWorkerEnv : buildCliProxyEnv(baseWorkerEnv, route),
+      env: pool ? baseWorkerEnv : buildCliProxyEnv(baseWorkerEnv, { ...route, codexHome: undefined }),
       route,
       config,
       managedResources,
@@ -2862,26 +3011,120 @@ async function startCodexTurnWithSlot({
   return { accepted: true, duplicate: false, workerPid };
 }
 
-async function readTerminalSnapshot(directory, turn) {
-  const terminal = await readJson(path.join(directory, CODEX_TURN_FILES.terminal));
+// Only read-side lifecycle projections enter this cache. A small projection must
+// also own its strings, without retaining a sliced string from a large JSONL file.
+const pollFiles = new Map();
+const MAX_POLL_FILES = 64;
+const MAX_POLL_FILE_BYTES = 16 * 1024;
+
+async function pollFileVersion(filename) {
+  const info = await stat(filename, { bigint: true }).catch(error => {
+    if (error.code === 'ENOENT') throw error;
+    return null; // Read without reuse if the filesystem cannot establish identity.
+  });
+  if (!info?.isFile() || !info.ino || info.mtimeNs % 1_000_000n === 0n) return null;
+  return [info.dev, info.ino, info.birthtimeNs, info.ctimeNs, info.mtimeNs, info.size].join(':');
+}
+
+async function readPollFile(filename, requestId, project) {
+  const read = async () => project(await readFile(filename, 'utf8'));
+  try {
+    let version = typeof requestId === 'string' ? await pollFileVersion(filename) : null;
+    const cached = pollFiles.get(filename);
+    if (version && cached?.version === version && cached.requestId === requestId) {
+      pollFiles.delete(filename);
+      pollFiles.set(filename, cached);
+      return structuredClone(cached.value);
+    }
+    pollFiles.delete(filename);
+    // Retry a concurrent atomic publish. If publication continues or the clock
+    // is coarse, serve an uncached read and try the identity again next poll.
+    for (let attempt = 0; version && attempt < 2; attempt++) {
+      const value = await read();
+      const after = await pollFileVersion(filename);
+      if (after === version) {
+        const entry = { requestId, value };
+        const json = JSON.stringify(entry);
+        const keyBytes = 2 * (filename.length + version.length);
+        const textBytes = Math.max(2 * json.length, Buffer.byteLength(json));
+        if (keyBytes + textBytes <= MAX_POLL_FILE_BYTES) {
+          if (pollFiles.size >= MAX_POLL_FILES) pollFiles.delete(pollFiles.keys().next().value);
+          pollFiles.set(filename, { version, ...structuredClone(entry) });
+        }
+        return value;
+      }
+      version = after;
+    }
+    return await read();
+  } catch (error) {
+    pollFiles.delete(filename);
+    throw error;
+  }
+}
+
+const POLL_STATE_FIELDS = [
+  'requestId', 'sessionId', 'threadId', 'state', 'phase', 'workerPid', 'pid',
+  'heartbeatAt', 'updatedAt', 'startedAt', 'lastEventAt', 'executionStartedAt', 'endedAt',
+  'waitingInFlight', 'lastStep', 'lastActivity', 'error', 'notSent', 'sessionStarted',
+  'model', 'requestedModel', 'actualEffort', 'requestedEffort', 'usage', 'diagnosticsRedacted',
+];
+
+function publishedLegacySnapshot(version) {
+  return Number.isInteger(version) && version >= 2 && version < DIAGNOSTICS_REDACTION_VERSION;
+}
+
+function lifecycleState(state) {
+  if (!state || typeof state !== 'object') return state;
+  const result = {};
+  for (const key of POLL_STATE_FIELDS) {
+    if (Object.hasOwn(state, key)) result[key] = state[key];
+  }
+  if (state.diagnosticsRedacted !== DIAGNOSTICS_REDACTION_VERSION) {
+    // Old snapshots may record a proxy only in a message or tool invocation.
+    // Preserve exactly the evidence the full reader uses, without retaining the messages.
+    const proxies = new Set();
+    collectDiagnosticProxies(state, proxies);
+    result.snapshotProxies = [...proxies];
+    if (!publishedLegacySnapshot(state.diagnosticsRedacted)) {
+      result.rawTail = state.rawTail;
+      result.failureMessage = state.failureMessage;
+    }
+  }
+  return result;
+}
+
+async function readLifecycleState(directory, file, { requestId } = {}) {
+  try {
+    return await readPollFile(path.join(directory, file), requestId, text => lifecycleState(parseTurnRecord(text, file)));
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    if (error instanceof SyntaxError) throw error;
+    throw unreadableTurnRecord(file, error);
+  }
+}
+
+async function readTerminalSnapshot(directory, turn, readState) {
+  const terminal = await readState(directory, CODEX_TURN_FILES.terminal, { requestId: turn?.requestId }).catch(error => {
+    if (!(error instanceof SyntaxError)) throw error;
+  });
   if (!terminal || terminal.phase !== 'exited' || !TERMINAL_STATES.includes(terminal.state)) return undefined;
   if (!turn || !Object.hasOwn(turn, 'requestId') || terminal.requestId !== turn.requestId) return undefined;
   return terminal;
 }
 
-async function readTurnState(directory, turn, { checkTerminal = false } = {}) {
+async function readTurnState(directory, turn, { checkTerminal = false, readState = readTurnRecord } = {}) {
   let state;
-  try { state = await readJson(path.join(directory, CODEX_TURN_FILES.state)); }
+  try { state = await readState(directory, CODEX_TURN_FILES.state, { requestId: turn?.requestId }); }
   catch (error) {
-    const terminal = await readTerminalSnapshot(directory, turn);
+    const terminal = await readTerminalSnapshot(directory, turn, readState);
     if (terminal) return terminal;
     throw error;
   }
   if (state && (!turn || !Object.hasOwn(turn, 'requestId') || state.requestId !== turn.requestId)) {
-    return readTerminalSnapshot(directory, turn);
+    return readTerminalSnapshot(directory, turn, readState);
   }
   if (checkTerminal && !TERMINAL_STATES.includes(state?.state)) {
-    return await readTerminalSnapshot(directory, turn) ?? state;
+    return await readTerminalSnapshot(directory, turn, readState) ?? state;
   }
   return state;
 }
@@ -2896,34 +3139,45 @@ function collectDiagnosticProxies(value, proxies) {
   }
 }
 
-async function readDiagnosticLogProxies(directory) {
-  const [stderr, stdout] = await Promise.all([CODEX_TURN_FILES.stderr, CODEX_TURN_FILES.stdout]
-    .map(name => readFile(path.join(directory, name), 'utf8').catch(() => '')));
-  const logProxies = new Set();
-  collectDiagnosticProxies(stderr, logProxies);
-  for (const line of stdout.split(/\r?\n/)) {
-    if (!line.includes('://') || !line.includes('@')) continue;
-    let event;
-    try { event = JSON.parse(line); }
-    catch { event = line; }
-    collectDiagnosticProxies(event, logProxies);
-  }
-  return logProxies;
+async function readDiagnosticLogProxies(directory, poll) {
+  const evidence = await Promise.all([CODEX_TURN_FILES.stderr, CODEX_TURN_FILES.stdout].map(async name => {
+    const filename = path.join(directory, name);
+    const project = text => {
+      const proxies = new Set();
+      if (name === CODEX_TURN_FILES.stderr) collectDiagnosticProxies(text, proxies);
+      else for (const line of text.split(/\r?\n/)) {
+        if (!line.includes('://') || !line.includes('@')) continue;
+        let event;
+        try { event = JSON.parse(line); }
+        catch { event = line; }
+        collectDiagnosticProxies(event, proxies);
+      }
+      return [...proxies];
+    };
+    if (poll) {
+      try { return await readPollFile(filename, poll.requestId, project); }
+      catch (error) { if (error?.syscall) return []; throw error; }
+    }
+    return project(await readFile(filename, 'utf8').catch(() => ''));
+  }));
+  return new Set(evidence.flat());
 }
 
-async function snapshotDiagnosticContext(directory, turn, state) {
+async function snapshotDiagnosticContext(directory, turn, state, { poll, recoveredTurn = false } = {}) {
+  // The matching snapshot is the remaining route evidence when turn.json is damaged.
+  if (recoveredTurn) turn = { ...turn, route: state.route };
   const version = state.diagnosticsRedacted;
   if (version === DIAGNOSTICS_REDACTION_VERSION) return codexDiagnosticContext(turn, null);
 
-  const published = Number.isInteger(version) && version >= 2 && version < DIAGNOSTICS_REDACTION_VERSION;
-  const logProxies = await readDiagnosticLogProxies(directory);
-  const snapshotProxies = new Set();
-  collectDiagnosticProxies(state, snapshotProxies);
+  const published = publishedLegacySnapshot(version);
+  const logProxies = await readDiagnosticLogProxies(directory, poll);
+  const snapshotProxies = poll ? state.snapshotProxies : new Set();
+  if (!poll) collectDiagnosticProxies(state, snapshotProxies);
 
   const hasTurnInheritedProxy = turnProxyEnvironments(turn ?? {}).some(env =>
     Object.entries(env ?? {}).some(([key, value]) => INHERITED_PROXY_ENV.test(key)
       && typeof value === 'string' && splitProxyUrlUserInfo(value.trim())));
-  const needsEvidence = Boolean(turn?.route?.mode && turn.route.mode !== 'inherit') && !hasTurnInheritedProxy;
+  const needsEvidence = recoveredTurn || (Boolean(turn?.route?.mode && turn.route.mode !== 'inherit') && !hasTurnInheritedProxy);
   const turnProxies = diagnosticProxies(turn ?? {}, published || needsEvidence ? undefined : process.env);
   const attributableProxies = [...turnProxies, ...logProxies];
   const diagnostics = {
@@ -2931,12 +3185,17 @@ async function snapshotDiagnosticContext(directory, turn, state) {
     redactHomes: compileHomeRedactor(codexDiagnosticHomes(turn)),
     checkLegacyCredentials: true,
   };
-  if (needsEvidence && !published) {
-    const rawSnapshotTexts = [state.error?.message, state.lastStep, state.lastActivity, state.failureMessage, ...(state.rawTail ?? [])]
+  if (needsEvidence && (!published || (recoveredTurn && !turn.route?.mode))) {
+    const errorMessage = state.error?.message;
+    const rawSnapshotTexts = [errorMessage, state.lastStep, state.lastActivity, state.failureMessage, ...(state.rawTail ?? [])]
       .filter(text => typeof text === 'string');
     const redactAttributed = compileProxyRedactor(attributableProxies);
     diagnostics.omitLegacyDiagnostics = !rawSnapshotTexts.some(text => redactAttributed(text) !== text)
-      || rawSnapshotTexts.some(text => redactLegacySnapshotText(text, diagnostics).omitted);
+      || rawSnapshotTexts.some(text => {
+        const result = redactLegacySnapshotText(text, diagnostics);
+        if (text === errorMessage) diagnostics.legacyErrorMessage = { source: text, safe: result.text };
+        return result.omitted;
+      });
   }
   return diagnostics;
 }
@@ -2961,48 +3220,88 @@ function hasUnresolvedProxyCredentials(text) {
   return false;
 }
 
-async function workerLostError(directory, message, diagnostics) {
-  const stderr = await readFile(path.join(directory, CODEX_TURN_FILES.workerStderr), 'utf8').catch(() => '');
-  const line = stderr.split(/\r?\n/).find(line => line.startsWith(CODEX_WORKER_ERROR_PREFIX));
+async function workerLostError(directory, message, diagnostics, poll) {
+  const filename = path.join(directory, CODEX_TURN_FILES.workerStderr);
+  const firstError = text => text.split(/\r?\n/).find(line => line.startsWith(CODEX_WORKER_ERROR_PREFIX)) ?? '';
+  const line = poll ? await readPollFile(filename, poll.requestId, firstError).catch(() => '')
+    : firstError(await readFile(filename, 'utf8').catch(() => ''));
   const diagnostic = line && redactCodexDiagnostic(line.slice(CODEX_WORKER_ERROR_PREFIX.length), diagnostics).slice(0, 400);
   return { code: 'codex-turn-worker-lost', message: diagnostic ? `${message} Worker error: ${diagnostic}` : message };
 }
 
-export async function readCodexTurn(directory, { isAlive = processAlive } = {}) {
-  const turn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
-  let state = await readTurnState(directory, turn);
-  const alive = !state && Number.isSafeInteger(turn?.workerPid) && isAlive(turn.workerPid);
-  if (!state && turn && !alive) state = await readTurnState(directory, turn, { checkTerminal: true });
+export async function readCodexTurn(directory, { isAlive = processAlive, expectedRequestId, view } = {}) {
+  let turn, state, alive, recordError;
+  const lifecycle = view === 'lifecycle';
+  let readState = lifecycle ? readLifecycleState : readTurnRecord;
+  let recoveredTurn = false;
+  let callbackImpossible = false;
+  try {
+    turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn);
+  } catch (error) {
+    if (!error.completeRecordFile) throw error;
+    if (typeof expectedRequestId === 'string' && expectedRequestId) {
+      turn = { requestId: expectedRequestId };
+      // Recovery needs the full snapshot's route and legacy diagnostic evidence.
+      readState = readTurnRecord;
+      state = await readTurnState(directory, turn, { readState, checkTerminal: true }).catch(stateError => {
+        if (!(stateError instanceof SyntaxError)) throw stateError;
+      });
+      recoveredTurn = Boolean(state);
+    }
+    if (!state) recordError = { code: 'codex-turn-worker-lost', message: error.message };
+  }
+  const currentRequest = !recoveredTurn && typeof expectedRequestId === 'string' && Boolean(expectedRequestId)
+    && turn?.requestId === expectedRequestId;
+  const poll = lifecycle ? { requestId: turn?.requestId ?? expectedRequestId } : undefined;
+  if (!state && !recordError) {
+    try {
+      state = await readTurnState(directory, turn, { readState });
+      alive = !state && Number.isSafeInteger(turn?.workerPid) && isAlive(turn.workerPid);
+      if (!state && turn && !alive) state = await readTurnState(directory, turn, { readState, checkTerminal: true });
+    } catch (error) {
+      const workerPid = recordedWorkerPid(turn);
+      if (!error.completeRecordFile || (workerPid !== null && isAlive(workerPid))
+          || (expectedRequestId !== undefined && expectedRequestId !== turn?.requestId)) throw error;
+      recordError = { code: 'codex-turn-worker-lost', message: error.message };
+      // A readable receipt ties this per-request state file to its exited worker.
+      callbackImpossible = currentRequest && error.completeRecordFile === CODEX_TURN_FILES.state && workerPid !== null;
+    }
+  }
+  if (turn && expectedRequestId !== undefined && turn.requestId !== expectedRequestId) {
+    throw fail('codex-turn-request-mismatch', 'The recorded Codex CLI turn belongs to a different request.');
+  }
   if (!state) {
-    if (!turn) throw fail('codex-turn-not-found', `No Codex CLI turn is recorded in ${directory}.`);
+    if (!turn && !recordError) throw fail('codex-turn-not-found', `No Codex CLI turn is recorded in ${directory}.`);
     return {
       directory,
       state: alive ? 'running' : 'failed',
-      requestId: turn.requestId ?? null,
-      sessionId: turn.sessionId ?? null,
-      threadId: turn.threadId ?? null,
+      requestId: turn?.requestId ?? expectedRequestId ?? null,
+      sessionId: turn?.sessionId ?? null,
+      threadId: turn?.threadId ?? null,
       model: null,
       actualEffort: null,
       usage: null,
-      messages: [],
-      messagesDropped: 0,
+      ...(poll ? {} : { messages: [], messagesDropped: 0 }),
       sessionStarted: false,
       ...(alive ? {} : {
-        error: await workerLostError(directory, 'The detached Codex CLI worker exited before writing state.json.',
-          codexDiagnosticContext(turn)),
+        error: recordError ?? await workerLostError(directory, 'The detached Codex CLI worker exited before writing state.json.',
+          codexDiagnosticContext(turn), poll),
       }),
-      workerPid: turn.workerPid ?? null,
+      ...(callbackImpossible ? { callbackImpossible: true } : {}),
+      workerPid: turn?.workerPid ?? null,
       codexPid: null,
       waitingInFlight: false,
       lastStep: null,
-      lastEventAt: turn.startedAt ?? null,
-      startedAt: turn.startedAt ?? null,
+      lastEventAt: turn?.startedAt ?? null,
+      startedAt: turn?.startedAt ?? null,
       ...(alive ? { executionPending: true } : {}),
       endedAt: null,
     };
   }
 
-  const marker = await readJson(path.join(directory, CODEX_TURN_FILES.cancel));
+  const marker = await readTurnCancellation(directory).catch(error => {
+    if (!(error instanceof SyntaxError)) throw error;
+  });
   const workerPid = recordedWorkerPid(turn, state);
   const codexPid = Number.isSafeInteger(state.pid) && state.pid > 0 ? state.pid : null;
   const owned = [...new Set([workerPid, codexPid].filter(pid => pid !== null))];
@@ -3013,11 +3312,19 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
   const fresh = Number.isFinite(heartbeat) && Date.now() - heartbeat <= LOST_HEARTBEAT_MS;
 
   if ((!workerAlive || !fresh) && !TERMINAL_STATES.includes(state.state)) {
-    const latest = await readTurnState(directory, turn, { checkTerminal: true });
+    const latest = await readTurnState(directory, turn, { readState, checkTerminal: true }).catch(error => {
+      if (!(error instanceof SyntaxError)) throw error;
+      if (!alivePids.length && error.completeRecordFile) {
+        recordError = { code: 'codex-turn-worker-lost', message: error.message };
+        callbackImpossible = currentRequest && workerPid !== null;
+      }
+    });
     if (TERMINAL_STATES.includes(latest?.state)) state = latest;
   }
 
-  const diagnostics = await snapshotDiagnosticContext(directory, turn, state);
+  const diagnostics = await snapshotDiagnosticContext(directory, turn, state, {
+    poll: recoveredTurn ? undefined : poll, recoveredTurn,
+  });
   let reported = state.state === undefined ? 'running' : state.state;
   let error = state.error ?? undefined;
   if (!TERMINAL_STATES.includes(reported)) {
@@ -3026,14 +3333,17 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
       error = undefined;
     } else if (alivePids.length) {
       // At least one owned process is still running.
+    } else if (recordError) {
+      reported = 'failed';
+      error = recordError;
     } else if (owned.length) {
       reported = 'failed';
       error = await workerLostError(directory,
-        'The detached Codex CLI worker exited without recording a final state, and no owned process remains.', diagnostics);
+        'The detached Codex CLI worker exited without recording a final state, and no owned process remains.', diagnostics, poll);
     } else if (!fresh) {
       reported = 'failed';
       error = await workerLostError(directory,
-        'The detached Codex CLI worker missed its heartbeat window and is treated as gone.', diagnostics);
+        'The detached Codex CLI worker missed its heartbeat window and is treated as gone.', diagnostics, poll);
     }
   }
 
@@ -3048,9 +3358,9 @@ export async function readCodexTurn(directory, { isAlive = processAlive } = {}) 
     requestedModel: state.requestedModel ?? turn?.model ?? null,
     actualEffort: state.actualEffort ?? state.requestedEffort ?? turn?.effort ?? null,
     usage: state.usage ?? null,
-    messages: redactMessages(state.messages ?? [], diagnostics),
-    messagesDropped: state.messagesDropped ?? 0,
+    ...(poll ? {} : { messages: redactMessages(state.messages ?? [], diagnostics), messagesDropped: state.messagesDropped ?? 0 }),
     ...(error ? { error: redactSnapshotError(error, diagnostics) } : {}),
+    ...(callbackImpossible && error === recordError ? { callbackImpossible: true } : {}),
     sessionStarted: state.sessionStarted === true,
     notSent: state.notSent === true || state.error?.notSent === true,
     workerPid,
@@ -3158,7 +3468,7 @@ export async function cancelCodexTurn(directory, { expectedRequestId,
   commandLines = readProcessIdentities,
   confirmMs = CANCEL_CONFIRM_MS,
 } = {}) {
-  const turn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
+  const turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn);
   if (expectedRequestId !== undefined && turn?.requestId !== expectedRequestId) {
     return { ok: false, stopped: false, note: 'The original turn request does not match.' };
   }
@@ -3303,20 +3613,19 @@ export async function runDetachedCodexTurn(directory, runSingleTurn) {
   await attachCurrentProcessToJobCage().catch(() => undefined);
   let turn;
   try {
-    turn = await readJson(path.join(directory, CODEX_TURN_FILES.turn));
+    turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn, { required: true });
     if (turn.codexHomePool) {
       turn.workerPid = process.pid;
       await writeJsonFile(directory, CODEX_TURN_FILES.turn, turn, { retryMs: 3000 });
       await runCodexHomeTurn(directory, turn, runSingleTurn);
     } else {
-      const launchEnv = codexLaunchEnvironment(turn, process.env, directory);
-      const recordOwnedThread = recordOwnedCodexThreads(launchEnv.CODEX_HOME);
+      let recordOwnedThread;
       await codexAttemptState.run({
         directory, diagnostics: codexDiagnosticContext(turn), beforePublish: async snapshot => {
-          await recordOwnedThread(snapshot);
+          await recordOwnedThread?.(snapshot);
           await prepareCodexSnapshot(directory, snapshot);
         },
-      }, () => runSingleTurn({ directory, launchEnv }));
+      }, () => runSingleTurn({ directory, onLaunch: home => { recordOwnedThread = recordOwnedCodexThreads(home); } }));
     }
     process.exit(0);
   } catch (error) {

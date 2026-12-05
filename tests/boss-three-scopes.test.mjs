@@ -76,7 +76,7 @@ test('MCP dispatch and views use the public fields and accept cached operation a
         name: args.name,
         state: 'running',
         taskKey: `tk-${args.name}`,
-        wakeCmd: 'futureaide-wait',
+        wakeCmd: 'fac-wait',
       };
     },
     async list(_extra, opts) {
@@ -85,8 +85,8 @@ test('MCP dispatch and views use the public fields and accept cached operation a
         return {
           scope: 'agent',
           agent: {
-            name: opts.name ?? '后端1',
-            role: '后端',
+            name: opts.name ?? 'sample-b1',
+            role: 'sample-role-b',
             target: 'codex-cli',
             state: 'awaiting_input',
             lifetime: 'once',
@@ -94,12 +94,12 @@ test('MCP dispatch and views use the public fields and accept cached operation a
             actualEffort: 'high',
             requestedEffort: 'high',
             effortSource: 'default',
-            agentPath: ['团队长1', '后端1'],
-            parentName: '团队长1',
+            agentPath: ['sample-c1', 'sample-b1'],
+            parentName: 'sample-c1',
             task: { text: '实现数据库迁移与索引优化' },
             questions: [{ id: 'q-1', state: 'pending', message: '迁移脚本是否需要兼容旧字段？' }],
             reports: { latest: { summary: '已完成初版建表语句', final: false, delivery: 'pull_ready' } },
-            changes: { count: 1, files: [{ path: 'src/db.mjs', operation: 'update', agentPath: ['团队长1', '后端1'] }] },
+            changes: { count: 1, files: [{ path: 'src/db.mjs', operation: 'update', agentPath: ['sample-c1', 'sample-b1'] }] },
           },
         };
       }
@@ -114,15 +114,15 @@ test('MCP dispatch and views use the public fields and accept cached operation a
               hasHierarchy: true,
               items: [
                 {
-                  name: '团队长1',
-                  role: '团队长',
+                  name: 'sample-c1',
+                  role: 'sample-role-c',
                   target: 'codex-cli',
                   state: 'running',
                   lifetime: 'once',
                   tree: {
                     nodes: [
-                      { name: '团队长1', depth: 0, status: 'running' },
-                      { name: '后端1', role: '后端', agentPath: ['团队长1', '后端1'], depth: 1, status: 'running', activity: '写 SQL', changes: [{ path: 'a.mjs' }] },
+                      { name: 'sample-c1', depth: 0, status: 'running' },
+                      { name: 'sample-b1', role: 'sample-role-b', agentPath: ['sample-c1', 'sample-b1'], depth: 1, status: 'running', activity: '写 SQL', changes: [{ path: 'a.mjs' }] },
                     ],
                   },
                 },
@@ -134,7 +134,7 @@ test('MCP dispatch and views use the public fields and accept cached operation a
               workspace: 'D:\\OtherProject',
               hasHierarchy: false,
               items: [
-                { name: '调查员1', role: '调查员', target: 'claude-cli', state: 'idle', lifetime: 'once' },
+                { name: 'sample-g1', role: 'sample-role-g', target: 'claude-cli', state: 'idle', lifetime: 'once' },
               ],
             },
           ],
@@ -144,8 +144,8 @@ test('MCP dispatch and views use the public fields and accept cached operation a
         scope: opts.scope ?? 'team',
         items: [
           {
-            name: '后端1',
-            role: '后端',
+            name: 'sample-b1',
+            role: 'sample-role-b',
             target: 'codex-cli',
             state: 'running',
             lifetime: 'once',
@@ -154,8 +154,8 @@ test('MCP dispatch and views use the public fields and accept cached operation a
             actualEffort: 'high',
           },
           {
-            name: '前端1',
-            role: '前端',
+            name: 'sample-a1',
+            role: 'sample-role-a',
             target: 'claude-cli',
             state: 'running',
             lifetime: 'once',
@@ -169,13 +169,13 @@ test('MCP dispatch and views use the public fields and accept cached operation a
         reason: 'event',
         timedOut: false,
         nextCursor: 'cur-1',
-        items: [{ name: '后端1', role: '后端', state: 'awaiting_input', lifetime: 'once' }],
+        items: [{ name: 'sample-b1', role: 'sample-role-b', state: 'awaiting_input', lifetime: 'once' }],
         notListed: [],
         events: [
           {
             id: 'ev-1',
-            taskKey: 'tk-后端1',
-            name: '后端1',
+            taskKey: 'tk-sample-b1',
+            name: 'sample-b1',
             type: 'question',
             message: '接口超时定 5s 还是 10s？',
           },
@@ -184,13 +184,13 @@ test('MCP dispatch and views use the public fields and accept cached operation a
     },
     async postBoard(payload) {
       calls.push({ op: 'postBoard', payload });
-      return { posted: true, seq: 1, mentions: ['团队长1/后端2'], woken: ['后端2'] };
+      return { posted: true, seq: 1, mentions: ['sample-c1/sample-b2'], woken: ['sample-b2'] };
     },
     async readBoard(payload) {
       calls.push({ op: 'readBoard', payload });
       return {
         messages: [
-          { seq: 1, author: 'Boss', text: '@团队长1/后端2 请确认分页上限', authorAgentId: 'internal-author', mentions: ['团队长1/后端2'] },
+          { seq: 1, author: 'Boss', text: '@sample-c1/sample-b2 请确认分页上限', authorAgentId: 'internal-author', mentions: ['sample-c1/sample-b2'] },
         ],
       };
     },
@@ -215,28 +215,28 @@ test('MCP dispatch and views use the public fields and accept cached operation a
   assert.equal(JSON.parse(badCreate.content[0].text).error.code, 'invalid-arguments');
 
   const badRun = await mcp.client.callTool({
-    name: 'futureaide_run',
+    name: 'fac_run',
     arguments: { message: '干活' },
   });
   assert.equal(badRun.isError, true);
   assert.equal(JSON.parse(badRun.content[0].text).error.code, 'invalid-arguments');
-  const reservation = await mcp.client.callTool({ name: 'futureaide_run', arguments: { name: 'reserved' } });
+  const reservation = await mcp.client.callTool({ name: 'fac_run', arguments: { name: 'reserved' } });
   assert.equal(JSON.parse(reservation.content[0].text).error.code, 'invalid-arguments');
   assert.deepEqual(calls, []);
 
   const c1 = await mcp.client.callTool({
     name: 'futureaide_create_agent',
-    arguments: { name: '后端1', lifetime: 'once', target: 'codex-cli', worktree: true, proxy: 7890 },
+    arguments: { name: 'sample-b1', lifetime: 'once', target: 'codex-cli', worktree: true, proxy: 7890 },
   });
   assert.notEqual(c1.isError, true);
   const c1Body = JSON.parse(c1.content[0].text);
-  assert.equal(c1Body.name, '后端1');
+  assert.equal(c1Body.name, 'sample-b1');
   assert.equal(c1Body.actualEffort, 'high');
   for (const noisy of ['requestedEffort', 'effortSource', 'selectedEffort', 'actualEffortSource', 'effortAdjustment', 'modelLocked']) {
     assert.equal(noisy in c1Body, false, `${noisy} must be stripped from default compact view`);
   }
   assert.deepEqual(calls[0].args, {
-    name: '后端1',
+    name: 'sample-b1',
     lifetime: 'once',
     target: 'codex-cli',
     worktree: true,
@@ -245,21 +245,21 @@ test('MCP dispatch and views use the public fields and accept cached operation a
   });
 
   const r2 = await mcp.client.callTool({
-    name: 'futureaide_run',
-    arguments: { name: '后端2', message: '补齐迁移测试', worktree: false, client: 'codex-cli', timeout_minutes: 75, proxy: 'faswitch' },
+    name: 'fac_run',
+    arguments: { name: 'sample-b2', message: '补齐迁移测试', worktree: false, client: 'codex-cli', timeout_minutes: 75, proxy: 'direct' },
   });
   assert.notEqual(r2.isError, true);
   const r2Body = JSON.parse(r2.content[0].text);
-  assert.deepEqual(r2Body, { name: '后端2', taskKey: 'tk-后端2', wakeCmd: 'futureaide-wait' });
+  assert.deepEqual(r2Body, { name: 'sample-b2', taskKey: 'tk-sample-b2', wakeCmd: 'fac-wait' });
   assert.equal(calls[1].args.worktree, false);
   assert.equal(calls[1].args.workspaceMode, 'inherit');
-  assert.equal(calls[1].args.proxy, 'faswitch');
+  assert.equal(calls[1].args.proxy, 'direct');
   assert.equal(calls[1].args.target, 'codex-cli');
-  assert.equal(calls[1].args.timeoutMinutes, 75);
+  assert.equal(calls[1].args.timeoutMinutes, undefined);
 
   const retiredFilter = await mcp.client.callTool({
     name: 'futureaide_list_agents',
-    arguments: { scope: 'team', role: '后端' },
+    arguments: { scope: 'team', role: 'sample-role-b' },
   });
   assert.equal(retiredFilter.isError, true);
   assert.equal(JSON.parse(retiredFilter.content[0].text).error.code, 'invalid-arguments');
@@ -268,20 +268,20 @@ test('MCP dispatch and views use the public fields and accept cached operation a
     arguments: { scope: 'team' },
   })).content[0].text);
   assert.equal(roster.scope, 'team');
-  assert.deepEqual(roster.items.map(item => item.name), ['后端1', '前端1']);
+  assert.deepEqual(roster.items.map(item => item.name), ['sample-b1', 'sample-a1']);
   assert.equal('requestedEffort' in roster.items[0], false);
   assert.doesNotMatch(JSON.stringify(roster), /"role":/);
-  const currentRoster = JSON.parse((await mcp.client.callTool({ name: 'futureaide_list', arguments: {} })).content[0].text);
-  assert.deepEqual(currentRoster.items.map(item => item.name), ['后端1', '前端1']);
+  const currentRoster = JSON.parse((await mcp.client.callTool({ name: 'fac_list', arguments: {} })).content[0].text);
+  assert.deepEqual(currentRoster.items.map(item => item.name), ['sample-b1', 'sample-a1']);
   assert.doesNotMatch(JSON.stringify(currentRoster), /"role":/);
 
   const agentDetail = JSON.parse((await mcp.client.callTool({
     name: 'futureaide_list_agents',
-    arguments: { scope: 'agent', name: '团队长1/后端1' },
+    arguments: { scope: 'agent', name: 'sample-c1/sample-b1' },
   })).content[0].text);
   assert.equal(agentDetail.scope, 'agent');
-  assert.equal(agentDetail.agent.path, '团队长1/后端1');
-  assert.equal(agentDetail.agent.parent, '团队长1');
+  assert.equal(agentDetail.agent.path, 'sample-c1/sample-b1');
+  assert.equal(agentDetail.agent.parent, 'sample-c1');
   assert.equal(agentDetail.agent.questions[0].message, '迁移脚本是否需要兼容旧字段？');
   assert.equal(agentDetail.agent.changes.files[0].path, 'src/db.mjs');
   assert.doesNotMatch(JSON.stringify(agentDetail), /"role":/);
@@ -295,32 +295,32 @@ test('MCP dispatch and views use the public fields and accept cached operation a
   assert.equal(allOverview.teams[0].source, 'antigravity');
   assert.equal(allOverview.teams[0].hasHierarchy, true);
   assert.deepEqual(allOverview.teams[0].items[0].team, [
-    { path: '后端1', state: 'running', activity: '写 SQL', files: 1 },
+    { path: 'sample-b1', state: 'running', activity: '写 SQL', files: 1 },
   ]);
   assert.equal(allOverview.teams[1].hasHierarchy, false);
 
   const waitRes = JSON.parse((await mcp.client.callTool({
-    name: 'futureaide_wait',
-    arguments: { name: '后端1', barrier: 'all' },
+    name: 'fac_wait',
+    arguments: { name: 'sample-b1', barrier: 'all' },
   })).content[0].text);
   const { names, barrier, timeoutSeconds } = calls.find(c => c.op === 'wait').opts;
-  assert.deepEqual([names, barrier, timeoutSeconds], [['后端1'], 'all', 45]);
+  assert.deepEqual([names, barrier, timeoutSeconds], [['sample-b1'], 'all', 45]);
   assert.equal(waitRes.events[0].message, '接口超时定 5s 还是 10s？');
   assert.equal(waitRes.events[0].id, undefined);
-  assert.equal(waitRes.events[0].taskKey, 'tk-后端1');
+  assert.equal(waitRes.events[0].taskKey, 'tk-sample-b1');
 
   // 5) 团队会议室黑板 post / read
   const posted = JSON.parse((await mcp.client.callTool({
     name: 'futureaide_board_post',
-    arguments: { message: '@团队长1/后端2 请确认分页上限' },
+    arguments: { message: '@sample-c1/sample-b2 请确认分页上限' },
   })).content[0].text);
   assert.equal(posted.posted, true);
 
   const boardRead = JSON.parse((await mcp.client.callTool({
-    name: 'futureaide_board',
+    name: 'fac_board',
     arguments: { limit: 15, after_seq: 0 },
   })).content[0].text);
-  assert.equal(boardRead.messages[0].text, '@团队长1/后端2 请确认分页上限');
+  assert.equal(boardRead.messages[0].text, '@sample-c1/sample-b2 请确认分页上限');
   assert.equal(boardRead.messages[0].authorAgentId, undefined);
   assert.deepEqual(calls.find(c => c.op === 'readBoard').payload, { limit: 15, afterSeq: 0 });
 
@@ -332,7 +332,7 @@ test('MCP dispatch and views use the public fields and accept cached operation a
   assert.deepEqual(proxyStatus, { ok: true, action: 'status', target: 'all' });
 
   const proxyBind = JSON.parse((await mcp.client.callTool({
-    name: 'futureaide_team',
+    name: 'fac_team',
     arguments: { action: 'proxy', target: 'codex-cli', proxy: 17913 },
   })).content[0].text);
   assert.deepEqual(proxyBind, { ok: true, action: 'bind', target: 'codex-cli', proxy: 17913 });
@@ -380,12 +380,12 @@ test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes the same tools fo
         try {
           const { tools } = await mcp.client.listTools();
           const names = tools.map(item => item.name);
-          assert.deepEqual(names, ['ask_parent', 'report_parent', 'feedback', 'futureaide_run', 'futureaide_wait',
-            'futureaide_answer', 'futureaide_list', 'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect']);
-          const denied = await mcp.client.callTool({ name: 'futureaide_team', arguments: { action: 'strays' } });
+          assert.deepEqual(names, ['ask_parent', 'report_parent', 'feedback', 'fac_run', 'fac_wait',
+            'fac_answer', 'fac_list', 'fac_board', 'fac_team', 'fac_status', 'fac_inspect']);
+          const denied = await mcp.client.callTool({ name: 'fac_team', arguments: { action: 'strays' } });
           assert.equal(JSON.parse(denied.content[0].text).error.code, 'permission-denied');
           const ran = await mcp.client.callTool({
-            name: 'futureaide_run', arguments: { name: 'worker', message: '处理子任务' },
+            name: 'fac_run', arguments: { name: 'worker', message: '处理子任务' },
           });
           assert.notEqual(ran.isError, true, ran.content[0].text);
           assert.deepEqual(capturedCaller, {
@@ -405,8 +405,8 @@ test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes the same tools fo
 
 test('tool-view strips 6 noisy effort fields and formats flat all-scope items by caller', () => {
   const noisyEntry = {
-    name: '后端1',
-    role: '后端',
+    name: 'sample-b1',
+    role: 'sample-role-b',
     target: 'codex-cli',
     state: 'running',
     lifetime: 'once',
@@ -421,12 +421,12 @@ test('tool-view strips 6 noisy effort fields and formats flat all-scope items by
     ownerId: 'owner-1',
     source: 'antigravity',
     workspace: 'D:\\RepoA',
-    agentPath: ['团队长1', '后端1'],
+    agentPath: ['sample-c1', 'sample-b1'],
   };
 
   const single = compactAgent(noisyEntry);
   assert.equal('role' in single, false);
-  assert.equal(single.path, '团队长1/后端1');
+  assert.equal(single.path, 'sample-c1/sample-b1');
   assert.equal(single.actualEffort, 'high');
   for (const field of ['requestedEffort', 'effortSource', 'selectedEffort', 'actualEffortSource', 'effortAdjustment', 'modelLocked']) {
     assert.equal(field in single, false);
@@ -442,7 +442,7 @@ test('tool-view strips 6 noisy effort fields and formats flat all-scope items by
   const waited = compactWait({
     items: [],
     notListed: [],
-    events: [{ id: 'e1', type: 'final', name: '后端1', body: { text: '全部接口已联调通过' } }],
+    events: [{ id: 'e1', type: 'final', name: 'sample-b1', body: { text: '全部接口已联调通过' } }],
   });
   assert.equal(waited.events[0].message, '全部接口已联调通过');
 });
@@ -462,11 +462,11 @@ test('antigravity-caller-bootstrap dynamically refreshes tools/list and falls ba
     antigravityCallerTokenFile: tokenFile,
     resolveCaller: async () => { throw Object.assign(new Error('not claude'), { code: 'caller-unresolved' }); },
     management: ({ server }) => {
-      server.registerTool('futureaide_status', { description: 'Status v1', inputSchema: {} }, async () => ({
+      server.registerTool('fac_status', { description: 'Status v1', inputSchema: {} }, async () => ({
         content: [{ type: 'text', text: '{"ok":true}' }],
       }));
       if (exposeNewTools) {
-        server.registerTool('futureaide_board_post', { description: 'Post to team board', inputSchema: {} }, async () => ({
+        server.registerTool('fac_board', { description: 'Post to team board', inputSchema: {} }, async () => ({
           content: [{ type: 'text', text: '{"posted":true}' }],
         }));
       }
@@ -496,16 +496,16 @@ test('antigravity-caller-bootstrap dynamically refreshes tools/list and falls ba
 
   // 初始只有 1 个工具
   const firstList = await client.listTools();
-  assert.deepEqual(firstList.tools.map(x => x.name), ['futureaide_status']);
+  assert.deepEqual(firstList.tools.map(x => x.name), ['fac_status']);
 
   // 远端升级暴露新工具后，无需重启 bridge，再次 listTools 动态拿到新 schema
   exposeNewTools = true;
   const secondList = await client.listTools();
-  assert.deepEqual(secondList.tools.map(x => x.name), ['futureaide_status', 'futureaide_board_post']);
+  assert.deepEqual(secondList.tools.map(x => x.name), ['fac_status', 'fac_board']);
 
   // 远端瞬时不可达时，回退上次成功缓存的 2 个工具而非空列表
   forceOffline = true;
   const fallbackList = await client.listTools();
-  assert.deepEqual(fallbackList.tools.map(x => x.name), ['futureaide_status', 'futureaide_board_post']);
+  assert.deepEqual(fallbackList.tools.map(x => x.name), ['fac_status', 'fac_board']);
 });
 

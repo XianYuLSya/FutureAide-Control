@@ -13,8 +13,6 @@ import {
 } from './report-delivery.mjs';
 import { taskFailureError } from './control-errors.mjs';
 import { isWakeConversationId } from './tool-contract.mjs';
-import { resolveTurnTimeoutMs } from './turn-timeout.mjs';
-import { CALLBACK_EXIT_GRACE_MS } from './worker-exit-grace.mjs';
 import { activeManagedRequestId, submissionRef, captureNativeQuestionHistory, taskKeyWaitRound } from './roster-store.mjs';
 
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -44,40 +42,6 @@ function storedTaskFailure(mapping, supplement, record) {
 
 function armDeadline(notify, deadline) {
   if (Number.isFinite(deadline)) return setTimeout(notify, Math.min(MAX_TIMER_MS, Math.max(0, deadline - Date.now())));
-}
-
-export function cliWaitDeadline(entries, startedAt, config, store) {
-  let deadline = startedAt;
-  for (const entry of entries) {
-    const { record = entry, queued, supplementId, current } = entry ?? {};
-    const headless = record && isHeadlessCli(targetOf(record));
-    if (headless && queued) return Infinity;
-    if (!record?.task || terminalRound(record)) continue;
-    const task = record.task;
-    const dispatch = headless && supplementId
-      ? task.dispatches?.find(item => item.requestId === supplementId)
-      : task.dispatches?.findLast(item => !item.reminder && item.kind !== 'reminder');
-    // Store notifications supply the deadline when this request is admitted.
-    if (headless) {
-      if (!dispatch) return Infinity;
-      if (!dispatch.admittedAt && (dispatch.admissionAttemptAt
-          || (dispatch.accepted !== true && ['queued', 'retrying', 'sending', 'unknown'].includes(dispatch.state)))) return Infinity;
-    }
-    // A round can also wait between workers, before the next supplement has a dispatch.
-    if (headless && current && !supplementId && dispatch.state === 'completed'
-        && store?.supplements(record.agentId).some(row => row.task === task.taskId
-          && row.requestId !== dispatch.requestId && ['queued', 'sending'].includes(row.status))) return Infinity;
-    const timeout = resolveTurnTimeoutMs({
-      timeoutMs: dispatch?.timeoutMs ?? (dispatch?.timeoutMinutes === undefined ? task.turnTimeoutMs ?? record.turnTimeoutMs : undefined),
-      timeoutMinutes: dispatch?.timeoutMinutes ?? task.turnTimeoutMinutes ?? record.turnTimeoutMinutes,
-      config: config?.behavior ?? config,
-    });
-    if (timeout === 0) return Infinity;
-    const dispatchedAt = Date.parse(dispatch?.admittedAt ?? dispatch?.startedAt ?? task.startedAt);
-    const turnStart = Number.isFinite(dispatchedAt) ? (headless ? dispatchedAt : Math.max(startedAt, dispatchedAt)) : startedAt;
-    deadline = Math.max(deadline, turnStart + timeout + CALLBACK_EXIT_GRACE_MS + 1000);
-  }
-  return deadline;
 }
 
 const chainIdentity = (owner, root, byKey, selection) =>
@@ -121,6 +85,32 @@ const waitRoundKey = (agentId, taskId) => JSON.stringify([agentId, taskId]);
 export function retainedWaitMember(store, mapping, record) {
   return record ?? mapping.baseline?.reportArchive?.member ?? mapping.baseline?.mergedOnce?.stub
     ?? store.agentStub(mapping.agentId);
+}
+
+function reclaimedOnce(store, mapping, submissionId) {
+  const member = mapping?.baseline?.reportArchive?.member;
+  return Boolean(submissionId && mapping?.receipt?.finalSubmissionId === submissionId && !mapping.baseline?.mergedOnce
+    && member?.lifetime === 'once' && member.ownerId === mapping.ownerId && member.agentId === mapping.agentId
+    && !store.get(mapping.agentId));
+}
+
+export function recheckRawWaitReclamation(store, events) {
+  const readOnly = { readOnly: true };
+  const originals = [];
+  for (const event of events ?? []) {
+    if (!['final', 'delivered'].includes(event.type) || event.delivery !== 'delivered' || !event.submissionId) continue;
+    const mapping = store.resolveTaskKeyAnyOwner(event.taskKey, readOnly);
+    const taskId = mapping?.taskId ?? taskKeyWaitRound(mapping, true);
+    if (taskId) originals.push({ event, mapping, taskId, submissionId: event.submissionId });
+  }
+  return () => {
+    for (const { event, mapping, taskId, submissionId } of originals) {
+      const current = store.resolveTaskKey(mapping.ownerId, mapping.taskKey, readOnly);
+      if (current?.agentId === mapping.agentId && current.taskId === taskId && current.requestId === mapping.requestId
+          && reclaimedOnce(store, current, submissionId)) event.reclaimed = true;
+      else delete event.reclaimed;
+    }
+  };
 }
 
 export function readsWaitReceipt(store, owner, mapping, member, canClaim, {
@@ -215,8 +205,10 @@ export function createScopedWait({
     || readsMemberNotices(store, owner, record, taskId);
   const ownsDelivery = (owner, record, taskId, legacy = false) => ownsRound(record, owner.ownerId, taskId)
     && readsMemberNotices(store, owner, record, taskId, legacy && !owner.callerAgentId);
-  const ownsFailure = (owner, record, taskId) => Boolean(record?.task?.taskId === taskId
+  const ownsFailure = (owner, record, taskId) => Boolean(taskId && record?.task?.taskId === taskId
     && record.ownerId === owner.ownerId && readsMember(owner, record, taskId));
+  const ownsTerminalFailure = (owner, record, taskId) => ownsFailure(owner, record, taskId)
+    && (!record.closed || record.state === 'cleanup_failed') && terminalRound(record) === 'failed';
   const archivedMember = mapping => mapping?.baseline?.reportArchive?.member
     ?? mapping?.baseline?.mergedOnce?.stub ?? (mapping && store.agentStub(mapping.agentId));
   const waitOwner = (owner, extra) => {
@@ -275,14 +267,36 @@ export function createScopedWait({
     return { ownerId: owner.ownerId, agentId: owner.callerAgentId,
       taskId: caller.callerTaskId, requestId: caller.callerRequestId };
   };
-  function prepareFinal(event, message, configFile = config?.configFile) {
+  function prepareFinal(event, message, binding, configFile = config?.configFile) {
     if (typeof message !== 'string') return;
     event.submissionRef = submissionRef(event.submissionId);
+    delete event.truncated;
     if (reportCharacters(message) <= INLINE_REPORT_CHARACTERS) {
       event.message = message;
     } else {
-      event.reportFile = publishReport(configFile, { ...event, message });
+      delete event.message;
+      event.reportFile = publishReport(configFile, { ownerId: binding.owner, agentId: binding.id, taskId: binding.task,
+        submissionId: event.submissionId, message });
     }
+  }
+  const unavailable = () => Object.assign(new Error('The original member or task is unavailable in this scope.'), {
+    code: 'task-receipt-unavailable',
+  });
+  function prepareBoundFinal(event, message, binding, owner, {
+    canSee, canClaim, rootOwner, input, allowLegacyOwnerReceipt,
+  }, configFile) {
+    const mapping = store.resolveTaskKey(binding.owner, binding.key, { readOnly: true });
+    if (!mapping || mapping.agentId !== binding.id || mapping.requestId !== binding.request
+        || taskKeyWaitRound(mapping, input) !== binding.task) throw unavailable();
+    const member = retainedWaitMember(store, mapping, store.get(binding.id));
+    if (mapping.receipt?.finalSubmissionId === event.submissionId) {
+      if (!readsWaitReceipt(store, owner, mapping, member, canClaim, { allowLegacyOwnerReceipt })) throw unavailable();
+    } else {
+      const visible = member ?? store.archivedReportMembers(rootOwner).find(record => record.agentId === binding.id);
+      if (event.type === 'delivered'
+          || (!canSee(visible) && (visible || owner.callerAgentId || mapping.ownerId !== owner.ownerId))) throw unavailable();
+    }
+    prepareFinal(event, message, binding, configFile);
   }
   const withoutHiddenQuestions = (record, hidden) => hidden.size && record.observation?.questions
     ? { ...record, observation: { ...record.observation,
@@ -326,7 +340,7 @@ export function createScopedWait({
     if (cliPullOwner(owner, pullOwnerId)) {
       return acknowledgePulledDeliveries(owner, deliveries, batch, pullOwnerId, rounds, options);
     }
-    if (pullOwnerId === undefined && (isPullOwner(owner) || options?.prepare)) {
+    if (pullOwnerId === undefined && (isPullOwner(owner) || options?.prepare || options?.failures?.length)) {
       return acknowledgePulledDeliveries(owner, deliveries, batch, undefined, rounds, options);
     }
     if (pullOwnerId === undefined && options?.retainedReceipts?.length) {
@@ -365,9 +379,6 @@ export function createScopedWait({
     const startedAt = Date.now();
     const compact = currentContract && !raw;
     let implicit = currentContract && names === undefined && taskKeys === undefined;
-    const unavailable = () => Object.assign(new Error('The original member or task is unavailable in this scope.'), {
-      code: 'task-receipt-unavailable',
-    });
     const invalidCursor = () => Object.assign(new Error('The wait cursor does not match this owner and task selection.'), {
       code: 'invalid-cursor',
     });
@@ -451,8 +462,8 @@ export function createScopedWait({
       return { id: record.agentId, task: record.task.taskId,
         key: store.taskChainKey(record.agentId, record.task.taskId), owner: record.ownerId };
     };
+    // Worker activity limits settle the task. Only the caller sets a wait deadline.
     const deadline = timeoutSeconds === undefined ? Infinity : startedAt + timeoutSeconds * 1000;
-    const useTurnDeadline = allowExtendedTimeout && timeoutSeconds === undefined;
     const signal = extra?.signal;
     let timer, wake;
     let pending = new Promise(resolve => { wake = resolve; });
@@ -504,6 +515,10 @@ export function createScopedWait({
           const isCurrent = Boolean(current?.task && current.task.taskId === binding.task);
           const reader = !currentContract || !isCurrent || readsMember(owner, current, binding.task);
           const failureRound = ownsFailure(owner, current, binding.task);
+          const deliveryMapping = { agentId: binding.id, taskId: binding.task, taskKey: binding.key,
+            requestId: binding.request, input };
+          const claimedFailure = id => ownsTerminalFailure(owner, live, binding.task)
+            ? { failure: { ...deliveryMapping, eventId: id } } : {};
           if (!reader && !(failureRound && (storedFailure || terminalRound(current) === 'failed'))) {
             if (current.closed || terminalRound(current) || storedFailure) settled++;
             continue;
@@ -511,9 +526,11 @@ export function createScopedWait({
           if (storedFailure && !(implicit && isCurrent && terminalRound(current) === 'failed')) {
             settled++;
             blockers = true;
-            if (!positions[index]?.terminal) candidates.push({ index, terminal: true,
-              event: { id: binding.key + ':failed', taskKey: binding.key,
+            if (!positions[index]?.terminal) {
+              const id = binding.key + ':failed';
+              candidates.push({ index, terminal: true, ...claimedFailure(id), event: { id, taskKey: binding.key,
                 name: mapping?.baseline?.failureName ?? current?.name, type: 'failed', ...failureFields(current, storedFailure) } });
+            }
             continue;
           }
           const task = isCurrent ? current.task : binding.task ? store.historyTask(binding.id, binding.task) : null;
@@ -527,9 +544,11 @@ export function createScopedWait({
               const stored = store.storedReportBody(mapping.ownerId, binding.key, envelope.finalSubmissionId, { readOnly: true });
               candidates.push({ index, terminal: true,
                 retainedReceipt: !current && owner.callerAgentId ? mapping : undefined,
-                ...(compact ? { finalText: stored?.body } : {}), event: {
+                ...(currentContract ? { finalText: stored?.body } : {}), event: {
                 id: envelope.finalSubmissionId, name: current?.name, type: 'delivered', final: true, taskKey: binding.key,
                 submissionId: envelope.finalSubmissionId, createdAt: envelope.deliveredAt,
+                ...(currentContract ? { delivery: 'delivered', ...(reclaimedOnce(store, mapping, envelope.finalSubmissionId) ? { reclaimed: true } : {}),
+                  ...(envelope.release ? { tree: envelope.release } : {}) } : {}),
                 ...(!compact && typeof stored?.body === 'string' ? {
                   message: compactText(stored.body, 4000),
                   ...(stored.body.length > 4000 ? { truncated: true } : {}),
@@ -539,7 +558,7 @@ export function createScopedWait({
               continue;
             }
             if (!binding.task && current) {
-              inFlight.push({ record: current, queued: true, supplementId: mapping?.requestId });
+              if (mcpWait) inFlight.push({ record: current, queued: true, supplementId: mapping?.requestId });
               items.push({ name: current.name, state: 'queued', task: null });
               continue;
             }
@@ -547,8 +566,6 @@ export function createScopedWait({
           }
           const record = isCurrent ? current : { ...current, task, state: task.state, observation: undefined, error: undefined };
           const pullRound = ownsDelivery(owner, current, binding.task, !currentContract);
-          const deliveryMapping = { agentId: binding.id, taskId: binding.task, taskKey: binding.key,
-            requestId: binding.request, input };
           if (pullRound) {
             rounds.push(deliveryMapping);
             if (!hasInputBoundary(position, mapping?.baseline)) heldRounds.push(deliveryMapping);
@@ -572,7 +589,7 @@ export function createScopedWait({
             settled++;
             continue;
           }
-          if (!state) inFlight.push({ record, current: isCurrent,
+          if (mcpWait && !state) inFlight.push({ record,
             supplementId: supplement?.requestId ?? (dispatch?.kind === 'supplement' ? dispatch.requestId : undefined) });
           const { answered } = answerProjection(task);
           const dispatchRequestId = activeManagedRequestId(task);
@@ -676,8 +693,8 @@ export function createScopedWait({
               ...(type === 'failed' ? failureFields(record, dispatchFailure) : !includeReport && (reason || lastActivity) ? { reason: {
                 ...(typeof reason === 'string' ? { message: reason } : reason), ...(lastActivity ? { lastActivity } : {}),
               } } : {}),
-            }, ...(includeReport && compact ? { finalText: reportText } : {}),
-            ...(state === 'failed' && isCurrent && failureRound && terminalRound(record) === 'failed' ? { failure: { ...deliveryMapping, eventId: id } } : {}),
+            }, ...(includeReport && currentContract ? { finalText: reportText } : {}),
+            ...(state === 'failed' ? claimedFailure(id) : {}),
             ...(includeReport && pullRound && (final?.delivery ?? projectedFinal?.delivery)?.state !== 'blocked'
               && (!final || final.ownerId === owner.ownerId) ? { delivery: { mapping: deliveryMapping,
               submissionId, eventId: id, kind: 'report', final: true, taskReport: !final } } : {}) });
@@ -697,11 +714,10 @@ export function createScopedWait({
           });
           throw Object.assign(new Error('Run wakeCmd in the background to continue waiting.'), {
             code: 'wait-use-cli',
-            wakeCmd: `futureaide-wait -c ${owner.ownerId} --barrier ${barrier} --after ${continuation}`,
+            wakeCmd: `fac-wait -c ${owner.ownerId} --barrier ${barrier} --after ${continuation}`,
           });
         }
-        const waitUntil = useTurnDeadline && inFlight.length ? cliWaitDeadline(inFlight, startedAt, config, store) : deadline;
-        const timedOut = Date.now() >= waitUntil;
+        const timedOut = Date.now() >= deadline;
         if (ready || timedOut) {
           let size = 0;
           const returned = [], failures = [], retainedReceipts = [];
@@ -711,7 +727,7 @@ export function createScopedWait({
             const duplicate = emitted.has(item.event.id);
             const budgeted = !compact || !item.terminal;
             const length = duplicate || !budgeted ? 0 : JSON.stringify(item.event).length;
-            if (size + length > 20000) {
+            if (size + length > 20000 && (compact || events.length)) {
               if (compact) continue;
               break;
             }
@@ -740,27 +756,17 @@ export function createScopedWait({
                 if (!canSee(current) || binding.owner !== owner.ownerId || !ownsDelivery(owner, current, binding.task)
                     || !current.task.requestId) throw unavailable();
                 item.event.taskKey = store.saveTaskKey(owner.ownerId, binding.id, current.task.requestId, binding.task);
-                prepareFinal(item.event, item.finalText, configFile);
+                prepareFinal(item.event, item.finalText, binding, configFile);
                 continue;
               }
-              const mapping = resolveKey(binding.key);
-              if (!mapping || mapping.ownerId !== binding.owner || mapping.agentId !== binding.id
-                  || mapping.requestId !== binding.request
-                  || taskKeyWaitRound(mapping, positions[item.index]?.input === true) !== binding.task) throw unavailable();
-              const current = retainedWaitMember(store, mapping, store.get(binding.id));
-              if (mapping.receipt && mapping.receipt.finalSubmissionId === item.event.submissionId) {
-                if (!readsWaitReceipt(store, owner, mapping, current, canClaim,
-                  { allowLegacyOwnerReceipt: item.event.type === 'delivered' && byKey && !implicit })) throw unavailable();
-              } else {
-                const visible = current ?? store.archivedReportMembers(rootOwner).find(record => record.agentId === binding.id);
-                if (item.event.type === 'delivered'
-                    || (!canSee(visible) && (visible || owner.callerAgentId || mapping.ownerId !== owner.ownerId))) throw unavailable();
-              }
-              prepareFinal(item.event, item.finalText, configFile);
+              prepareBoundFinal(item.event, item.finalText, binding, owner, {
+                canSee, canClaim, rootOwner, input: positions[item.index]?.input === true,
+                allowLegacyOwnerReceipt: item.event.type === 'delivered' && byKey && !implicit,
+              }, configFile);
             }
           };
-          const options = { startedAt, managedBinding, canClaim, retainedReceipts, legacy: !currentContract,
-            ...(currentContract ? { pushSuppressed, answerBinding, implicit, failures, prepare } : {}) };
+          const options = { startedAt, managedBinding, canClaim, retainedReceipts, legacy: !currentContract, failures,
+            ...(currentContract ? { pushSuppressed, answerBinding, implicit, prepare } : {}) };
           const reportResult = acknowledgeBatch(owner, deliveries, events, pullOwnerId, rounds, options);
           if (reportResult?.rescan) {
             for (const mapping of reportResult.unreadableRounds ?? []) {
@@ -768,7 +774,7 @@ export function createScopedWait({
             }
             continue;
           }
-          if (compact && !reportResult) prepare();
+          if (currentContract && !reportResult) prepare();
           const parentAnswers = reportResult?.parentAnswers ?? [];
           const visible = reportResult?.skipped.size ? events.filter(event => !reportResult.skipped.has(event.id)) : events;
           if (currentContract && answerReady && !parentAnswers.length && !visible.length && !timedOut && !allSettled) continue;
@@ -784,7 +790,7 @@ export function createScopedWait({
         }
         const before = pending;
         holds.set(heldRounds);
-        timer = armDeadline(notify, waitUntil);
+        timer = armDeadline(notify, deadline);
         await before;
         clearTimeout(timer);
       }
@@ -818,9 +824,11 @@ export function createScopedWait({
     const pushSuppressed = currentContract ? pushVisibility(startedAt) : undefined;
     const managedBinding = managedWaitBinding(owner, extra);
     const answerBinding = currentContract && managedBinding;
-    const canClaim = owner.callerAgentId ? record => canAccessMember(owner, extra, record) : undefined;
+    const canSee = record => (!owner.callerAgentId && record?.ownerId === owner.ownerId) || canAccessMember(owner, extra, record);
+    const canClaim = owner.callerAgentId ? canSee : undefined;
     const cliPull = cliPullOwner(owner, pullOwnerId);
     const legacyAntigravity = cliPull && legacyKeys && effectiveTrustedCaller(extra)?.source === 'antigravity';
+    const prepareLiveBody = currentContract || (legacyKeys && allowExtendedTimeout && raw);
     const keyOptions = { readOnly: allowExtendedTimeout };
     const rootOwnerId = resolveTeamRootOwnerId(owner, extra);
     if (names) names.forEach(assertName);
@@ -889,7 +897,6 @@ export function createScopedWait({
     }
     const cursor = value => Buffer.from(JSON.stringify({ selection: selectionHash, positions: value ?? positions })).toString('base64url');
     const deadline = timeoutSeconds === undefined ? Infinity : startedAt + timeoutSeconds * 1000;
-    const useTurnDeadline = allowExtendedTimeout && timeoutSeconds === undefined;
     const signal = extra?.signal;
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     let timer, wake;
@@ -905,9 +912,10 @@ export function createScopedWait({
         if (managedBinding && !store.managedWaitRecord(managedBinding)) {
           throw Object.assign(new Error('The managed caller round changed during wait.'), { code: 'task-receipt-unavailable' });
         }
-        const events = [], items = [], initialPositions = new Map(), keySettled = new Map(), pullDeliveries = [], failures = [], rounds = [], heldRounds = [], inFlight = [];
+        const events = [], items = [], initialPositions = new Map(), keySettled = new Map(), pullDeliveries = [], failures = [], rounds = [], heldRounds = [];
         const retainedReceipts = [];
         const eventOffsets = new Map();
+        const finalText = new Map();
         for (const key of selection) {
           const cursorIndex = keyIndexes.get(key);
           const binding = bindings.get(key);
@@ -944,6 +952,9 @@ export function createScopedWait({
             throw Object.assign(new Error('Task receipt is unavailable.'), { code: 'task-receipt-unavailable' });
           }
           bindings.set(key, mapping);
+          const markFailure = eventId => {
+            if (ownsTerminalFailure(owner, record, mapping.taskId)) failures.push({ ...mapping, eventId });
+          };
           if (unreadableRounds.has(waitRoundKey(mapping.agentId, mapping.taskId))) {
             keySettled.set(key, true);
             continue;
@@ -954,8 +965,10 @@ export function createScopedWait({
             if (!positions[cursorIndex]?.terminal && (!currentContract || !record || record.ownerId !== owner.ownerId
                 || record.task?.taskId !== mapping.taskId || ownsFailure(owner, record, mapping.taskId))) {
               const member = record ?? archivedMember(mapping);
-              events.push({ id: key + ':terminal:failed', taskKey: key, name: mapping.baseline?.failureName ?? member?.name,
+              const id = key + ':terminal:failed';
+              events.push({ id, taskKey: key, name: mapping.baseline?.failureName ?? member?.name,
                 type: 'failed', ...failureFields(member, storedFailure) });
+              markFailure(id);
             }
             continue;
           }
@@ -980,11 +993,16 @@ export function createScopedWait({
               const receiptMsg = receiptBody && !receiptBody.error ? receiptBody.body : undefined;
               events.push({ id: eventId, taskKey: key, type: 'delivered', final: true, createdAt: mapping.receipt.deliveredAt,
                 submissionId,
+                ...(currentContract ? { name: member?.name, delivery: 'delivered',
+                  ...(reclaimedOnce(store, mapping, submissionId) ? { reclaimed: true } : {}) } : {}),
                 ...(receiptMsg !== undefined ? { message: compactText(receiptMsg, 4000), ...(receiptMsg.length > 4000 ? { truncated: true } : {}) } : {}),
                 ...(mapping.receipt.release ? { tree: mapping.receipt.release } : {}),
                 body: receiptBody && !receiptBody.error
                   ? reportBodyReference({ taskKey: key, submissionId, body: receiptBody.body })
                   : undefined });
+              if ((currentContract || (legacyKeys && allowExtendedTimeout)) && receiptMsg !== undefined) {
+                finalText.set(eventId, { submissionId, message: receiptMsg });
+              }
               if (!member && owner.callerAgentId) retainedReceipts.push({ eventId, mapping, submissionId });
             }
             continue;
@@ -992,7 +1010,6 @@ export function createScopedWait({
           if (!record) throw Object.assign(new Error('Task receipt is unavailable.'), { code: 'task-receipt-unavailable' });
           if (!mapping.taskId) {
             keySettled.set(key, false);
-            inFlight.push({ record, queued: true });
             items.push({ name: record.name, state: 'queued', task: null });
             continue;
           }
@@ -1063,6 +1080,9 @@ export function createScopedWait({
                   ...(waitingForRelease ? { pendingRelease: true, advance: false } : {}) }),
               final: submission.final === true, createdAt: submission.created };
             events.push(evt);
+            if (prepareLiveBody && submission.final && !waitingForRelease && typeof message === 'string') {
+              finalText.set(eventId, { submissionId: submission.id, message });
+            }
             if (!waitingForRelease && pullRound && submission.ownerId === owner.ownerId && submission.delivery?.state !== 'blocked') {
               pullDeliveries.push({ eventId, mapping, submissionId: submission.id, kind: submission.kind,
                 final: submission.final === true, legacyAntigravityFinal: submission.id === legacyReadyId });
@@ -1089,6 +1109,9 @@ export function createScopedWait({
               ...(submissionId && bodyText !== undefined ? { body: reportBodyReference({ taskKey: key, submissionId, body: bodyText }) } : {}),
               ...(waitingForRelease ? { pendingRelease: true, advance: false } : {}),
               final: report.final === true, createdAt: report.createdAt });
+            if (prepareLiveBody && report.final && !waitingForRelease && submissionId && typeof message === 'string') {
+              finalText.set(eventId, { submissionId, message });
+            }
             if (!waitingForRelease && submissionId && pullRound && report.delivery?.state !== 'blocked') {
               pullDeliveries.push({ eventId, mapping, submissionId, kind: 'report', final: report.final === true, taskReport: true });
             }
@@ -1115,9 +1138,7 @@ export function createScopedWait({
             const id = key + ':terminal:' + state;
             events.push({ id, taskKey: key, name: record.name, type: state, source: 'task',
               ...(state === 'failed' ? failureFields(taskRecord, dispatchFailure) : reason ? { reason } : {}), createdAt: task.finishedAt });
-            if (currentContract && task === record.task && terminalRound(record) === 'failed' && ownsFailure(owner, record, task.taskId)) {
-              failures.push({ agentId: record.agentId, taskId: task.taskId, taskKey: key, requestId: mapping.requestId, eventId: id });
-            }
+            if (state === 'failed') markFailure(id);
           }
 
           const hasFinalSubmission = allTaskSubmissions.some(s => s.kind === 'report' && s.final === true
@@ -1128,8 +1149,6 @@ export function createScopedWait({
             && (allTaskSubmissions.some(submission => submission.final) || reports.some(report => report.final));
           const settled = Boolean(state || hasFinalSubmission || hasFinalTaskReport) && !(allowExtendedTimeout && withheldFinal);
           keySettled.set(key, settled);
-          if (!settled) inFlight.push({ record: taskRecord, current: task === record.task,
-            supplementId: supplement?.requestId ?? (dispatch?.kind === 'supplement' ? dispatch.requestId : undefined) });
         }
         const advance = (positions, event) => {
           const index = keyIndexes.get(event.taskKey);
@@ -1154,8 +1173,7 @@ export function createScopedWait({
           candidatePositions = nextPositions;
           batch.push(event); size += length;
         }
-        const waitUntil = useTurnDeadline && inFlight.length ? cliWaitDeadline(inFlight, startedAt, config, store) : deadline;
-        const timedOut = Date.now() >= waitUntil;
+        const timedOut = Date.now() >= deadline;
         const allTasksSettled = selection.length > 0 && selection.every(k => keySettled.get(k) === true);
         const meetsBarrier = (page, breakers = page) => barrier === 'all'
           ? breakers.some(e => e.type === 'question' || e.type === 'failed' || e.type === 'cancelled') || allTasksSettled
@@ -1164,9 +1182,20 @@ export function createScopedWait({
         if (meetsBarrier(batch, events) || timedOut || notListed.size || !selection.length || answerReady) {
           const returnedIds = new Set(batch.filter(e => e.advance !== false).map(e => e.id));
           const claimedFailures = failures.filter(item => returnedIds.has(item.eventId));
+          const finals = batch.filter(event => finalText.has(event.id));
+          const prepare = (skipped, configFile) => {
+            for (const event of finals) {
+              if (skipped.has(event.id)) continue;
+              const { submissionId, message } = finalText.get(event.id);
+              event.submissionId ??= submissionId;
+              prepareBoundFinal(event, message, keyBinding(event.taskKey, bindings.get(event.taskKey)), owner, {
+                canSee, canClaim, rootOwner: rootOwnerId, allowLegacyOwnerReceipt: Boolean(taskKeys),
+              }, configFile);
+            }
+          };
           const options = { startedAt, managedBinding, canClaim, legacy: !currentContract, pushSuppressed, answerBinding,
             retainedReceipts: retainedReceipts.filter(item => returnedIds.has(item.eventId)),
-            failures: claimedFailures, ...(answerBinding || claimedFailures.length ? { prepare: () => {} } : {}) };
+            failures: claimedFailures, ...(finals.length ? { prepare } : {}) };
           const result = acknowledgeBatch(owner, pullDeliveries.filter(d => returnedIds.has(d.eventId)),
             batch, pullOwnerId, rounds, options);
           if (result?.rescan) {
@@ -1200,7 +1229,7 @@ export function createScopedWait({
         }
         const current = pending;
         holds.set(heldRounds);
-        timer = armDeadline(notify, waitUntil);
+        timer = armDeadline(notify, deadline);
         await current;
         clearTimeout(timer); timer = undefined;
       }

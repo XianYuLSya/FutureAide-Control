@@ -35,17 +35,18 @@ import {
 import { CODEX_REPORT_SURFACE_ENV, PARENT_CALLBACKS } from './report-contract.mjs';
 import { createCliCallbackServer, ReleasingStdioServerTransport, runCliCallbackBridge } from './cli-callback-bridge.mjs';
 import { authorizeManagedTool, callableNames, discoverable, managedBindingFromEnv, restrictManagedBoard,
-  restrictManagedRoster } from './managed-cli-policy.mjs';
+  restrictManagedRoster, verifyManagedCaller } from './managed-cli-policy.mjs';
 import { normalizeQuestionIds } from './cli-question-selection.mjs';
 import { bareReportId } from './scoped-projections.mjs';
-import { CURRENT_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, LEGACY_TOOLS, RETIRED_TOOLS,
+import { CURRENT_SURFACE, FAC_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, V25_TOOLS, LEGACY_TOOLS, RETIRED_TOOLS,
+  canonicalToolName, publicToolName, v25ToolDefinition,
   CURRENT_CONTRACT, SERVER_INSTRUCTIONS, SERVER_VERSION, currentAnswerSchema, currentInspectSchema, currentTeamSchema, memberSelection,
   MCP_WAIT_SECONDS, PUBLIC_TOOL_DEFINITIONS, MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS,
   askParentSchema, reportParentSchema, managedFeedbackSchema,
   answerSchema, boardSchema, changesSchema, createSchema, deleteSchema, diagnosticTool, inspectSchema,
   legacyBoardPostSchema, legacyBoardReadSchema, legacyFeedbackSchema, legacyInspectSchema, legacyRunSchema,
   legacyTeamSchema, legacyWaitSchema, listSchema, managedRunSchema, normalizeForwardedAliases, proxySchema, publicAnswerSchema,
-  publicTool, readOnlyCall, reportSchema,
+  isBatchKick, publicTool, readOnlyCall, reportSchema,
   runSchema, sendSchema, statusSchema, stopSchema, teamSchema, validateToolArgs, waitNames, waitSchema } from './tool-contract.mjs';
 
 const recentErrors = new Map();
@@ -89,7 +90,7 @@ function applyDispatchScope(extra) {
 }
 function forwardCreationArgs({
   detail: _detail, role: cachedRole, role_tier: _roleTier, name: explicitName,
-  worktree: wt, workspace_mode, timeout_minutes, client, target = client, tasks, ...rest
+  worktree: wt, workspace_mode, client, target = client, tasks, ...rest
 }) {
   const effectiveName = explicitName?.trim() ? explicitName : !tasks ? cachedRole?.trim() : undefined;
   return {
@@ -99,7 +100,6 @@ function forwardCreationArgs({
     ...(wt !== undefined
       ? { worktree: wt, workspaceMode: wt ? 'worktree' : 'inherit' }
       : (workspace_mode !== undefined ? { workspaceMode: workspace_mode } : {})),
-    ...(timeout_minutes !== undefined ? { timeoutMinutes: timeout_minutes } : {}),
     ...(tasks ? { tasks: tasks.map(forwardCreationArgs) } : {}),
   };
 }
@@ -163,11 +163,12 @@ function registryFor(mcp) {
   toolRegistries.set(mcp, registry);
   mcp.server.registerCapabilities({ tools: { listChanged: true } });
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: registry.visible().map(name => tools.get(name)?.definition).filter(Boolean),
+    tools: registry.visible().map(name => tools.get(canonicalToolName(name))?.definition).filter(Boolean),
   }));
   mcp.server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
-    const { name, arguments: rawArgs = {} } = request.params;
-    const retired = retiredCall(name, rawArgs, registry.retired);
+    const { name: requestedName, arguments: rawArgs = {} } = request.params;
+    const name = canonicalToolName(requestedName);
+    const retired = retiredCall(requestedName, rawArgs, registry.retired);
     if (retired) return replyError(retired, 'This legacy target or tool surface has been retired.');
     const tool = tools.get(name);
     if (!tool) return replyError('unknown-tool', `Unknown tool: ${name}`);
@@ -203,15 +204,18 @@ function compactOutput(value, smaller) {
  * @param {object} server MCP server to register on.
  * @param {{service: Function|object, extraFor?: Function, diagnostics?: object}} options
  */
-function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics, toolNames, contract, managed } = {}) {
+function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics, toolNames, contract, managed, surface = FAC_SURFACE } = {}) {
   const resolve = typeof service === 'function' ? service : async () => service;
   const { tools } = registryFor(server);
   const definitions = managed ? managedDefinitions : publicDefinitions;
   return (tool, description, inputSchema, action, readOnly = false, destructive = false, view) => {
     if (toolNames && !toolNames.includes(tool)) return;
     const schema = inputSchema instanceof z.ZodObject ? inputSchema : z.strictObject(inputSchema);
-    const current = contract === CURRENT_CONTRACT && PUBLIC_TOOLS.includes(tool);
-    const definition = (current || !tool.startsWith('futureaide_') ? definitions.get(tool) : undefined)
+    const current = contract === CURRENT_CONTRACT && V25_TOOLS.includes(tool);
+    const publicDefinition = definitions.get(publicToolName(tool));
+    const definition = (publicDefinition && (current || !tool.startsWith('futureaide_'))
+      ? surface === CURRENT_SURFACE ? v25ToolDefinition(publicDefinition, managed) : publicDefinition
+      : undefined)
       ?? publicTool(tool, description, ['futureaide_answer', 'futureaide_answer_agent'].includes(tool) ? publicAnswerSchema : schema,
         { readOnly, destructive });
     const handle = async (args, extra) => {
@@ -239,10 +243,37 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
         }
         if (current) trusted.contract = CURRENT_CONTRACT;
 
+        const exitSummary = current && tool === 'futureaide_inspect' && (args.view ?? 'summary') === 'summary';
+        const originalExit = exitSummary && trusted._meta?.['futureaide/inspectExitRequestId'] !== undefined;
+        const batchKick = current && isBatchKick(tool, args);
         const authorize = resolved => {
           const caller = trusted[TRUSTED_CALLER];
-          if (caller?.source === 'managed-cli') {
-            trusted[TRUSTED_CALLER] = authorizeManagedTool(resolved.store, caller, tool, args, trusted);
+          if (caller?.source === 'managed-cli' && batchKick) {
+            // The team service applies the original scalar policy to each batch item.
+            if (!caller.ownerId || !caller.workspace) {
+              throw Object.assign(new Error('The managed caller binding is incomplete. Reopen the active dispatch.'), { code: 'permission-denied' });
+            }
+            const verified = verifyManagedCaller(resolved.store, {
+              agentId: caller.callerAgentId, taskId: caller.callerTaskId, requestId: caller.callerRequestId,
+              target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace,
+            });
+            if (caller.rootOwnerId && caller.rootOwnerId !== verified.rootOwnerId) {
+              throw Object.assign(new Error('The caller’s team binding changed. Reopen the active dispatch.'), { code: 'permission-denied' });
+            }
+            trusted[TRUSTED_CALLER] = verified;
+          } else if (caller?.source === 'managed-cli') {
+            const store = resolved.store;
+            try {
+              // The original request can outlive its member. The service verifies its receipt owner.
+              trusted[TRUSTED_CALLER] = authorizeManagedTool(store, caller, tool, originalExit ? {} : args, trusted);
+            } catch (error) {
+              const { name, target, taskKey } = exitSummary ? memberSelection(args) : {};
+              if (error.code !== 'permission-denied' || taskKey || (name && target && name !== target)
+                  || !(name || target)) throw error;
+              const verified = authorizeManagedTool(store, caller, tool, {}, trusted);
+              if (!store.listExitReceipts?.(verified.ownerId, name ?? target, verified.callerAgentId).length) throw error;
+              trusted[TRUSTED_CALLER] = verified;
+            }
           }
           if (!readOnlyCall(tool, args) && !['ask_parent', 'report_parent', 'feedback', 'futureaide_answer', 'futureaide_answer_agent'].includes(tool)) {
             resolved.store?.assertIntakeOpen?.();
@@ -295,7 +326,8 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
           ? publicMemberDetail(view?.detail ? view.detail(result, args) : result)
           : (view ? view(result, args) : publicMemberDetail(result));
         const text = fullReport ? JSON.stringify(compactInspectReport(result))
-          : waitResult ? JSON.stringify(payload())
+          : originalExit ? JSON.stringify(payload())
+          : waitResult || (batchKick && Array.isArray(result?.items)) ? JSON.stringify(payload())
           : result?.batch === true && Array.isArray(result.items)
           && ['futureaide_run', 'futureaide_run_agent'].includes(tool)
           ? compactOutput(payload(), () => compactBatchReceipts(result, { current }))
@@ -329,18 +361,20 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
  * @param {{service: Function|object, extraFor?: Function, diagnostics?: object}} options
  */
 export function registerScopedTools(server, options = {}) {
-  const surface = options.surface ?? CURRENT_SURFACE;
+  const surface = options.surface ?? FAC_SURFACE;
   const contract = Object.hasOwn(options, 'contract') ? options.contract : CURRENT_CONTRACT;
-  const current = surface === CURRENT_SURFACE && contract === CURRENT_CONTRACT;
-  const register = toolRegistrar(server, { ...options, contract: current ? CURRENT_CONTRACT : undefined });
+  const current = surface !== LEGACY_SURFACE && contract === CURRENT_CONTRACT;
+  const register = toolRegistrar(server, { ...options, surface, contract: current ? CURRENT_CONTRACT : undefined });
   const registry = registryFor(server);
-  registry.visible = () => options.visibleTools ?? (surface === LEGACY_SURFACE ? LEGACY_TOOLS : PUBLIC_TOOLS);
+  registry.visible = () => options.visibleTools ?? (surface === FAC_SURFACE ? PUBLIC_TOOLS : surface === LEGACY_SURFACE ? LEGACY_TOOLS : V25_TOOLS);
   // Only genuinely read-only tools use this: a creation or dispatch must keep its
   // own annotations, or a host might auto-approve a write as a read.
   const registerView = (tool, description, inputSchema, action, view) =>
     register(tool, description, inputSchema, action, true, false, view);
   register('futureaide_feedback', 'Record a plugin bug ("problem") or usability issue ("friction") in the local feedback inbox.', legacyFeedbackSchema, (s, a, e) => s.submitCallerFeedback(a, e, recentError(e, a.name), e.feedbackDeadline));
-  registerView('futureaide_status', 'Check caller verification, backend readiness, active proxy routes, and available model IDs.', statusSchema, (s, _a, e) => s.status(e), compactStatus);
+  registerView('futureaide_status', 'Check caller verification, backend readiness, active proxy routes, and available model IDs.',
+    statusSchema, (s, _a, e) => s.status(e),
+    current ? (result, args) => compactStatus(result, { authSummary: args.detail !== true }) : compactStatus);
   register('futureaide_cli_proxy', 'Inspect ("status") or bind ("bind") proxy routes for headless codex-cli / claude-cli / agy-cli backends.', proxySchema, (s, a, e) => s.manageCliProxy({
     action: a.action ?? 'status',
     target: a.target ?? 'all',
@@ -402,8 +436,6 @@ export function registerScopedTools(server, options = {}) {
     message: a.message,
     ...(a.model !== undefined ? { model: a.model } : {}),
     ...(a.effort !== undefined ? { effort: a.effort } : {}),
-    ...(a.timeout !== undefined ? { timeout: a.timeout } : {}),
-    ...(a.timeout_minutes !== undefined ? { timeoutMinutes: a.timeout_minutes } : {}),
     ...(a.priority !== undefined ? { priority: a.priority } : {}),
     ...(a.subtree !== undefined ? { subtree: a.subtree } : {}),
     ...(a.taskKey ? { taskKey: a.taskKey } : {}),
@@ -431,8 +463,9 @@ export function registerScopedTools(server, options = {}) {
     const selection = memberSelection(a);
     if (a.view === 'changes') return s.changes({ ...selection, task: a.task }, e);
     if (a.view === 'report') {
-      const reportArgs = { ...selection, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit };
-      if (current && (selection.name || selection.target || !a.submission_ref)) {
+      const reportArgs = { ...selection, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit,
+        ...(a.task !== undefined ? { task: a.task } : {}) };
+      if (current && (selection.name || selection.target || !a.submission_ref || a.task !== undefined)) {
         return s.inspect({ ...reportArgs, view: 'report' }, e);
       }
       return s.readReport(reportArgs, e);
@@ -605,14 +638,19 @@ export function scopedManagement({ service } = {}) {
     const extraFor = async extra => ({
       [TRUSTED_CALLER]: await claudeTrustedCaller({ trusted, caller, extra }),
       signal: waitSignal && extra.signal ? AbortSignal.any([extra.signal, waitSignal]) : waitSignal ?? extra.signal,
-      _meta: { progressToken: extra._meta?.progressToken }, sendNotification: extra.sendNotification,
+      _meta: {
+        progressToken: extra._meta?.progressToken,
+        'futureaide/exitRequestId': extra._meta?.['futureaide/exitRequestId'],
+        'futureaide/inspectExitRequestId': extra._meta?.['futureaide/inspectExitRequestId'],
+      },
+      sendNotification: extra.sendNotification,
     });
     registerScopedTools(server, { service, extraFor, surface, contract,
       ...(managedCaller ? {
-        surface: CURRENT_SURFACE, contract: CURRENT_CONTRACT,
+        surface: surface === LEGACY_SURFACE ? CURRENT_SURFACE : surface, contract: CURRENT_CONTRACT,
         managed: true,
         toolNames: callableNames(),
-        visibleTools: discoverable(),
+        visibleTools: discoverable(surface),
       } : {}) });
     if (managedCaller) {
       const store = service.store;

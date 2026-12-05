@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.mjs';
 import { MANAGED_TOKEN_FILENAME } from '../src/managed-cli-policy.mjs';
 import { reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
-import { CURRENT_SURFACE, PUBLIC_TOOL_DEFINITIONS, SERVER_VERSION } from '../src/tool-contract.mjs';
+import { FAC_SURFACE, PUBLIC_TOOL_DEFINITIONS, SERVER_VERSION } from '../src/tool-contract.mjs';
 
 const desktopFilename = 'antigravity-caller.json';
 const healthPath = new URL('healthz', reportUrl(0)).pathname;
@@ -81,7 +81,7 @@ async function fixture(t) {
           events.push('health');
           healthRequests.push({ url: req.url, authorization: req.headers.authorization, body: raw });
           json(res, { ok: true, roster: identity, management: true,
-            surface: legacyHealth ? undefined : CURRENT_SURFACE, version });
+            surface: legacyHealth ? undefined : FAC_SURFACE, version });
           return;
         }
         const body = JSON.parse(raw);
@@ -121,16 +121,16 @@ test('management skips missing, foreign and unreachable preferred files', async 
   await writeJson(path.join(box.root, MANAGED_TOKEN_FILENAME), correct.entry);
   const preferred = path.join(box.root, 'preferred.json');
   const bridge = box.bridge({ tokenFile: preferred });
-  assert.equal(decode(await bridge.callTool('futureaide_status')).endpoint, 'local');
+  assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'local');
   await writeJson(preferred, foreign.entry);
-  assert.equal(decode(await bridge.callTool('futureaide_status')).endpoint, 'local');
+  assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'local');
   assert.deepEqual(foreign.events, []);
   await writeJson(preferred, { ...foreign.entry, roster: box.roster });
-  assert.equal(decode(await bridge.callTool('futureaide_status')).endpoint, 'local');
+  assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'local');
   assert.deepEqual(foreign.events, ['health']);
   await writeJson(preferred, dead.entry);
-  assert.equal(decode(await bridge.callTool('futureaide_run', runArgs)).endpoint, 'local');
-  assert.deepEqual(correct.events.filter(event => event === 'futureaide_run'), ['futureaide_run']);
+  assert.equal(decode(await bridge.callTool('fac_run', runArgs)).endpoint, 'local');
+  assert.deepEqual(correct.events.filter(event => event === 'fac_run'), ['fac_run']);
 });
 
 test('the configured desktop file locates a new port while its sibling supplies the managed credential', async t => {
@@ -148,15 +148,15 @@ test('the configured desktop file locates a new port while its sibling supplies 
   await writeJson(path.join(configDir, MANAGED_TOKEN_FILENAME), { ...live.entry, port: dead.port });
   await writeJson(desktopFile, { port: live.port, token: 'desktop-only' });
   const bridge = box.bridge({ configFile, tokenFile: preferred, port: dead.port });
-  assert.equal(decode(await bridge.callTool('futureaide_status')).endpoint, 'managed');
-  assert.deepEqual(live.events, ['health', 'futureaide_status']);
+  assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'managed');
+  assert.deepEqual(live.events, ['health', 'fac_status']);
 
   const rotated = box.bridge({ configFile, tokenFile: preferred, port: live.port, token: 'env-old' });
-  assert.equal(decode(await rotated.callTool('futureaide_status')).endpoint, 'managed');
+  assert.equal(decode(await rotated.callTool('fac_status')).endpoint, 'managed');
   assert.deepEqual(live.authorizations, ['Bearer managed', 'Bearer env-old', 'Bearer managed']);
 });
 
-for (const [tool, args, retryDiscovery] of [['futureaide_status', {}, false], ['futureaide_run', runArgs, true]]) {
+for (const [tool, args, retryDiscovery] of [['fac_status', {}, false], ['fac_run', runArgs, true]]) {
   test(`${tool} rotates through three credentials on the same port with legacy health`, async t => {
     const box = await fixture(t);
     const configFile = path.join(path.dirname(box.root), 'config.json');
@@ -166,7 +166,7 @@ for (const [tool, args, retryDiscovery] of [['futureaide_status', {}, false], ['
     let writes = 0;
     let discoveryInterrupted = false;
     const live = await box.endpoint('roster-current', { legacyHealth: true, beforeCall(req, _res, body) {
-      if (body.params?.name === 'futureaide_run') writes++;
+      if (body.params?.name === 'fac_run') writes++;
       if (retryDiscovery && body.method === 'tools/list' && !discoveryInterrupted) {
         discoveryInterrupted = true;
         req.socket.destroy();
@@ -185,7 +185,7 @@ for (const [tool, args, retryDiscovery] of [['futureaide_status', {}, false], ['
     if (retryDiscovery) discoveryTokens.push('roster-current');
     assert.deepEqual(live.events.filter(event => event !== 'health'), [...discoveryTokens.map(() => 'tools/list'), tool]);
     assert.deepEqual(live.authorizations, [...discoveryTokens, 'roster-current'].map(token => `Bearer ${token}`));
-    assert.equal(writes, tool === 'futureaide_run' ? 1 : 0);
+    assert.equal(writes, tool === 'fac_run' ? 1 : 0);
   });
 }
 
@@ -197,15 +197,15 @@ test('a persistent bridge rereads the new port and token for ask and management'
   const bridge = box.bridge({ env: { FUTUREAIDE_MANAGED_CLI: '1',
     FUTUREAIDE_MANAGED_CLI_TOKEN_FILE: tokenFile, FUTUREAIDE_REPORT_PORT: String(old.port) } });
   await writeJson(tokenFile, old.entry);
-  assert.equal(decode(await bridge.callTool('futureaide_status')).endpoint, 'old');
+  assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'old');
   await old.close();
   await writeJson(tokenFile, fresh.entry);
-  assert.equal(decode(await bridge.callTool('futureaide_run', runArgs)).endpoint, 'fresh');
+  assert.equal(decode(await bridge.callTool('fac_run', runArgs)).endpoint, 'fresh');
   const ask = decode(await bridge.callTool('ask_parent', { message: 'Still connected?' }));
   const report = decode(await bridge.callTool('report_parent', { message: 'Connection restored.' }));
   assert.equal(ask.accepted, true);
   assert.equal(report.accepted, true);
-  assert.deepEqual(fresh.events, ['health', 'futureaide_run', 'health', 'ask', 'health', 'report']);
+  assert.deepEqual(fresh.events, ['health', 'fac_run', 'health', 'ask', 'health', 'report']);
   assert.deepEqual(fresh.authorizations, Array(3).fill('Bearer fresh'));
   assert.deepEqual(box.store.submissions('fixture-lead', 'fixture-task').map(row => row.id).sort(),
     [ask.submissionId, report.submissionId].sort());
@@ -271,7 +271,7 @@ test('verified callbacks reconcile a truncated ask receipt and never replay an u
   t.diagnostic('interrupted receipts: ask recovered from 1 row, report uncertain with 1 row, POST per kind=1');
 });
 
-for (const [tool, args] of [['futureaide_run', runArgs], ['futureaide_wait', { timeout_seconds: 0 }]]) {
+for (const [tool, args] of [['fac_run', runArgs], ['fac_wait', { timeout_seconds: 0 }]]) {
   test(`a disconnected ${tool} stays uncertain after a replacement endpoint publishes files`, async t => {
     const box = await fixture(t);
     const tokenFile = path.join(box.root, MANAGED_TOKEN_FILENAME);
@@ -285,10 +285,10 @@ for (const [tool, args] of [['futureaide_run', runArgs], ['futureaide_wait', { t
     const bridge = box.bridge({ tokenFile });
     const { error } = decode(await bridge.callTool(tool, args));
     assert.equal(error.code, 'write-outcome-unknown');
-    assert.match(error.message, /futureaide_list/);
+    assert.match(error.message, /fac_list/);
     assert.deepEqual(old.events, ['health', tool]);
     assert.deepEqual(fresh.events, []);
-    assert.equal(decode(await bridge.callTool('futureaide_status')).endpoint, 'fresh');
+    assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'fresh');
   });
 }
 
@@ -304,9 +304,9 @@ test('a pre-dispatch credential refusal rechecks the replacement listener before
   } });
   await writeJson(tokenFile, old.entry);
   const bridge = box.bridge({ tokenFile });
-  assert.equal(decode(await bridge.callTool('futureaide_run', runArgs)).endpoint, 'fresh');
-  assert.deepEqual(old.events, ['health', 'futureaide_run']);
-  assert.deepEqual(fresh.events, ['health', 'futureaide_run']);
+  assert.equal(decode(await bridge.callTool('fac_run', runArgs)).endpoint, 'fresh');
+  assert.deepEqual(old.events, ['health', 'fac_run']);
+  assert.deepEqual(fresh.events, ['health', 'fac_run']);
 });
 
 test('loopback failures identify a closed listener, foreign roster, and denied credential', async t => {
@@ -323,7 +323,7 @@ test('loopback failures identify a closed listener, foreign roster, and denied c
     [denied.entry, 'managed-cli-token-rejected', /current managed CLI token/],
   ]) {
     await writeJson(tokenFile, entry);
-    const { error } = decode(await bridge.callTool('futureaide_status'));
+    const { error } = decode(await bridge.callTool('fac_status'));
     assert.equal(error.code, code);
     assert.match(error.message, guidance);
   }

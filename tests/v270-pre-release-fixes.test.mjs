@@ -24,7 +24,7 @@ import { managedReader, publicResult } from '../src/scoped-projections.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { createScopedReports } from '../src/scoped-reports.mjs';
 import {
-  CURRENT_CONTRACT, CURRENT_SURFACE, answerSchema, forwardCall, inspectSchema, publicTool, teamSchema,
+  CURRENT_CONTRACT, CURRENT_SURFACE, PUBLIC_TOOL_DEFINITIONS, answerSchema, forwardCall, inspectSchema, publicTool, teamSchema,
 } from '../src/tool-contract.mjs';
 
 const rawExec = promisify(execFile);
@@ -1516,18 +1516,24 @@ test('concurrent cold helper callers compile one executable across processes', {
 });
 
 test('forwardCall honors semver/contract metadata and rejects task keys unsupported by pre-2.6 peers', () => {
-  const modernPeer = [
-    { name: 'futureaide_board', _meta: { 'futureaide/contract': '2.6', 'futureaide/version': '2.7.1' } },
-    { ...publicTool('futureaide_inspect', 'inspect', inspectSchema), _meta: { 'futureaide/contract': '2.6', 'futureaide/version': '2.7.1' } },
-    { ...publicTool('futureaide_answer', 'answer', answerSchema), _meta: { 'futureaide/contract': '2.6', 'futureaide/version': '2.6.0' } },
+  const modernPeer = PUBLIC_TOOL_DEFINITIONS;
+  const inspect = { view: 'report', name: 'worker' };
+  const answer = { agent: 'worker', task_key: 'k1', questionId: 'q1', message: 'yes' };
+  const normalizedAnswer = { name: 'worker', task_key: 'k1', question_id: 'q1', message: 'yes' };
+  const resume = { action: 'resume', name: 'worker', timeout: 'max' };
+  assert.deepEqual(forwardCall('fac_inspect', inspect, modernPeer), { name: 'fac_inspect', arguments: inspect });
+  assert.deepEqual(forwardCall('fac_answer', answer, modernPeer), { name: 'fac_answer', arguments: normalizedAnswer });
+  assert.deepEqual(forwardCall('fac_team', resume, modernPeer),
+    { name: 'fac_team', arguments: { action: 'resume', name: 'worker' } });
+
+  const v25Peer = [
+    { ...publicTool('futureaide_inspect', 'inspect', inspectSchema), _meta: { 'futureaide/version': '2.7.1' } },
+    { ...publicTool('futureaide_answer', 'answer', answerSchema), _meta: { 'futureaide/contract': '2.6' } },
     { ...publicTool('futureaide_team', 'team', teamSchema), _meta: { 'futureaide/contract': '2.6', 'futureaide/version': '2.6.0' } },
   ];
-  assert.deepEqual(forwardCall('futureaide_inspect', { view: 'report', name: 'worker' }, modernPeer),
-    { name: 'futureaide_inspect', arguments: { view: 'report', name: 'worker' } });
-  assert.deepEqual(forwardCall('futureaide_answer', { agent: 'worker', task_key: 'k1', questionId: 'q1', message: 'yes' }, modernPeer),
-    { name: 'futureaide_answer', arguments: { name: 'worker', task_key: 'k1', question_id: 'q1', message: 'yes' } });
-  assert.throws(() => forwardCall('futureaide_team', { action: 'resume', name: 'worker', timeout: 'max' }, modernPeer),
-    { code: 'surface-upgrade-required' });
+  assert.deepEqual(forwardCall('fac_inspect', inspect, v25Peer), { name: 'futureaide_inspect', arguments: inspect });
+  assert.deepEqual(forwardCall('fac_answer', answer, v25Peer), { name: 'futureaide_answer', arguments: normalizedAnswer });
+  assert.throws(() => forwardCall('fac_team', resume, v25Peer), { code: 'surface-upgrade-required' });
 
   const pre26Peer = [
     { name: 'futureaide_board' },
@@ -1535,18 +1541,18 @@ test('forwardCall honors semver/contract metadata and rejects task keys unsuppor
     publicTool('futureaide_inspect', 'inspect', inspectSchema),
     publicTool('futureaide_team', 'team', teamSchema),
   ];
-  assert.deepEqual(forwardCall('futureaide_answer', { agent: 'worker', questionId: 'q1', message: 'go' }, pre26Peer),
+  assert.deepEqual(forwardCall('fac_answer', { agent: 'worker', questionId: 'q1', message: 'go' }, pre26Peer),
     { name: 'futureaide_answer', arguments: { name: 'worker', question_id: 'q1', message: 'go' } });
-  assert.deepEqual(forwardCall('futureaide_inspect', { name: 'worker', view: 'summary' }, pre26Peer),
+  assert.deepEqual(forwardCall('fac_inspect', { name: 'worker', view: 'summary' }, pre26Peer),
     { name: 'futureaide_inspect', arguments: { name: 'worker', view: 'summary' } });
-  assert.deepEqual(forwardCall('futureaide_team', { action: 'stop', name: 'worker' }, pre26Peer),
+  assert.deepEqual(forwardCall('fac_team', { action: 'stop', name: 'worker' }, pre26Peer),
     { name: 'futureaide_team', arguments: { action: 'stop', target: 'worker' } });
-  assert.throws(() => forwardCall('futureaide_answer', { agent: 'worker', task_key: 'k1', questionId: 'q1', message: 'go' }, pre26Peer),
+  assert.throws(() => forwardCall('fac_answer', { agent: 'worker', task_key: 'k1', questionId: 'q1', message: 'go' }, pre26Peer),
     { code: 'surface-upgrade-required' });
-  assert.throws(() => forwardCall('futureaide_inspect', { name: 'worker', taskKey: 'k1', view: 'summary' }, pre26Peer),
+  assert.throws(() => forwardCall('fac_inspect', { name: 'worker', taskKey: 'k1', view: 'summary' }, pre26Peer),
     { code: 'surface-upgrade-required' });
-  assert.throws(() => forwardCall('futureaide_team', { action: 'stop', name: 'worker', task_key: 'k1' }, pre26Peer),
+  assert.throws(() => forwardCall('fac_team', { action: 'stop', name: 'worker', task_key: 'k1' }, pre26Peer),
     { code: 'surface-upgrade-required' });
-  assert.throws(() => forwardCall('futureaide_inspect', { task_key: 'only-key', view: 'summary' }, pre26Peer),
+  assert.throws(() => forwardCall('fac_inspect', { task_key: 'only-key', view: 'summary' }, pre26Peer),
     { code: 'surface-upgrade-required' });
 });

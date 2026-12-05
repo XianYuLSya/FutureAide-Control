@@ -186,7 +186,7 @@ test('mcp-server: an answer that is in flight when stdin closes is written befor
     run.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     await run.request('tools/list', {});
 
-    const inFlightId = run.send('tools/call', { name: 'futureaide_status', arguments: {} });
+    const inFlightId = run.send('tools/call', { name: 'fac_status', arguments: {} });
     await waitForFile(run, started);
     const closedAt = Date.now();
     run.child.stdin.end();
@@ -235,6 +235,7 @@ test('claude report bootstrap: all forwarded answers in flight survive stdin clo
     for (const id of inFlightIds) {
       const answer = run.answers.get(id);
       assert.ok(answer, `the forwarded list ${id} was answered after stdin closed; events=${run.events.join(' ')}`);
+      assert.deepEqual(answer.message.result?.tools.map(tool => tool.name), ['fixture_slow'], JSON.stringify(answer.message));
       assert.ok(answer.at - sentAt >= 150, `the forwarded call was still in flight (${answer.at - sentAt}ms)`);
       assert.ok(answer.at <= run.exitedAt + 5, `the answer was written before the exit; events=${run.events.join(' ')}`);
     }

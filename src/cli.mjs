@@ -10,10 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createProfile, listProfiles, loadConfig, loadManagedRosterConfig, maintenanceConfigPath,
   resolveCodexFallbackHomes, usesExplicitCodexHomes } from './config.mjs';
-import { buildCliProxyEnv, publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
+import { publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
 import { boundedOutput, cliLoginGuidance, errorResult, taskFailureError } from './control-errors.mjs';
 import { terminalRound } from './scoped-projections.mjs';
-import { DEFAULT_TIMEOUT_TIERS } from './turn-timeout.mjs';
 import { CLI_TARGETS, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId,
   parseInput, proxySchema, RETIRED_TOOLS, runSchema, taskKey } from './tool-contract.mjs';
 import { lowerBackgroundProcessPriority } from './process-cage.mjs';
@@ -355,39 +354,43 @@ export async function loginWithCliRoute({ target, args = [], configFile, profile
 
   const config = await load(configFile, profile);
   const { codexLaunchEnvironment, findCodexCli, normalizeCliSpec, resolveCodexHome } = await import('./codex-cli-runner.mjs');
-  const routeOptions = { target: name, config, env, requireProxy: config?.requireProxy === true,
+  const routeOptions = { target: name, config, env,
     ...(checkProxy ? { checkProxy } : {}) };
-  let sharedRoute;
-  const getSharedRoute = () => sharedRoute ??= resolveCliRoute(routeOptions);
+  const getSharedRoute = () => resolveCliRoute(routeOptions);
   const getPoolDefault = async () => loginHomePath(path.resolve(config.workspace ?? process.cwd(),
-    resolveCodexHome({ route: await getSharedRoute(), env })));
+    resolveCodexHome({ env })));
   const home = claude ? undefined : await selectCodexLoginHome(config, env, codexHome, getPoolDefault);
   const proxy = home?.proxy ?? home?.proxyPort;
-  const route = proxy === undefined ? await getSharedRoute() : await resolveCliRoute({
+  const getLoginRoute = () => proxy === undefined ? getSharedRoute() : resolveCliRoute({
     ...routeOptions,
     config: { ...config, cliRoutes: { ...config.cliRoutes, [name]: proxy } },
     env: Object.fromEntries(Object.entries(env).filter(([key]) =>
       !/^FUTUREAIDE_(?:CODEX_CLI_PROXY(?:_PORT)?|CLI_PROXY)$/i.test(key))),
   });
-  if (!route.ok) throw Object.assign(new Error(route.error), { code: route.code });
-  const allowDirect = route.mode === 'direct' && !route.implicitDirect && config?.requireProxy !== true;
-  if (route.mode !== 'proxy' && !allowDirect) {
-    throw Object.assign(new Error(`No bound proxy was found for ${name}. Configure cliRoutes.${name} or activate its FAswitch profile before signing in.`),
-      { code: 'proxy-required' });
-  }
+  const requireLoginRoute = async () => {
+    const route = await getLoginRoute();
+    if (!route.ok) throw Object.assign(new Error(route.error), { code: route.code });
+    const direct = route.mode === 'direct' && !route.implicitDirect;
+    if (route.mode !== 'proxy' && !direct) {
+      throw Object.assign(new Error(`No bound proxy was found for ${name}. Configure cliRoutes.${name} before signing in.`),
+        { code: 'proxy-required' });
+    }
+    return route;
+  };
+  await requireLoginRoute();
+  const locate = findCli ?? (claude ? (await import('./claude-cli-locator.mjs')).findClaudeCli : findCodexCli);
+  const claudeLaunchEnvironment = claude ? (await import('./claude-cli-runner.mjs')).claudeLaunchEnvironment : undefined;
+  const cli = normalizeCliSpec(await locate({ explicit: claude ? config.claudeCliPath : config.codexCliPath, env }));
+  if (!cli) throw Object.assign(new Error('The ' + name + ' executable was not found.'), { code: name + '-not-found' });
 
-  const boundHome = home?.codexHome ?? (home?.usePoolDefault ? resolveCodexHome({ route, env }) : undefined);
-  const childEnv = claude ? buildCliProxyEnv(env, route) : codexLaunchEnvironment({
-    workspace: config.workspace, codexHomePool: Boolean(boundHome),
-    route: boundHome ? { ...route, codexHome: boundHome } : route,
+  const route = await requireLoginRoute();
+  const boundHome = home?.codexHome ?? (home?.usePoolDefault ? resolveCodexHome({ env }) : undefined);
+  const childEnv = claude ? claudeLaunchEnvironment(env, route, config.claudeConfigDir) : codexLaunchEnvironment({
+    workspace: config.workspace, route, codexHome: boundHome,
   }, env);
   if (home?.requestedDefault && pathKey(home.requestedDefault) !== pathKey(await loginHomePath(childEnv.CODEX_HOME))) {
     throw invalid('--codex-home must match the default Codex Home or an enabled Codex Home in the configuration.');
   }
-  const locate = findCli ?? (claude ? (await import('./claude-cli-locator.mjs')).findClaudeCli
-    : findCodexCli);
-  const cli = normalizeCliSpec(await locate({ explicit: claude ? config.claudeCliPath : config.codexCliPath, env }));
-  if (!cli) throw Object.assign(new Error('The ' + name + ' executable was not found.'), { code: name + '-not-found' });
 
   const summary = publicRouteSummary(route);
   write(name + ' route ' + (summary.proxy ?? summary.mode)
@@ -398,20 +401,20 @@ export async function loginWithCliRoute({ target, args = [], configFile, profile
   return code ?? 1;
 }
 
-const usage = `futureaide-control <team|board|wait|proxy|auth|models|profiles|profile-create|codex-status|cleanup>
+const usage = `fac <team|board|wait|proxy|auth|models|profiles|profile-create|codex-status|cleanup>
   team run NAME --message TEXT [--target ${CLI_TARGETS.join('|')}] [--model ID] [--effort LEVEL]
-    [--workdir DIRECTORY] [--timeout low|medium|max|MINUTES] [--worktree [--base-sha SHA] | --no-worktree]
+    [--workdir DIRECTORY] [--worktree [--base-sha SHA] | --no-worktree]
   team answer NAME --message TEXT [--question-id ID ...]
   team stop NAME
   team delete NAME [--discard-worktree]
   team merge NAME --task-key KEY
-  team <adopt|resume> [NAME] [--parent NAME] [--timeout low|medium|max|MINUTES]
+  team <adopt|resume> [NAME] [--parent NAME]
   team <kick|reparent|strays|sweep> [NAME] [--parent NAME] [--kill-tree]
   board <post|read> [TEXT] [--conv ID|--owner OWNER-ID] [--author NAME] [--limit 50] [--after-seq 0]
   board post TEXT --urgent --conv ID
   wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout SECONDS] [--raw] [--after CURSOR]
   proxy status [codex-cli|claude-cli|agy-cli|all]
-  proxy bind <codex-cli|claude-cli|agy-cli|all> <port|url|faswitch|direct>
+  proxy bind <codex-cli|claude-cli|agy-cli|all> <port|url|direct>
   auth login <claude-cli|codex-cli|agy-cli> [--codex-home PATH|LABEL] [-- CLI_ARGS]  (aliases: claude, codex, agy)
     Agy sign-in is available in Antigravity.
   models
@@ -458,12 +461,6 @@ if (import.meta.main && (values.help || !positionals.length)) {
       return value;
     };
     let result;
-    const turnTimeoutOptions = () => ({
-      ...(values.timeout !== undefined ? {
-        timeout: Object.hasOwn(DEFAULT_TIMEOUT_TIERS, values.timeout) ? values.timeout : number('timeout'),
-      } : {}),
-      ...(values['timeout-minutes'] !== undefined ? { timeoutMinutes: number('timeout-minutes') } : {}),
-    });
     const messageText = () => values['message-file'] ? readFile(values['message-file'], 'utf8') : values.message;
     switch (command) {
       case 'models': {
@@ -559,15 +556,11 @@ if (import.meta.main && (values.help || !positionals.length)) {
           const contract = legacyKeys ? {} : { contract: CURRENT_CONTRACT };
           const callerExtra = { ...(verifiedCaller
             ? { [TRUSTED_CALLER]: authorizeManagedTool(scoped.store, verifiedCaller,
-              legacyKeys ? 'futureaide_wait_agents' : 'futureaide_wait', { names, taskKeys }, contract) }
+              legacyKeys ? 'futureaide_wait_agents' : 'fac_wait', { names, taskKeys }, contract) }
             : host.extra), ...contract };
           const canSelfHealMonitor = () => {
             if (config.antigravityColdStartMonitor === false) return false;
-            if (typeof scoped.store?.list !== 'function') return true;
-            if (scoped.store.lease?.('idle-monitor')) return true;
-            return scoped.store.list().some(record => !record.closed && (record.sleep
-              || record.target === 'codex-desktop'
-              || Boolean(scoped.store.backendState?.(record.agentId))));
+            return Boolean(scoped.store.lease?.('idle-monitor')) || scoped.store.hasMonitorSelfHealWork();
           };
           if (!managed && timeoutSec !== 0 && canSelfHealMonitor()) {
             await scoped.ensureIdleMonitor?.().catch(() => {});
@@ -602,7 +595,10 @@ if (import.meta.main && (values.help || !positionals.length)) {
             waitOptions.after = nextCursor ?? waitOptions.after;
             if (deadline !== undefined) waitOptions.timeoutSeconds = Math.max(0, (deadline - Date.now()) / 1000);
           }
+          const recheckReclaimed = values.raw && values['task-keys'] !== undefined
+            ? (await import('./scoped-wait.mjs')).recheckRawWaitReclamation(scoped.store, rawWait.events) : undefined;
           await scoped.flushSettlements();
+          recheckReclaimed?.();
           if (values.raw) {
             result = rawWait;
           } else {
@@ -636,6 +632,8 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 });
               } else if (['final', 'delivered', 'completed'].includes(evt.type) || evt.type === 'report') {
                 const final = evt.final === true || ['final', 'delivered', 'completed'].includes(evt.type);
+                const showDelivery = final && evt.delivery
+                  && (evt.type === 'delivered' || evt.reclaimed === true || evt.delivery !== 'delivered');
                 results.push({
                   ...(evt.name ? { name: evt.name } : {}),
                   ...(evt.taskKey ? { taskKey: evt.taskKey } : {}),
@@ -644,6 +642,8 @@ if (import.meta.main && (values.help || !positionals.length)) {
                   ...(typeof evt.message === 'string' ? { message: evt.message } : {}),
                   ...(evt.reportFile ? { reportFile: evt.reportFile } : {}),
                   ...(evt.submissionRef ? { submissionRef: evt.submissionRef } : {}),
+                  ...(showDelivery ? { delivery: evt.delivery } : {}),
+                  ...(evt.reclaimed === true ? { reclaimed: true } : {}),
                   ...(evt.reason ? { reason: evt.reason } : {}),
                 });
               } else if (evt.type === 'failed') {
@@ -781,7 +781,9 @@ if (import.meta.main && (values.help || !positionals.length)) {
           const identity = hostIdentity(scoped.store, identities, ws);
           const resolveCanvasCallerExtra = () => {
             // Auto-detect latest active owner in this workspace so Canvas UI buttons work out-of-the-box
-            const openRecords = scoped.store.list().filter(r => r && !r.closed && sameWs(r.rootWorkspace ?? r.workspace ?? ''));
+            const identities = scoped.store.listMemberIdentities();
+            const byId = new Map(identities.map(record => [record.agentId, record]));
+            const openRecords = identities.filter(r => r && !r.closed && sameWs(r.rootWorkspace ?? r.workspace ?? ''));
             if (openRecords.length > 0) {
               const rank = r => (['running', 'awaiting_input', 'awaiting_report', 'idle'].includes(r.state) ? 1 : 0);
               openRecords.sort((a, b) => rank(b) - rank(a)
@@ -790,7 +792,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
               const seen = new Set();
               while (top?.parentAgentId && !seen.has(top.agentId)) {
                 seen.add(top.agentId);
-                const p = scoped.store.get(top.parentAgentId);
+                const p = byId.get(top.parentAgentId);
                 if (!p) break;
                 top = p;
               }
@@ -828,18 +830,15 @@ if (import.meta.main && (values.help || !positionals.length)) {
               if (!effectiveTarget || !msg) throw new Error('team answer requires --target <name> and --message <text>.');
               const questionIds = normalizeQuestionIds({ questionIds: values['question-id'] });
               const args = { name: effectiveTarget, message: msg, ...(questionIds ? { questionIds } : {}) };
-              result = { ok: true, action: 'answer', ...(await scoped.answer(args, forTool('futureaide_answer_agent', args))) };
+              result = { ok: true, action: 'answer', ...(await scoped.answer(args, forTool('fac_answer', args))) };
             } else if (subAction === 'run') {
-              const { timeout, timeoutMinutes } = turnTimeoutOptions();
-              const { timeout_minutes, ...dispatch } = parseInput(runSchema, {
+              const args = parseInput(runSchema, {
                 name: values.name ?? positionalTarget, target: values.target,
                 lifetime: values.lifetime, message: msg, model: values.model, effort: values.effort,
                 workdir: values.workdir, worktree: values['no-worktree'] ? false : values.worktree, baseSha: values['base-sha'],
-                timeout, timeout_minutes: timeoutMinutes,
               });
-              const args = { ...dispatch, ...(timeout_minutes !== undefined ? { timeoutMinutes: timeout_minutes } : {}) };
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.run(args, forTool('futureaide_run', args), { surface: CURRENT_SURFACE });
+              result = await scoped.run(args, forTool('fac_run', args), { surface: CURRENT_SURFACE });
             } else if (subAction === 'delete') {
               const args = { name: effectiveTarget, discardWorktree: values['discard-worktree'] };
               scoped.store.assertIntakeOpen?.();
@@ -847,11 +846,10 @@ if (import.meta.main && (values.help || !positionals.length)) {
             } else if (subAction === 'stop') {
               if (!effectiveTarget) throw invalid('team stop requires a member name.');
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.cancel({ name: effectiveTarget }, forTool('futureaide_team', { action: 'stop', target: effectiveTarget }), { surface: CURRENT_SURFACE });
+              result = await scoped.cancel({ name: effectiveTarget }, forTool('fac_team', { action: 'stop', target: effectiveTarget }), { surface: CURRENT_SURFACE });
             } else {
               const args = {
                 action: subAction,
-                ...(['adopt', 'resume'].includes(subAction.trim().toLowerCase()) ? turnTimeoutOptions() : {}),
                 ...(effectiveTarget !== undefined ? { target: effectiveTarget } : {}),
                 ...(parsedParent !== undefined ? { parent: parsedParent } : {}),
                 ...(keepChildren !== undefined ? { keepChildren } : {}),
@@ -860,7 +858,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 ...(values['task-key'] !== undefined ? { taskKey: parseInput(taskKey, values['task-key']) } : {}),
               };
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.manageTeam(args, forTool('futureaide_team', args), { surface: args.taskKey ? CURRENT_SURFACE : LEGACY_SURFACE });
+              result = await scoped.manageTeam(args, forTool('fac_team', args), { surface: args.taskKey ? CURRENT_SURFACE : LEGACY_SURFACE });
             }
           } else {
             const subAction = command === 'board-post' ? 'post' : (positionals[1] || 'read').toLowerCase();
@@ -872,12 +870,12 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 ...(!managedCaller && values.author ? { author: values.author } : {}),
                 ...(values.urgent === true ? { urgent: true } : {}),
               };
-              result = await scoped.postBoard(args, forTool('futureaide_board_post', args));
+              result = await scoped.postBoard(args, forTool('fac_board', args));
             } else if (subAction === 'read') {
               result = await scoped.readBoard({
                 ...(values.limit !== undefined ? { limit: number('limit') } : {}),
                 ...(values['after-seq'] !== undefined ? { afterSeq: number('after-seq') } : {}),
-              }, forTool('futureaide_board_read', {}));
+              }, forTool('fac_board', {}));
             } else {
               throw new Error('Unknown board action. Use: board post <message> | board read');
             }

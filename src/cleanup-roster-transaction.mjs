@@ -1,18 +1,116 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { writeDeliveredReceipts } from './roster-store.mjs';
+import { originalRosterBody, rosterTreeChildrenSql, writeDeliveredReceipts } from './roster-store.mjs';
 
 const digest = text => createHash('sha256').update(text, 'utf8').digest('hex');
 const required = ['agents', 'owners'];
 const sources = ['agents', 'owners', 'backend_state', 'submissions', 'supplements', 'agent_history'];
 
-function rows(db, table) {
-  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
-  if (!exists) {
-    if (required.includes(table)) throw new Error(`missing table: ${table}`);
-    return [];
+function sourceTables(db) {
+  const tables = new Map(db.prepare("SELECT name,wr FROM pragma_table_list WHERE schema='main' AND type='table'").all()
+    .map(row => [row.name, row.wr]));
+  for (const table of required) if (!tables.has(table)) throw new Error(`missing table: ${table}`);
+  return tables;
+}
+
+function subtreeIds(db, rootId) {
+  const indexed = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='agents_parent_v2'").get();
+  // Direct cleanup can open a roster that has never run the current store's DDL.
+  const children = indexed ? rosterTreeChildrenSql('subtree')
+    : `SELECT child.id FROM subtree JOIN agents AS child ON json_extract(child.body,'$.parentAgentId')=subtree.id`;
+  return db.prepare(`WITH RECURSIVE subtree(id) AS (
+    SELECT id FROM agents WHERE id=?
+    UNION ${children}
+  ) SELECT id FROM subtree`).all(rootId).map(row => row.id);
+}
+
+function groupRows(db, ids, tables) {
+  const encoded = JSON.stringify(ids);
+  const select = (table, key, values) => tables.has(table)
+    ? db.prepare(`SELECT * FROM ${table} WHERE ${key} IN (SELECT value FROM json_each(?))
+      ORDER BY ${table === 'agent_history' && tables.get(table) ? 'agent,seq' : 'rowid'}`).all(values) : [];
+  const agents = select('agents', 'id', encoded);
+  const owners = JSON.stringify([...new Set(agents.map(row => row.owner))]);
+  const data = { agents, owners: select('owners', 'id', owners) };
+  for (const source of sources.slice(2)) data[source] = select(source, 'agent', encoded);
+  for (const source of ['agents', 'agent_history']) {
+    for (const row of data[source]) row.body = originalRosterBody(db, source, row);
   }
-  return db.prepare(`SELECT * FROM ${table}`).all();
+  return data;
+}
+
+function fingerprint(data) {
+  const records = Object.fromEntries(sources.map(source => [source,
+    data[source].map(row => JSON.stringify(row)).sort().map(text => JSON.parse(text))]));
+  return { records, fingerprint: digest(JSON.stringify(records)) };
+}
+
+// A full preview partitions each table once. One owner can belong to several roots.
+function fillInventoryGroups(db, trees, identities, tables) {
+  const groups = new Map(), owners = new Map();
+  for (const tree of trees) {
+    tree.data = Object.fromEntries(sources.map(source => [source, []]));
+    for (const id of tree.order) groups.set(id, tree);
+  }
+  for (const { id, owner } of identities) {
+    const tree = groups.get(id);
+    if (!tree) continue;
+    if (!owners.has(owner)) owners.set(owner, new Set());
+    owners.get(owner).add(tree);
+  }
+  for (const source of sources) {
+    if (!tables.has(source)) continue;
+    for (const row of db.prepare(`SELECT * FROM ${source}`).iterate()) {
+      if (source === 'owners') {
+        for (const tree of owners.get(row.id) ?? []) tree.data.owners.push(row);
+      } else {
+        const tree = groups.get(source === 'agents' ? row.id : row.agent);
+        if (!tree) continue;
+        if (source === 'agents' || source === 'agent_history') row.body = originalRosterBody(db, source, row);
+        tree.data[source].push(row);
+      }
+    }
+  }
+}
+
+// Preview snapshots each selected group before releasing the single read transaction.
+export function readInventoryTrees(filename, rootId) {
+  const db = new DatabaseSync(filename, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const tables = sourceTables(db);
+    // Keep inventory grouping consistent with the recursive comparison to agents.id (TEXT).
+    const parent = "CAST(json_extract(body,'$.parentAgentId') AS TEXT)";
+    let identities;
+    if (rootId) {
+      const root = db.prepare(`SELECT 1 FROM agents a WHERE id=? AND NOT EXISTS
+        (SELECT 1 FROM agents p WHERE p.id=json_extract(a.body,'$.parentAgentId'))`).get(rootId);
+      identities = root ? db.prepare(`SELECT id,${parent} AS parent FROM agents
+        WHERE id IN (SELECT value FROM json_each(?)) ORDER BY rowid`).all(JSON.stringify(subtreeIds(db, rootId))) : [];
+    } else {
+      identities = db.prepare(`SELECT id,owner,${parent} AS parent FROM agents ORDER BY rowid`).all();
+    }
+    const all = new Set(identities.map(row => row.id)), children = new Map();
+    for (const { id, parent } of identities) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(id);
+    }
+    const trees = [];
+    let represented = 0;
+    for (const { id, parent } of identities) {
+      if (all.has(parent)) continue;
+      const order = [id];
+      for (const member of order) for (const child of children.get(member) ?? []) order.push(child);
+      trees.push({ rootId: id, order });
+      represented += order.length;
+    }
+    if (rootId) {
+      if (trees.length) trees[0].data = groupRows(db, trees[0].order, tables);
+    } else fillInventoryGroups(db, trees, identities, tables);
+    for (const tree of trees) tree.rosterFingerprint = fingerprint(tree.data).fingerprint;
+    db.exec('COMMIT');
+    return { trees, complete: rootId ? trees.length === 1 : represented === identities.length, tables: [...tables.keys()] };
+  } finally { db.close(); }
 }
 
 // Called inside a read transaction or BEGIN IMMEDIATE; the exact serialized rows
@@ -29,15 +127,15 @@ export function rosterTreeFromSnapshot(data, rootId) {
     for (const row of agents) if (!ids.has(row.id) && ids.has(parents.get(row.id))) { ids.add(row.id); changed = true; }
   } while (changed);
   const ownerIds = new Set(agents.filter(row => ids.has(row.id)).map(row => row.owner));
-  const records = Object.fromEntries(sources.map(source => [source,
-    (source === 'agents' ? agents.filter(row => ids.has(row.id)) : source === 'owners'
-      ? data[source].filter(row => ownerIds.has(row.id)) : (data[source] ?? []).filter(row => ids.has(row.agent)))
-      .map(row => JSON.stringify(row)).sort().map(text => JSON.parse(text))]));
-  return { rootId, treeIds: [...ids].sort(), records, fingerprint: digest(JSON.stringify(records)) };
+  const selected = Object.fromEntries(sources.map(source => [source, source === 'agents' ? agents.filter(row => ids.has(row.id))
+    : source === 'owners' ? data[source].filter(row => ownerIds.has(row.id)) : (data[source] ?? []).filter(row => ids.has(row.agent))]));
+  return { rootId, treeIds: [...ids].sort(), ...fingerprint(selected) };
 }
 
 function treeFrom(db, rootId) {
-  return rosterTreeFromSnapshot(Object.fromEntries(sources.map(source => [source, rows(db, source)])), rootId);
+  const ids = subtreeIds(db, rootId);
+  if (!ids.length) throw new Error('tree-root-missing');
+  return { rootId, treeIds: ids.sort(), ...fingerprint(groupRows(db, ids, sourceTables(db))) };
 }
 
 export function readRosterTree(filename, rootId) {
@@ -147,7 +245,10 @@ export function claimRosterTree(filename, { rootId, fingerprint, ticketId = rand
       const link = db.prepare('INSERT OR IGNORE INTO cleanup_roster_ticket_archives VALUES (?,?,?)');
       for (const entry of entries) link.run(ticketId, entry.archiveKey, entry.sha256);
       const close = db.prepare("UPDATE agents SET body=json_set(body,'$.closed',json('true'),'$.cleanupRosterTicket',?) WHERE id=? AND body=?");
-      for (const row of tree.records.agents) if (close.run(ticketId, row.id, row.body).changes !== 1) throw new Error('tree-changed-during-claim');
+      const physical = db.prepare('SELECT body FROM agents WHERE id=?');
+      for (const row of tree.records.agents) {
+        if (close.run(ticketId, row.id, physical.get(row.id).body).changes !== 1) throw new Error('tree-changed-during-claim');
+      }
       db.prepare('UPDATE cleanup_roster_tickets SET claimed_fingerprint=? WHERE id=?').run(treeFrom(db, rootId).fingerprint, ticketId);
       const ticket = db.prepare('SELECT * FROM cleanup_roster_tickets WHERE id=?').get(ticketId);
       db.exec('COMMIT'); return ticket;
@@ -228,7 +329,8 @@ export function voidRosterRecipient(filename, ticketId, ownerId, {ownerProof} = 
       for (const row of tree.records.supplements) setSupplement.run(row.requestId, ownerId);
       const saveAgent = db.prepare('UPDATE agents SET body=? WHERE id=? AND body=?');
       for (const row of tree.records.agents) {
-        const body=JSON.parse(row.body);
+        const physical = db.prepare('SELECT body FROM agents WHERE id=?').get(row.id).body;
+        const body=JSON.parse(physical);
         for (const question of body.observation?.questions ?? []) if (question.state === 'pending') { question.state='void'; question.reason='recipient-deleted'; }
         for (const notice of Object.values(body.task?.questionNotices ?? {})) {
           if (['sending','unknown'].includes(notice.state)) throw new Error('delivery-outcome-unknown');
@@ -239,7 +341,7 @@ export function voidRosterRecipient(filename, ticketId, ownerId, {ownerProof} = 
           if (['sending','unknown'].includes(delivery.state)) throw new Error('delivery-outcome-unknown');
           if (!['delivered','blocked'].includes(delivery.state)) report.delivery={...delivery,state:'blocked',reason:'recipient-deleted'};
         }
-        if (saveAgent.run(JSON.stringify(body),row.id,row.body).changes !== 1) throw new Error('claimed-tree-changed');
+        if (saveAgent.run(JSON.stringify(body),row.id,physical).changes !== 1) throw new Error('claimed-tree-changed');
       }
       const disposition={ownerId,ownerProof:ownerProof ?? null,archiveManifestHash:digest(ticket.archive_manifest),questionReceipts:{}};
       const encoded=JSON.stringify(disposition);
@@ -380,6 +482,10 @@ export function releaseRosterTicket(filename, ticketId, now = new Date().toISOSt
         if (body.cleanupRosterTicket !== ticketId) throw new Error('ticket-tree-ownership-changed');
         delete body.cleanupRosterTicket;
         const original = JSON.parse(originalBodies[id]);
+        if (body.ownerId !== original.ownerId || body.sessionId !== original.sessionId || body.task?.taskId !== original.task?.taskId
+            || body.task?.preemptionEpoch !== original.task?.preemptionEpoch
+            || body.task?.dispatches?.at(-1)?.requestId !== original.task?.dispatches?.at(-1)?.requestId
+            || (body.turnRevision ?? 0) !== (original.turnRevision ?? 0)) throw new Error('ticket-tree-generation-changed');
         if (Object.hasOwn(original, 'closed')) body.closed = original.closed;
         else delete body.closed;
         if (update.run(JSON.stringify(body), id, row.body).changes !== 1) throw new Error('ticket-tree-changed');

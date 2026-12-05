@@ -1,8 +1,7 @@
 import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
 // Headless Codex CLI (`codex-cli`) backend implementing all 15 `BACKEND_METHODS`.
-// Mirrors `claude-cli-backend.mjs` with FAswitch active-profile/proxy routing and
-// manual port-binding override via `src/cli-proxy.mjs`.
+// Mirrors `claude-cli-backend.mjs` with independent proxy binding via `src/cli-proxy.mjs`.
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { BACKEND_METHODS } from './agent-backend.mjs';
@@ -32,7 +31,7 @@ function projectCachedFailure(requestId, failure, native) {
     ? native.error : codexResumeProviderFailure(native.error);
   if (!error || error.code !== detail.code) return { failure: detail };
   if (typeof error.message === 'string') detail.message = error.message;
-  return { failure: detail, lastActivity: native.lastActivity };
+  return { failure: detail, lastActivity: native.lastActivity, callbackImpossible: native.callbackImpossible === true };
 }
 
 function sumUsageList(items) {
@@ -60,21 +59,22 @@ function sumUsageList(items) {
 }
 
 function formatRunningActivity(native, nowMs = Date.now()) {
-  if (native?.waitingInFlight === true) {
-    return { stalled: false, waitingInFlight: true, activity: '等待下属收工' };
-  }
   const refIso = native?.lastEventAt ?? native?.updatedAt ?? native?.startedAt;
   const parsedMs = typeof refIso === 'string' && refIso ? Date.parse(refIso) : NaN;
   const hasTimestamp = Number.isFinite(parsedMs);
   const hasStep = typeof native?.lastStep === 'string' && native.lastStep.trim().length > 0;
-  if (!hasTimestamp && !hasStep) return { stalled: false, waitingInFlight: false, activity: 'running' };
   const step = hasStep ? native.lastStep.trim() : '运行中';
+  const facts = hasTimestamp ? { activityAt: refIso, activityStep: step } : {};
+  if (native?.waitingInFlight === true) {
+    return { ...facts, stalled: false, waitingInFlight: true, activity: '等待下属收工' };
+  }
+  if (!hasTimestamp && !hasStep) return { stalled: false, waitingInFlight: false, activity: 'running' };
   if (!hasTimestamp) return { stalled: false, waitingInFlight: false, activity: step };
   const silentSec = Math.max(0, Math.floor((nowMs - parsedMs) / 1000));
   if (silentSec >= CLI_STALLED_THRESHOLD_SECONDS) {
-    return { stalled: true, waitingInFlight: false, silentSeconds: silentSec, activity: `⚠ 已静默 ${silentSec}s · ${step}` };
+    return { ...facts, stalled: true, waitingInFlight: false, silentSeconds: silentSec, activity: `⚠ 已静默 ${silentSec}s · ${step}` };
   }
-  return { stalled: false, waitingInFlight: false, silentSeconds: silentSec, activity: `${silentSec}s前 · ${step}` };
+  return { ...facts, stalled: false, waitingInFlight: false, silentSeconds: silentSec, activity: `${silentSec}s前 · ${step}` };
 }
 
 export function createCodexCliBackend(record, deps = {}) {
@@ -82,26 +82,27 @@ export function createCodexCliBackend(record, deps = {}) {
   const runner = deps.runner ?? cliRunner;
   const nowFn = deps.now ?? (() => Date.now());
   const state = () => ({ seq: 0, requests: {}, answers: {}, answered: [], ...deps.readNativeState?.() });
+  let currentObservation, availableObservation;
+  let operationsInFlight = 0;
+  const invalidateObservation = () => { currentObservation = availableObservation = undefined; };
   const save = value => {
+    invalidateObservation();
     if (!deps.writeNativeState) throw fail('codex-cli-state-unavailable', 'The shared native-state store is required.');
     if (deps.writeNativeState(value) === false) throw fail('agent-not-found', 'The managed Codex CLI name was removed.');
   };
   const callbacksReady = () => typeof deps.readParentSubmissions === 'function'
     && typeof deps.codexCliReportConfig === 'function';
 
-  let checked;
-  async function readProbe({ fresh = false, checkProxy } = {}) {
-    if (fresh || checkProxy) checked = undefined;
+  async function readProbe({ checkProxy } = {}) {
     const resolveRoute = checkProxy
       ? options => (deps.resolveRoute ?? resolveCliRoute)({ ...options, checkProxy })
       : deps.resolveRoute;
-    checked ??= runner.probeCodexCli({
+    return runner.probeCodexCli({
       ...(deps.config?.codexCliPath ? { cliPath: deps.config.codexCliPath } : {}),
       config: deps.config ?? {},
       workspace: load().workspace,
       ...(resolveRoute ? { resolveRoute } : {}),
     });
-    return checked;
   }
 
   async function preflight(options) {
@@ -111,14 +112,14 @@ export function createCodexCliBackend(record, deps = {}) {
         ? 'The Codex CLI is not signed in. ' + cliLoginGuidance('codex-cli')
         : result?.error ?? 'Codex CLI is not ready.';
       throw fail(result?.code ?? 'codex-cli-not-ready', message, {
+        authReady: result?.authReady ?? null,
         ...(result?.route ? { route: publicRouteSummary(result.route) } : {}),
       });
     }
     return result;
   }
 
-  async function submissions(value) {
-    const taskId = load().task?.taskId;
+  async function submissions(value, taskId = load().task?.taskId) {
     const { questions = [], reports = [] } = await deps.readParentSubmissions();
     return {
       questions: questions
@@ -135,20 +136,20 @@ export function createCodexCliBackend(record, deps = {}) {
     return path.join(deps.requestDirectory(), 'codex-cli', 'turns', requestId);
   }
 
-  async function readCachedTurn(requestId) {
-    try { return await runner.readCodexTurn(directory(requestId)); }
+  async function readCachedTurn(requestId, options) {
+    try { return await runner.readCodexTurn(directory(requestId), { ...options, expectedRequestId: requestId }); }
     catch (error) {
       if (error?.code === 'codex-turn-not-found' || error instanceof SyntaxError) return null;
       throw error;
     }
   }
 
-  async function refresh(value, native, reusedPids) {
+  async function refresh(value, native, reusedPids, observation) {
     const id = value.active ?? pendingCliStopId(value, load().task);
     if (!id) return undefined;
     const request = value.requests[id];
     if (request.cageStopPending) return { state: 'running', requestId: id, cleanupPending: true };
-    try { native ??= await runner.readCodexTurn(directory(id)); }
+    try { native ??= await runner.readCodexTurn(directory(id), { view: 'lifecycle', expectedRequestId: id }); }
     catch (error) {
       if (request?.status === 'unknown' && error?.code === 'codex-turn-not-found') {
         request.status = 'retryable';
@@ -159,6 +160,7 @@ export function createCodexCliBackend(record, deps = {}) {
       throw error;
     }
 
+    const read = native;
     native = await observeCliTurnExit(native, request, reusedPids);
     const refused = native?.notSent === true || native?.error?.notSent === true;
     const next = refused ? 'rejected' : 'accepted';
@@ -221,6 +223,12 @@ export function createCodexCliBackend(record, deps = {}) {
       changed = true;
     }
     if (changed) save(value);
+    // An exited worker can still own live cage PIDs. Its running facade is not
+    // proof of a running request and must be checked again under the host lock.
+    if (observation && native === read && native.state === 'running' && native.requestId === id
+        && !native.executionPending && !native.cleanupPending && !request.terminal && request.status === 'accepted') {
+      observation.requestId = id;
+    }
     return native;
   }
 
@@ -242,6 +250,7 @@ export function createCodexCliBackend(record, deps = {}) {
         methods: BACKEND_METHODS,
         treeProtocol: 1,
         reportProtocol: callbacksReady() ? 1 : null,
+        authReady: info?.authReady ?? null,
         ...(info?.route ? { route: publicRouteSummary(info.route) } : {}),
       };
     },
@@ -273,10 +282,10 @@ export function createCodexCliBackend(record, deps = {}) {
       };
     },
 
-    async observe() {
+    async observe(observation) {
       const value = state();
       const active = value.active;
-      const native = await refresh(value);
+      const native = await refresh(value, undefined, undefined, observation);
       const running = native?.state === 'running';
       const current = load();
       const status = running ? 'running' : 'idle';
@@ -288,17 +297,25 @@ export function createCodexCliBackend(record, deps = {}) {
         !current.task?.dispatches?.some(dispatch => dispatch.requestId === id && dispatch.reminder)) ?? [];
       const cached = !running && lastBusiness?.terminal?.failure;
       const projected = cached && projectCachedFailure(lastRequestId, cached,
-        active === lastRequestId ? native : await readCachedTurn(lastRequestId));
+        active === lastRequestId ? native : await readCachedTurn(lastRequestId, { view: 'lifecycle' }));
       const failed = projected?.failure;
       const turnFailure = failed && { requestId: lastRequestId, ...failed,
+        ...(projected.callbackImpossible ? { callbackImpossible: true } : {}),
         ...(projected.lastActivity ? { lastActivity: projected.lastActivity } : {}) };
       const taskUsage = sumUsageList(taskRequests.map(r => r.usage));
       const agentUsage = sumUsageList(allRequests.map(r => r.usage));
+      const inbox = await submissions(value, current.task?.taskId);
+      if (observation && observation === currentObservation && active && active === observation.requestId
+          && current.task?.taskId === value.requests[active].taskId && !current.task?.cancelRequested
+          && !inbox.reports.length && !inbox.questions.some(question => question.state === 'pending')) {
+        availableObservation = Object.freeze(observation);
+      }
       return {
         sessionId: current.sessionId,
         taskId: current.task?.taskId,
         running,
         ...(native?.cleanupPending ? { cancelPending: true } : {}),
+        ...(liveActivity.activityAt ? { activityAt: liveActivity.activityAt, activityStep: liveActivity.activityStep } : {}),
         stalled: liveActivity.stalled,
         waitingInFlight: liveActivity.waitingInFlight === true,
         activity: liveActivity.activity,
@@ -311,7 +328,7 @@ export function createCodexCliBackend(record, deps = {}) {
         ...(agentUsage ? { agentUsage } : {}),
         changes: [],
         coverage,
-        ...(await submissions(value)),
+        ...inbox,
         tree: {
           settled: !running,
           running,
@@ -350,7 +367,7 @@ export function createCodexCliBackend(record, deps = {}) {
       for (let index = ids.length - 1; index >= 0; index--) {
         const id = ids[index];
         const native = value.requests[id].terminal?.failure
-          ? await readCachedTurn(id) : await runner.readCodexTurn(directory(id));
+          ? await readCachedTurn(id) : await runner.readCodexTurn(directory(id), { expectedRequestId: id });
         if (id === failureId) failureTurn = native;
         if (!native) continue;
         messages.unshift(...(native.messages ?? []));
@@ -370,10 +387,11 @@ export function createCodexCliBackend(record, deps = {}) {
 
     async compactSwitchRequest(runId) {
       return readEndedCompactSwitch({ record: load(), value: state(), runId, directory: directory(runId),
-        refresh, readTurn: runner.readCodexTurn, nativeSessionKey: 'threadId' });
+        refresh: value => { invalidateObservation(); return refresh(value); },
+        readTurn: dir => { invalidateObservation(); return runner.readCodexTurn(dir); }, nativeSessionKey: 'threadId' });
     },
 
-    async deliver({ requestId, message, model, explicitModel, timeoutMs, timeoutMinutes, priority,
+    async deliver({ requestId, message, model, explicitModel, priority,
       writeBlockReason, compactSwitchFrom } = {}) {
       if (!message?.trim() || !requestId || (explicitModel === true && !model?.model) || (model && !model.model)) {
         throw fail('invalid-dispatch', 'A request id, message and consistent model selection are required.', { terminal: true });
@@ -396,7 +414,7 @@ export function createCodexCliBackend(record, deps = {}) {
 
       const managedResources = deps.callerEnv?.FUTUREAIDE_MANAGED_CLI === '1';
       if (managedResources) await checkWorkerCapacity(deps.config);
-      const preflightInfo = await preflight({ fresh: true });
+      const preflightInfo = await preflight();
       const blocked = typeof writeBlockReason === 'function' ? writeBlockReason() : undefined;
       if (blocked) {
         throw fail(blocked, `Nothing was dispatched: ${blocked === 'round-finished'
@@ -440,10 +458,8 @@ export function createCodexCliBackend(record, deps = {}) {
           config: deps.config,
           priority,
           managedResources,
-          timeoutMs: timeoutMs ?? current.task?.turnTimeoutMs ?? current.turnTimeoutMs,
-          timeoutMinutes: timeoutMinutes ?? current.task?.turnTimeoutMinutes ?? current.turnTimeoutMinutes,
           ...(typeof writeBlockReason === 'function' ? { writeBlockReason } : {}),
-        });
+        }, deps.resolveRoute ? { resolveRoute: deps.resolveRoute } : undefined);
         if (result?.accepted !== true && !result?.duplicate) {
           throw fail('codex-cli-start-refused', 'The Codex CLI worker refused the turn.', { terminal: true });
         }
@@ -488,6 +504,16 @@ export function createCodexCliBackend(record, deps = {}) {
           result: { accepted: true, requestId },
         } : {}),
       };
+    },
+
+    takeObservedTurnSnapshot() {
+      const snapshot = availableObservation;
+      availableObservation = undefined;
+      return snapshot;
+    },
+
+    turnSnapshotValid(snapshot) {
+      return Boolean(snapshot && snapshot === currentObservation && !availableObservation);
     },
 
     async turn({ requestId }) {
@@ -560,7 +586,7 @@ export function createCodexCliBackend(record, deps = {}) {
       }
       if (stopped?.stopped !== true || stopped.ok === false) return refused;
       let native;
-      try { native = await runner.readCodexTurn(dir); }
+      try { native = await runner.readCodexTurn(dir, { expectedRequestId }); }
       catch (error) {
         if (error.code !== 'codex-turn-not-found') throw error;
       }
@@ -593,11 +619,37 @@ export function createCodexCliBackend(record, deps = {}) {
     },
   };
 
-  if (deps.withHostLock) {
-    for (const method of ['beginTask', 'observe', 'answer', 'deliver', 'receipt', 'turn', 'model', 'preemptTurn', 'cancel', 'destroy', 'compactSwitchRequest']) {
-      const action = backend[method];
-      backend[method] = (...args) => deps.withHostLock(() => action(...args), { key: load().agentId });
-    }
+  const locked = action => deps.withHostLock ? deps.withHostLock(action, { key: record.agentId }) : action();
+  const observe = backend.observe;
+  backend.observe = async () => {
+    invalidateObservation();
+    // The monitor takes a snapshot after observe() returns. Two overlapping
+    // observations cannot hand it an unambiguous receipt, even if the lock
+    // serializes their reads.
+    const observation = operationsInFlight ? undefined : {};
+    currentObservation = observation;
+    operationsInFlight++;
+    try { return await locked(() => observe(observation)); }
+    finally { operationsInFlight--; }
+  };
+  const turn = backend.turn;
+  backend.turn = async input => {
+    const { requestId, observationSnapshot } = input;
+    const reusable = backend.turnSnapshotValid(observationSnapshot) && observationSnapshot.requestId === requestId;
+    invalidateObservation();
+    if (reusable) return { state: 'running', correlation: 'request-id' };
+    return locked(() => turn(input));
+  };
+  for (const method of ['beginTask', 'answer', 'deliver', 'receipt', 'model', 'preemptTurn', 'cancel', 'destroy', 'compactSwitchRequest']) {
+    const action = backend[method];
+    const mayWrite = !['receipt', 'model', 'compactSwitchRequest'].includes(method);
+    backend[method] = async (...args) => {
+      if (!mayWrite) return locked(() => action(...args));
+      invalidateObservation();
+      operationsInFlight++;
+      try { return await locked(() => action(...args)); }
+      finally { operationsInFlight--; }
+    };
   }
   return backend;
 }

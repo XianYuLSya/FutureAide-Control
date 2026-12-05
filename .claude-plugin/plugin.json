@@ -1,6 +1,6 @@
 {
   "name": "futureaide-control",
-  "version": "2.7.1",
+  "version": "3.0.0",
   "description": "Dispatch named headless subagents across Antigravity, Codex, and Claude using codex-cli, claude-cli, and agy-cli. Collect reports, work in isolated Git worktrees, and manage team members.",
   "author": {
     "name": "FutureAide"

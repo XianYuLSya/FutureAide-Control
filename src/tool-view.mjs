@@ -5,6 +5,7 @@
 // structure, and a creation receipt is readable again through list or inspect.
 
 import { normalizeCodexResumeProviderFailure } from './control-errors.mjs';
+import { CLI_TARGETS } from './tool-contract.mjs';
 
 const truncate = (value, length) => typeof value === 'string' && value.length > length ? value.slice(0, length) + '…' : value;
 
@@ -316,7 +317,7 @@ function compactRunOne(item = {}, { omitWakeCmd = false, current = false } = {})
   };
 }
 
-/** Slim dispatch receipt for single or batch futureaide_run_agent calls. */
+/** Slim dispatch receipt for single or batch fac_run calls. */
 export function compactRun(result = {}, { current = false } = {}) {
   if (result?.batch === true || Array.isArray(result?.items) || Array.isArray(result?.agents)) {
     const rawItems = Array.isArray(result.items)
@@ -355,7 +356,7 @@ export function compactBatchReceipts({ items, wakeCmd, ...result } = {}, { curre
   };
 }
 
-/** Slim confirmation receipt for futureaide_send_agent. */
+/** Slim confirmation receipt for fac_run. */
 export function compactSend(result = {}) {
   const spec = formatRunSpec(result);
   return {
@@ -370,7 +371,7 @@ export function compactSend(result = {}) {
   };
 }
 
-/** Slim confirmation receipt for futureaide_answer_agent. */
+/** Slim confirmation receipt for fac_answer. */
 export function compactAnswer(result = {}, { current = false } = {}) {
   const pendingQuestions = Array.isArray(result.pendingQuestions) && result.pendingQuestions.length
     ? result.pendingQuestions.map(q => (typeof q === 'string' ? q : q?.message ?? q)).filter(Boolean)
@@ -396,7 +397,7 @@ export function compactAnswer(result = {}, { current = false } = {}) {
   };
 }
 
-/** Slim confirmation receipt for futureaide_board_post. */
+/** Slim confirmation receipt for fac_board. */
 export function compactBoardPost(result = {}) {
   const seq = result.seq ?? result.message?.seq;
   const mentions = Array.isArray(result.mentions)
@@ -461,7 +462,7 @@ const slimStrayEntry = entry => {
   };
 };
 
-/** Slim receipt for futureaide_team governance actions (adopt/kick/reparent/resume/strays/sweep/merge). */
+/** Slim receipt for fac_team governance actions (adopt/kick/reparent/resume/strays/sweep/merge). */
 export function compactTeamManage(result = {}) {
   const ok = typeof result.ok === 'boolean' ? result.ok : !result.error;
   const summary = typeof result.summary === 'string' && result.summary.trim()
@@ -718,7 +719,7 @@ export function inspectDetail(result = {}, { node } = {}) {
 // The registrar's detail path still has to honour the node filter this view owns.
 compactInspect.detail = inspectDetail;
 
-export function compactStatus(result = {}) {
+export function compactStatus(result = {}, { authSummary = false } = {}) {
   const backends = Object.entries(result.backends ?? {}).filter(([name]) => name !== 'dsh');
   const modelCatalog = Object.fromEntries(backends.flatMap(([name, backend]) => {
     const models = backend?.configuredModels;
@@ -726,10 +727,16 @@ export function compactStatus(result = {}) {
     const defaultModel = models.includes(backend.defaultModel) ? backend.defaultModel : null;
     return [[name, { models, defaultModel }]];
   }));
+  const authReady = authSummary && CLI_TARGETS.some(target => Object.hasOwn(result.backends ?? {}, target))
+    ? Object.fromEntries(CLI_TARGETS.map(target => {
+      const evidence = result.backends[target]?.authReady;
+      return [target, typeof evidence === 'boolean' ? evidence : null];
+    })) : undefined;
   return {
     ready: result.ready === true,
     backends: backends.filter(([, backend]) => backend?.ready === true).map(([name]) => name),
     capacity: capacityWatermarks(result),
+    ...(authReady ? { authReady } : {}),
     ...(Object.keys(modelCatalog).length ? { modelCatalog } : {}),
     ...errorFields(result),
   };
@@ -1052,6 +1059,7 @@ compactCurrentList.detail = (result, args = {}) => publicMemberDetail((result.sc
 
 export function compactCurrentTeam(result, args = {}) {
   const action = result.action ?? args.action;
+  if (action === 'kick' && Array.isArray(result.items)) return publicMemberDetail(result);
   if (action === 'stop') return { action, name: result.name, state: result.state, accepted: result.accepted,
     ...(result.queued ? { queued: true } : {}), ...errorFields(result) };
   if (action === 'priority') return { action, name: result.name, priority: result.priority, updated: result.updated, ...errorFields(result) };
@@ -1066,6 +1074,8 @@ export function compactCurrentTeam(result, args = {}) {
 }
 
 export function compactInspectSummary(result = {}, args = {}) {
+  if (Object.hasOwn(result, 'exitReceipt')) return { exitReceipt: result.exitReceipt };
+  if (!result.name && result.exitReceipts?.length) return { exitReceipts: result.exitReceipts };
   const view = compactInspect(result, args);
   const shape = ({ messages, message, text, prompt, summary, content, ...rest }) => rest;
   return {
@@ -1083,6 +1093,7 @@ export function compactInspectSummary(result = {}, args = {}) {
     ...(view.questions?.length ? { questionCount: view.questions.length } : {}),
     ...(view.inputs?.length ? { inputCount: view.inputs.length } : {}),
     ...(view.historyCount !== undefined ? { historyCount: view.historyCount } : {}),
+    ...(result.exitReceipts?.length ? { exitReceipts: result.exitReceipts } : {}),
     ...errorFields(view),
   };
 }
@@ -1160,15 +1171,10 @@ const compactWaitEvent = (event, items) => {
  * backward compatibility; event-driven wait strips internal event IDs, body pointers,
  * empty notListed, and redundant settled items.
  */
-export function compactWait(result = {}, args = {}) {
+export function compactWait(result = {}) {
   const rawItems = Array.isArray(result.items) ? result.items : [];
-  const rawEvents = Array.isArray(result.events) ? result.events : [];
-  // A cursor resumes an event stream whose earlier terminal events were already delivered.
-  const snapshotFailures = (args.after && Array.isArray(result.events) ? [] : rawItems).filter(item => FAILED_WAIT_STATES.has(item.state)
-    && !rawEvents.some(event => FAILED_WAIT_STATES.has(event?.type)
-      && (event.taskKey && item.taskKey ? event.taskKey === item.taskKey : event.name === item.name)))
-    .map(item => failureEvent({}, item));
   if (!Array.isArray(result.events)) {
+    const snapshotFailures = rawItems.filter(item => FAILED_WAIT_STATES.has(item.state)).map(item => failureEvent({}, item));
     return {
       items: rawItems.map(compactAgent),
       ...(snapshotFailures.length ? { events: snapshotFailures } : {}),
@@ -1180,7 +1186,7 @@ export function compactWait(result = {}, args = {}) {
       timedOut: result.timedOut === true,
     };
   }
-  const events = [...rawEvents.map(event => compactWaitEvent(event, rawItems)), ...snapshotFailures];
+  const events = result.events.map(event => compactWaitEvent(event, rawItems));
   const notListed = Array.isArray(result.notListed) ? result.notListed : [];
   const allSettled = rawItems.length === 0 || rawItems.every(isSettledWaitItem);
   const hasActionableEvent = events.some(ev => ev && ['final', 'question', 'delivered', 'failed', 'cancelled', 'completed'].includes(ev.type));
@@ -1221,12 +1227,17 @@ export function compactCurrentWait(result = {}, args = {}) {
       const questionId = original.question_id ?? original.questionId;
       const id = original.submissionId ?? original.body?.submissionId;
       const submissionRef = original.submission_ref ?? original.submissionRef ?? (id ? `submission:${id}` : undefined);
+      const terminalReport = original.type === 'final' || original.type === 'delivered';
+      const showDelivery = terminalReport && (original.type === 'delivered' || original.reclaimed === true
+        || original.delivery !== 'delivered');
       return {
         ...event,
         ...(questionId ? { question_id: questionId } : {}),
         ...(original.taskKey ? { taskKey: original.taskKey } : {}),
         ...(submissionRef ? { submission_ref: submissionRef } : {}),
         ...(original.reportFile ? { reportFile: original.reportFile } : {}),
+        ...(showDelivery && original.delivery !== undefined ? { delivery: original.delivery } : {}),
+        ...(terminalReport && original.reclaimed === true ? { reclaimed: true } : {}),
       };
     }),
   };

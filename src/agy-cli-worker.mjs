@@ -4,22 +4,23 @@
 //   1. Attaches to Win32 Job Object cage and claims workerPid in turn.json + state.json.
 //   2. Enforces fail-closed proxy reachability BEFORE spawning `agy`.
 //   3. Spawns `agy` with clean proxy env + `FUTUREAIDE_MANAGED_CLI=1` parent callback env.
-//   4. Enforces single-turn timeout (`turn.timeoutMs`, default 30m), killing the entire
-//      process tree via `killProcessCage` on timeout or any terminal state.
+//   4. Reaps the process tree on terminal outcomes.
 import { compactSwitchLaunchRefusal, compactSwitchRefusal } from './compact-switch-managed.mjs';
 import { spawn } from 'node:child_process';
 import { appendFile, open, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { buildCliProxyEnv, checkProxyReachable, redactProxyCredentials } from './cli-proxy.mjs';
+import { publicRouteSummary, buildCliProxyEnv } from './cli-proxy.mjs';
+import { cliTurnConfig, resolveCliLaunchRoute } from './config.mjs';
 import { attachCurrentProcessToJobCage, killProcessCage } from './process-cage.mjs';
+import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
+import { openTurnFinalReceipt, watchTurnLines } from './turn-final-receipt.mjs';
 import { CALLBACK_EXIT_GRACE_MS, createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
+import { watchWorkerExit } from './worker-exit-signal.mjs';
 import {
   AGY_TURN_FILES,
   AGY_WORKER_ERROR_PREFIX,
-  CANCEL_CONFIRM_MS,
   WORKER_HEARTBEAT_MS,
   agyCallbackHandshakeError,
   applyAgyLine,
@@ -28,15 +29,18 @@ import {
   confirmTurnCage,
   createAgyTurnState,
   isAgyStateFileBusy,
-  killProcessTree,
   persistTurnCleanupPending,
-  resolveTurnTimeoutMs,
   writeJsonFile,
 } from './agy-cli-runner.mjs';
 
 const POLL_MS = 120;
 const STDERR_TAIL_BYTES = 4000;
 const STATE_PUBLISH_RETRY_MS = 30000;
+
+function nativeConversationId(event) {
+  return event.conversation_id ?? event.step_update?.conversation_id
+    ?? event.result?.conversation_id ?? event.init?.conversation_id;
+}
 
 async function readJsonOptional(filename) {
   try { return JSON.parse(await readFile(filename, 'utf8')); }
@@ -62,42 +66,11 @@ async function readInitialState(directory, turn) {
   }
 }
 
-function openFinalReceiptReader(turn, state) {
-  const caller = { ...turn.reportConfig?.callerEnv, ...turn.callerEnv, ...turn.reportConfig?.env };
-  const { FUTUREAIDE_ROSTER_PATH: roster, FUTUREAIDE_CALLER_OWNER_ID: owner } = caller;
-  const { agentId, taskId, requestId } = turn;
-  if (!path.isAbsolute(roster ?? '') || !owner || !agentId || !taskId || !requestId) return { found: () => false };
-  let db;
-  let query;
-  let warned = false;
-  return {
-    found() {
-      try {
-        db ??= new DatabaseSync(roster, { readOnly: true });
-        query ??= db.prepare(`SELECT 1 FROM submissions
-          WHERE agent=? AND task=? AND owner=? AND kind='report' AND final=1 LIMIT 1`);
-        return Boolean(query.get(agentId, taskId, owner));
-      } catch {
-        if (!warned) addWarning(state, 'agy-final-receipt-read-failed', 'The managed final report inbox could not be read.');
-        warned = true;
-        return false;
-      }
-    },
-    close() { db?.close(); },
-  };
-}
-
 function addWarning(state, code, error) {
   state.warnings = [
     ...(state.warnings ?? []),
     { code, message: String(error?.message ?? error).slice(0, 400), time: new Date().toISOString() },
   ];
-}
-
-function formatTimeoutLabel(ms) {
-  if (ms >= 60000 && ms % 60000 === 0) return `${ms / 60000}m`;
-  if (ms >= 1000) return `${Math.round((ms / 1000) * 10) / 10}s`;
-  return `${ms}ms`;
 }
 
 async function finalize(directory, state, {
@@ -106,17 +79,14 @@ async function finalize(directory, state, {
   stderrTail = '',
   spawnFailure,
   preflightError,
-  timeoutError,
   completedByProtocol,
   retryMs,
 }) {
   const outcome = cancelled ? { state: 'cancelled' } : completedByProtocol ? { state: 'ended' } : preflightError
     ? { state: 'failed', error: preflightError }
-    : timeoutError
-      ? { state: 'failed', error: timeoutError }
-      : spawnFailure
-        ? { state: 'failed', error: { code: 'agy-cli-spawn-failed', message: `${spawnFailure.slice(0, 700)} The turn never reached the model.` } }
-        : agyTurnOutcome({ state, exitCode, stderrTail });
+    : spawnFailure
+      ? { state: 'failed', error: { code: 'agy-cli-spawn-failed', message: `${spawnFailure.slice(0, 700)} The turn never reached the model.` } }
+      : agyTurnOutcome({ state, exitCode, stderrTail });
   const now = new Date().toISOString();
   delete state._streamingText;
   if (state.usage && (!Number.isFinite(state.usage.durationSec) || state.usage.durationSec <= 0) && state.startedAt) {
@@ -148,23 +118,16 @@ async function finalize(directory, state, {
 export async function runAgyTurn({
   directory,
   spawn: spawnImpl = spawn,
-  checkProxy = checkProxyReachable,
-  killTree = spawnImpl === spawn ? killProcessTree : async () => ({ ok: true }),
+  checkProxy,
   killCage = spawnImpl === spawn ? killProcessCage : async () => ({ ok: true, killed: [] }),
   sleep = delay,
   pollMs = POLL_MS,
   heartbeatMs = WORKER_HEARTBEAT_MS,
-  timeoutMs: overrideTimeoutMs,
-  timeoutMinutes: overrideTimeoutMinutes,
   statePublishRetryMs = STATE_PUBLISH_RETRY_MS,
   env = process.env,
 } = {}) {
   const turn = JSON.parse(await readFile(path.join(directory, AGY_TURN_FILES.turn), 'utf8'));
   const state = await readInitialState(directory, turn);
-  const timeoutMs = resolveTurnTimeoutMs({
-    timeoutMs: overrideTimeoutMs ?? (overrideTimeoutMinutes === undefined ? turn.timeoutMs : undefined),
-    timeoutMinutes: overrideTimeoutMinutes ?? turn.timeoutMinutes,
-  }) || Infinity;
   let child;
   const cageOptions = () => ({
     pids: Number.isSafeInteger(child?.pid) && child.pid > 0 && child.exitCode == null && child.signalCode == null ? [child.pid] : [],
@@ -187,22 +150,6 @@ export async function runAgyTurn({
   await writeJsonFile(directory, AGY_TURN_FILES.turn, turn, { retryMs: statePublishRetryMs });
   await writeJsonFile(directory, AGY_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
 
-  const route = turn.route ?? undefined;
-  if (route?.mode === 'proxy' && route.proxyUrl) {
-    const proxy = await checkProxy(route.proxyUrl);
-    if (!proxy.ok) {
-      return finish({
-        exitCode: null,
-        cancelled: false,
-        preflightError: {
-          code: 'proxy-unavailable',
-          notSent: true,
-          message: `Required proxy ${redactProxyCredentials(route.proxyUrl)} is unreachable (${redactProxyCredentials(proxy.error || 'TCP probe failed')}); agy was not spawned.`,
-        },
-      });
-    }
-  }
-
   const promptFile = path.join(directory, AGY_TURN_FILES.prompt);
   await writeFile(promptFile, String(turn.prompt ?? ''), 'utf8');
 
@@ -219,14 +166,40 @@ export async function runAgyTurn({
   const stdout = await open(path.join(directory, AGY_TURN_FILES.stdout), 'a');
   const stderr = await open(path.join(directory, AGY_TURN_FILES.stderr), 'a+');
   const exitGrace = createWorkerExitGrace();
-  const receipt = openFinalReceiptReader(turn, state);
+  using receipt = await openTurnFinalReceipt(turn, 'agy-cli', {
+    activeManagedRequestId, isCancelledRound,
+    onReadError: () => addWarning(state, 'agy-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
+  });
+  let conversationId = turn.resume ? turn.conversationId : undefined;
   const drain = createWorkerStdoutReader(path.join(directory, AGY_TURN_FILES.stdout), {
-    state, exitGrace, applyLine: applyAgyLine,
-    isSuccessfulResult: (kind, candidate) => (kind === 'result' && (candidate.turnCompleted || candidate.turnFailed))
+    state, exitGrace,
+    applyLine: watchTurnLines(applyAgyLine, state,
+      event => !conversationId || [nativeConversationId(event), event.step_update?.conversation_id]
+        .every(id => id == null || id === conversationId),
+      (event, kind) => {
+        const cid = nativeConversationId(event);
+        if ((kind === 'init' || kind === 'step_update') && typeof cid === 'string' && cid.trim()) conversationId ??= cid;
+      }),
+    isTerminalResult: (kind, candidate) => (kind === 'result' && (candidate.turnCompleted || candidate.turnFailed))
       || (kind === 'error' && candidate.turnFailed) || (kind === 'init' && candidate.callbackError),
   });
   const closeAll = () => Promise.allSettled([stdout.close(), stderr.close(), drain.close()]);
 
+  const blocked = await compactSwitchLaunchRefusal(turn, 'agy-cli');
+  if (blocked) {
+    await closeAll();
+    return finish({ exitCode: null, cancelled: false, preflightError: compactSwitchRefusal(blocked) });
+  }
+  const config = await cliTurnConfig(turn, env, 'agy-cli');
+  const route = await resolveCliLaunchRoute({ target: 'agy-cli', config, route: turn.route, env, checkProxy });
+  state.route = publicRouteSummary(route);
+  if (!route.ok) {
+    await closeAll();
+    return finish({ exitCode: null, cancelled: false, preflightError: {
+      code: route.code ?? 'proxy-unavailable', notSent: true,
+      message: route.error || 'agy proxy route is unavailable.',
+    } });
+  }
   const childEnv = buildCliProxyEnv(env, route, turn.reportConfig?.callerEnv, turn.callerEnv, turn.reportConfig?.env);
   childEnv.FUTUREAIDE_MANAGED_CLI = '1';
   childEnv.FUTUREAIDE_MANAGED_TARGET = 'agy-cli';
@@ -237,14 +210,7 @@ export async function runAgyTurn({
   childEnv.FUTUREAIDE_TURN_DIR = directory;
   childEnv.FUTUREAIDE_RUN_ID = String(turn.requestId || turn.taskId || '');
   const cwd = turn.workspace || directory;
-
-  let settled;
-  const finished = new Promise(resolve => { settled = resolve; });
-  const blocked = await compactSwitchLaunchRefusal(turn, 'agy-cli');
-  if (blocked) {
-    await closeAll();
-    return finish({ exitCode: null, cancelled: false, preflightError: compactSwitchRefusal(blocked) });
-  }
+  receipt?.beforeLaunch();
   try {
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...args], {
       cwd,
@@ -261,11 +227,14 @@ export async function runAgyTurn({
     });
   }
 
-  child.once('exit', code => settled({ code: code ?? null }));
-  child.once('error', error => settled({ code: null, spawnError: error }));
+  using childExit = watchWorkerExit(child, sleep, () => {
+    const executionEndedAt = new Date().toISOString();
+    state.executionEndedAt = executionEndedAt;
+    // The accepted result may already be the snapshot selected for publication.
+    if (exitGrace.completed) exitGrace.completed.executionEndedAt = executionEndedAt;
+  });
 
-  const turnStartedMs = Date.now();
-  state.executionStartedAt = new Date(turnStartedMs).toISOString();
+  state.executionStartedAt = new Date().toISOString();
   state.pid = Number.isSafeInteger(child.pid) ? child.pid : null;
   state.phase = 'running';
   state.heartbeatAt = new Date().toISOString();
@@ -283,7 +252,6 @@ export async function runAgyTurn({
 
   let lastBeat = Date.now();
   let result = null;
-  let timedOut = false;
   let finalReceipt = false;
   let shortDeadline = Infinity;
   let stderrSize = 0;
@@ -299,21 +267,20 @@ export async function runAgyTurn({
     stderrTail = buffer.subarray(0, bytesRead).toString('utf8');
     state.callbackError ??= agyCallbackHandshakeError(stderrTail);
   };
-  const remaining = () => shortDeadline !== Infinity ? shortDeadline - performance.now()
-    : exitGrace.completed ? exitGrace.remainingMs : timeoutMs - (Date.now() - turnStartedMs);
+  const remaining = () => shortDeadline !== Infinity ? shortDeadline - performance.now() : exitGrace.remainingMs;
   const cancelled = async () => {
     const marker = await readJsonOptional(path.join(directory, AGY_TURN_FILES.cancel));
     return marker?.stopped === true && marker.requestId === (turn.requestId ?? null);
   };
 
-  const refreshOutput = async (force = false) => {
+  const refreshOutput = async () => {
     try {
-      if (await drain({ force })) pendingState = true;
+      if (await drain()) pendingState = true;
       if (!state.callbackError) await observeStderr();
     } catch (error) {
       addWarning(state, 'agy-stream-read-failed', error);
     }
-    finalReceipt ||= receipt.found();
+    finalReceipt ||= receipt?.found() === true;
     if ((finalReceipt || state.callbackError || (!successfulResult() && state.turnFailed)) && shortDeadline === Infinity) {
       shortDeadline = performance.now() + CALLBACK_EXIT_GRACE_MS;
     }
@@ -323,15 +290,9 @@ export async function runAgyTurn({
       await refreshOutput();
       const now = Date.now();
       if (remaining() <= 0) {
-        result = await Promise.race([finished, Promise.resolve(null)]);
+        result = childExit.result;
         if (result) break;
         if (shortDeadline !== Infinity) break;
-        if (!successfulResult()) {
-          await refreshOutput(true);
-          if (remaining() > 0) continue;
-          timedOut = true;
-          break;
-        }
         return await finishWorkerExitGrace({
           child, killCage, cageOptions, closeAll,
           publish: async () => finalize(directory, exitGrace.completed,
@@ -345,41 +306,27 @@ export async function runAgyTurn({
       }
       if (pendingState) pendingState = !(await saveRunningState());
       const stepWait = Math.min(pollMs, 2 ** 31 - 1, Math.max(1, remaining()));
-      result = await Promise.race([finished, sleep(stepWait).then(() => null)]);
+      result = await childExit.wait(stepWait);
       if (result) break;
     }
 
-    if (timedOut) {
-      try { child.kill?.('SIGKILL'); } catch { /* ignore */ }
-      if (Number.isSafeInteger(child?.pid) && child.pid > 0) {
-        await killTree(child.pid).catch(() => undefined);
-      }
-      await killCage(cageOptions()).catch(() => undefined);
-      result = await Promise.race([finished, sleep(Math.min(2000, CANCEL_CONFIRM_MS)).then(() => ({ code: null }))]);
-    }
-
     await reap();
-    result ??= await Promise.race([finished, Promise.resolve(null)]);
+    result ??= childExit.result;
     try {
       await drain({ final: true });
       await observeStderr();
     } catch (error) {
       addWarning(state, 'agy-stream-read-failed', error);
     }
-    finalReceipt ||= receipt.found();
-    const completedByProtocol = finalReceipt || (!timedOut && successfulResult());
+    finalReceipt ||= receipt?.found() === true;
+    const completedByProtocol = finalReceipt || successfulResult();
     const spawnError = result?.spawnError;
     return await finalize(directory, successfulResult() && completedByProtocol ? exitGrace.completed : state, {
       exitCode: result?.code ?? null, cancelled: await cancelled(), stderrTail, completedByProtocol,
       retryMs: statePublishRetryMs,
-      ...(timedOut ? { timeoutError: {
-        code: 'turn-timeout',
-        message: `Antigravity CLI turn exceeded timeout (${formatTimeoutLabel(timeoutMs)}); process tree was terminated.`,
-      } } : {}),
       ...(spawnError ? { spawnFailure: `The Antigravity CLI could not be started: ${String(spawnError.message ?? spawnError)}` } : {}),
     });
   } finally {
-    receipt.close?.();
     await closeAll();
   }
 }

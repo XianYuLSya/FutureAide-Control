@@ -332,6 +332,7 @@ async function fixture(t, name, mode, timeoutMs) {
   await writeFile(path.join(directory, 'prompt.txt'), 'Offline X01 input');
   await writeFile(path.join(directory, 'turn.json'), JSON.stringify({
     requestId, sessionId, workspace: directory, command: process.execPath,
+    routeConfig: { cliRoutes: { [`${name}-cli`]: 'direct' } },
     args: [script, directory, mode, JSON.stringify(frames), String(report?.port ?? 0), staged ? 'staged' : 'prompt'],
     timeoutMs, mcpServer: 'mock_mcp', prompt: 'Offline X01 input',
     ...(staged ? { stagedControl: true, selectedModel: 'fixture-model', selectedEffort: 'high', inputUuid: randomUUID() } : {}),
@@ -489,13 +490,15 @@ for (const name of Object.keys(hosts)) {
     });
   }
 
-  test(`X01 ${name} abnormal terminal does not extend the original timeout`, async t => {
+  test(`X01 ${name} abnormal native terminal reaps the worker without a task deadline`, async t => {
     const f = await fixture(t, name, 'error-hang', 1300);
     await assertWorkerExit(f.worker);
     const state = await f.read('state.json');
     assert.equal(state.state, 'failed');
-    assert.equal(state.error.code, name === 'agy' ? 'agy-cli-turn-failed' : 'turn-timeout');
-    assert.ok(Date.parse(state.endedAt) - Date.parse(state.startedAt) < 5000);
+    assert.equal(state.error.code, f.error);
+    const elapsed = Date.parse(state.endedAt) - Date.parse(state.startedAt);
+    assert.ok(elapsed < 8000, 'native terminal grace is bounded');
+    if (name !== 'agy') assert.ok(elapsed > 1300, 'the old task limit did not cause the failure');
     assert.ok(!isProcessAlive(state.pid));
   });
 

@@ -39,8 +39,8 @@ test('the surface carries the management tools and no reporting tools of its own
   try {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(tool => tool.name), [
-      'futureaide_run', 'futureaide_wait', 'futureaide_answer', 'futureaide_list',
-      'futureaide_board', 'futureaide_team', 'futureaide_status', 'futureaide_inspect',
+      'fac_run', 'fac_wait', 'fac_answer', 'fac_list',
+      'fac_board', 'fac_team', 'fac_status', 'fac_inspect',
     ]);
     for (const { inputSchema } of tools) {
       assert.equal(inputSchema.additionalProperties, false);
@@ -91,7 +91,7 @@ test('current and cached status calls expose configured models while their backe
   for (const options of [{}, { surface: 'v2.4', contract: null }]) {
     const { client, close } = await inMemory(undefined, management, options);
     try {
-      const response = await client.callTool({ name: 'futureaide_status', arguments: { detail: true } });
+      const response = await client.callTool({ name: 'fac_status', arguments: { detail: true } });
       assert.deepEqual(JSON.parse(response.content[0].text), {
         ready: false, backends: ['codex-cli'], capacity: {},
         modelCatalog: { 'agy-cli': { models: ['second', 'first'], defaultModel: 'first' } },

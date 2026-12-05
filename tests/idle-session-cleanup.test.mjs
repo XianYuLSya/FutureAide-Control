@@ -477,7 +477,7 @@ test('a late question on a failed round is delivered without reopening it', asyn
     assert.equal(f.record('lead').task.taskId, asked.taskId);
     const questionNotices = () => f.notices.filter(notice => notice.includes('Which input should I use?'));
     assert.equal(questionNotices().length, 1);
-    assert.doesNotMatch(questionNotices()[0], /futureaide_answer\b/);
+    assert.doesNotMatch(questionNotices()[0], /fac_answer\b/);
     await assert.rejects(f.answer(lead, 'Use the backup input.'), { code: 'round-finished' });
     assert.equal(f.codex.inputs().length, writes);
 
@@ -564,13 +564,13 @@ test('an unhinted monitor drains old-task callbacks without attaching them to th
     assert.deepEqual(f.store.pendingSubmissions(lead.agentId, stopped.task.taskId), []);
     const recovered = f.notices.filter(text => text.includes('from the old task.'));
     assert.equal(recovered.length, 2);
-    assert.doesNotMatch(recovered.join('\n'), /futureaide_answer\b/);
+    assert.doesNotMatch(recovered.join('\n'), /fac_answer\b/);
     assert.equal(f.record('lead').task.taskId, newTaskId);
     assert.equal(f.record('lead').task.reports?.some(report => report.final), false);
     const receipt = await f.service.submitToParent({ kind: 'ask', message: 'Question from the new task.' }, extra(lead.threadId));
     assert.equal(receipt.taskId, newTaskId);
     await f.poll(lead);
-    assert.match(f.notices.join('\n'), /Question from the new task\.[\s\S]*futureaide_answer\b/);
+    assert.match(f.notices.join('\n'), /Question from the new task\.[\s\S]*fac_answer\b/);
   } finally { f.service.close(); }
 });
 
@@ -942,7 +942,7 @@ for (const release of ['waiting', 'complete']) {
       assert.deepEqual(f.store.pendingSubmissions(lead.agentId, done.task.taskId), []);
       assert.match(f.notices.join('\n'), /Persisted report/);
       assert.match(f.notices.join('\n'), /旧轮次提问：\nObsolete question/);
-      assert.doesNotMatch(f.notices.join('\n'), /futureaide_answer\b/);
+      assert.doesNotMatch(f.notices.join('\n'), /fac_answer\b/);
       assert.equal(f.record('lead').state, 'cancelled');
     } finally { f.service.close(); }
   });

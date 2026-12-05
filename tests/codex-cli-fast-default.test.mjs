@@ -147,6 +147,7 @@ test('startCodexTurn records the resolved service tier in turn.json', async (t) 
       requestId: `req-${item.name}`,
       message: 'hello',
       ...item.input,
+      config: { ...item.input.config, cliRoutes: { 'codex-cli': 'direct' } },
     }, {
       spawnWorker,
       env: item.env,
@@ -190,7 +191,7 @@ test('named profiles inherit and override Codex service tiers for fresh and resu
     for (const [profileField, baseTier, profileTier] of cases) {
       const name = `${baseField}-${baseTier}-${profileField}-${profileTier}`;
       await t.test(name, async () => {
-        await writeFile(configFile, JSON.stringify({ [baseField]: baseTier }));
+        await writeFile(configFile, JSON.stringify({ [baseField]: baseTier, cliRoutes: { 'codex-cli': 'direct' } }));
         await writeFile(profileFile, JSON.stringify({ workspace, [profileField]: profileTier }));
         assert.equal((await loadConfig(configFile))[baseField], baseTier);
         const config = await loadConfig(configFile, 'local');

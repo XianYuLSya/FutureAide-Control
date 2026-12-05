@@ -1,6 +1,6 @@
 {
   "name": "futureaide-control",
-  "version": "2.7.1",
+  "version": "3.0.0",
   "description": "Dispatch named headless subagents across Antigravity, Codex, and Claude using codex-cli, claude-cli, and agy-cli. Collect reports, work in isolated Git worktrees, and manage team members.",
   "author": {
     "name": "FutureAide"
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "FutureAide Control",
     "shortDescription": "Antigravity / Codex / Claude 跨端调度 codex-cli、claude-cli、agy-cli 无头子代理军团。",
-    "longDescription": "在 Antigravity、Codex 和 Claude 中按名字调度无头子代理。支持 Git worktree 隔离与合入、父子问答和报告、等待失败提醒、团队黑板和可配置任务时限。适用于 Windows，需 Node.js 24.14 或更新版本。",
+    "longDescription": "在 Antigravity、Codex 和 Claude 中按名字调度无头子代理。支持 Git worktree 隔离与合入、父子问答和报告、等待失败提醒和团队黑板。适用于 Windows，需 Node.js 24.14 或更新版本。",
     "developerName": "FutureAide",
     "category": "Productivity",
     "capabilities": [

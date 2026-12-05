@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,6 @@ import {
   checkProxyReachable,
   normalizeProxySpec,
   publicRouteSummary,
-  readFaswitchRoute,
   resolveCliRoute,
 } from '../src/cli-proxy.mjs';
 import { probeAgyCli } from '../src/agy-cli-runner.mjs';
@@ -21,8 +21,28 @@ import { probeCodexCli } from '../src/codex-cli-runner.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 
-async function startTcpServer() {
-  const server = net.createServer(socket => socket.end());
+async function startProxyServer() {
+  const server = http.createServer((_req, res) => res.writeHead(405).end());
+  const sockets = new Set();
+  function track(socket) {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  }
+  server.on('connection', track);
+  server.on('connect', (req, downstream, head) => {
+    const target = /^127\.0\.0\.1:(\d+)$/.exec(req.url);
+    if (!target) return downstream.destroy();
+    const upstream = net.connect({ host: '127.0.0.1', port: Number(target[1]) });
+    track(upstream);
+    downstream.once('close', () => upstream.destroy());
+    upstream.once('close', () => downstream.destroy());
+    upstream.once('error', () => downstream.destroy());
+    upstream.once('connect', () => {
+      downstream.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      upstream.pipe(downstream).pipe(upstream);
+    });
+  });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -30,46 +50,18 @@ async function startTcpServer() {
   const { port } = server.address();
   return {
     port,
-    close: () => new Promise(resolve => server.close(resolve)),
+    close: () => new Promise(resolve => {
+      for (const socket of sockets) socket.destroy();
+      server.close(resolve);
+    }),
   };
 }
 
 async function getClosedPort() {
-  const temp = await startTcpServer();
+  const temp = await startProxyServer();
   const { port } = temp;
   await temp.close();
   return port;
-}
-
-async function makeFaswitchFixture(root, {
-  profileId = '1b37fed7-2a5d-4b5a-976b-8571bbcde341',
-  profileName = 'xiayuip-win',
-  codexHome = path.join(root, 'codex-home'),
-  accountProfileId = profileId,
-  activationState = 'active',
-  activationProfileId = profileId,
-  port,
-  node = 'fa:clash-verge-rev:b5ded46ce7:XiaYuip-Windows',
-} = {}) {
-  await mkdir(path.join(root, 'state'), { recursive: true });
-  await mkdir(path.join(root, 'runtime'), { recursive: true });
-  await writeFile(path.join(root, 'state', 'current-profile.json'), JSON.stringify({
-    schema_version: 2,
-    active: { profile_id: profileId, name: profileName },
-    roots: { home: codexHome },
-  }));
-  await writeFile(path.join(root, 'state', 'current-accounts.json'), JSON.stringify({
-    schema_version: 1,
-    codex: { profile_id: accountProfileId },
-  }));
-  await writeFile(path.join(root, 'runtime', 'proxy-activation.json'), JSON.stringify({
-    schema_version: 2,
-    state: activationState,
-    profile_id: activationProfileId,
-    port,
-    node,
-    pid: process.pid,
-  }));
 }
 
 test('normalizeProxySpec accepts ports, URLs, direct, and route objects and rejects invalid inputs', () => {
@@ -78,82 +70,37 @@ test('normalizeProxySpec accepts ports, URLs, direct, and route objects and reje
   assert.deepEqual(normalizeProxySpec('socks5://127.0.0.1:7897'), { mode: 'proxy', proxyUrl: 'socks5://127.0.0.1:7897', port: 7897 });
   assert.deepEqual(normalizeProxySpec('direct'), { mode: 'direct', proxyUrl: null, port: null });
   assert.deepEqual(normalizeProxySpec({ port: 17913 }), { mode: 'proxy', proxyUrl: 'http://127.0.0.1:17913', port: 17913 });
+  assert.deepEqual(normalizeProxySpec({ proxyUrl: 'https://127.0.0.1', port: '443' }),
+    { mode: 'proxy', proxyUrl: 'https://127.0.0.1', port: 443 });
   assert.deepEqual(normalizeProxySpec({ mode: 'direct' }), { mode: 'direct', proxyUrl: null, port: null });
   assert.equal(normalizeProxySpec(''), undefined);
+  for (const value of ['auto', 'none', 'off', 'false', false, { mode: 'off' }, { mode: 'proxy', proxy: 'direct' }]) {
+    assert.throws(() => normalizeProxySpec(value), { code: 'invalid-proxy-config' });
+  }
 
   assert.throws(() => normalizeProxySpec(0), /Invalid proxy port/);
   assert.throws(() => normalizeProxySpec(70000), /Invalid proxy port/);
   assert.throws(() => normalizeProxySpec('ftp://127.0.0.1:8080'), /Unsupported proxy protocol/);
   assert.throws(() => normalizeProxySpec('not-a-url'), /Invalid proxy URL/);
+  assert.throws(() => normalizeProxySpec({ proxyUrl: 'https://127.0.0.1', port: 8080 }), { code: 'invalid-proxy-config' });
 });
 
-test('resolveCliRoute follows FAswitch 3.2 active profile & port and fails closed on mismatch or inactive proxy', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'fa-cli-proxy-'));
-  const proxy = await startTcpServer();
-  try {
-    await makeFaswitchFixture(dir, { port: proxy.port });
-    const route = await resolveCliRoute({
-      target: 'codex-cli',
-      config: { faswitchHome: dir },
-      env: {},
-    });
+test('each backend uses its own environment binding', async () => {
+  const env = { FUTUREAIDE_CODEX_CLI_PROXY_PORT: '8111', FUTUREAIDE_CLAUDE_CLI_PROXY: 'direct', FUTUREAIDE_AGY_CLI_PROXY_PORT: '8222' };
+  for (const [target, port] of [['codex-cli', 8111], ['claude-cli', null], ['agy-cli', 8222]]) {
+    const route = await resolveCliRoute({ target, env, checkProxy: async () => ({ ok: true }) });
     assert.equal(route.ok, true);
-    assert.equal(route.source, 'faswitch');
-    assert.equal(route.mode, 'proxy');
-    assert.equal(route.profileName, 'xiayuip-win');
-    assert.equal(route.port, proxy.port);
-    assert.equal(route.proxyUrl, `http://127.0.0.1:${proxy.port}`);
-    assert.equal(route.node, 'fa:clash-verge-rev:b5ded46ce7:XiaYuip-Windows');
-    assert.equal(publicRouteSummary(route).profile, 'xiayuip-win');
-
-    // Profile mismatch between current-profile.json and proxy-activation.json -> fail closed
-    await makeFaswitchFixture(dir, { port: proxy.port, activationProfileId: 'other-profile-id' });
-    const mismatch = await resolveCliRoute({
-      target: 'codex-cli',
-      config: { faswitchHome: dir },
-      env: {},
-    });
-    assert.equal(mismatch.ok, false);
-    assert.equal(mismatch.code, 'faswitch-profile-mismatch');
-
-    // Proxy inactive -> fail closed
-    await makeFaswitchFixture(dir, { port: proxy.port, activationState: 'inactive' });
-    const inactive = await resolveCliRoute({
-      target: 'codex-cli',
-      config: { faswitchHome: dir },
-      env: {},
-    });
-    assert.equal(inactive.ok, false);
-    assert.equal(inactive.code, 'faswitch-proxy-inactive');
-
-    // Closed port -> fail closed
-    const closedPort = await getClosedPort();
-    await makeFaswitchFixture(dir, { port: closedPort });
-    const unreachable = await resolveCliRoute({
-      target: 'codex-cli',
-      config: { faswitchHome: dir },
-      env: {},
-    });
-    assert.equal(unreachable.ok, false);
-    assert.equal(unreachable.code, 'proxy-unavailable');
-    assert.equal(unreachable.port, closedPort);
-  } finally {
-    await proxy.close();
-    await rm(dir, { recursive: true, force: true });
+    assert.equal(route.port, port);
   }
 });
 
-test('resolveCliRoute honors manual port/URL/direct overrides ahead of FAswitch and verifies TCP reachability', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'fa-cli-manual-'));
-  const manualProxy = await startTcpServer();
+test('resolveCliRoute honors manual port/URL/direct overrides and verifies proxy readiness', async () => {
+  const manualProxy = await startProxyServer();
   const closedPort = await getClosedPort();
   try {
-    // Even if FAswitch is broken/inactive, explicit manual binding overrides it.
-    await makeFaswitchFixture(dir, { port: closedPort, activationState: 'inactive' });
-
     const viaConfig = await resolveCliRoute({
       target: 'codex-cli',
-      config: { faswitchHome: dir, cliRoutes: { 'codex-cli': manualProxy.port } },
+      config: { cliRoutes: { 'codex-cli': manualProxy.port } },
       env: {},
     });
     assert.equal(viaConfig.ok, true);
@@ -164,17 +111,17 @@ test('resolveCliRoute honors manual port/URL/direct overrides ahead of FAswitch 
     // Env overrides config.cliRoutes
     const viaEnv = await resolveCliRoute({
       target: 'codex-cli',
-      config: { faswitchHome: dir, cliRoutes: { 'codex-cli': closedPort } },
+      config: { cliRoutes: { 'codex-cli': closedPort } },
       env: { FUTUREAIDE_CODEX_CLI_PROXY: String(manualProxy.port) },
     });
     assert.equal(viaEnv.ok, true);
     assert.equal(viaEnv.source, 'manual');
     assert.equal(viaEnv.port, manualProxy.port);
 
-    // Explicit direct skips TCP probe and disables proxy injection
+    // Explicit direct skips the protocol probe and disables proxy injection.
     const viaDirect = await resolveCliRoute({
       target: 'codex-cli',
-      config: { faswitchHome: dir, codexCliProxy: 'direct' },
+      config: { codexCliProxy: 'direct' },
       env: {},
     });
     assert.equal(viaDirect.ok, true);
@@ -185,7 +132,7 @@ test('resolveCliRoute honors manual port/URL/direct overrides ahead of FAswitch 
     // Manual override pointing at closed port still fails closed
     const badManual = await resolveCliRoute({
       target: 'codex-cli',
-      config: { faswitchHome: dir, codexCliProxyPort: closedPort },
+      config: { codexCliProxyPort: closedPort },
       env: {},
     });
     assert.equal(badManual.ok, false);
@@ -193,7 +140,6 @@ test('resolveCliRoute honors manual port/URL/direct overrides ahead of FAswitch 
     assert.equal(badManual.source, 'manual');
   } finally {
     await manualProxy.close();
-    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -227,17 +173,20 @@ test('buildCliProxyEnv replaces stale parent proxy vars and preserves loopback N
   assert.equal(direct.ALL_PROXY, undefined);
 });
 
-test('loadConfig validates and inherits cliRoutes, faswitchHome, and codexCliProxyPort', async () => {
+test('loadConfig validates and inherits cliRoutes and codexCliProxyPort while ignoring obsolete settings', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa-cli-cfg-'));
   const cfgPath = path.join(dir, 'config.json');
   try {
     await writeFile(cfgPath, JSON.stringify({
-      faswitchHome: dir,
+      obsoleteProxyHome: false,
+      obsoleteWakeSetting: dir,
       codexCliProxyPort: 17913,
       cliRoutes: { 'codex-cli': 'http://127.0.0.1:17913', antigravity: 'direct' },
     }));
     const loaded = await loadConfig(cfgPath);
-    assert.equal(loaded.faswitchHome, dir);
+    assert.equal(Object.hasOwn(loaded, 'obsoleteProxyHome'), false);
+    assert.equal(Object.hasOwn(loaded, 'obsoleteWakeSetting'), false);
+    assert.equal(loaded.requireProxy, true);
     assert.equal(loaded.codexCliProxyPort, 17913);
     assert.deepEqual(loaded.cliRoutes, { 'codex-cli': 'http://127.0.0.1:17913', antigravity: 'direct' });
 
@@ -249,12 +198,15 @@ test('loadConfig validates and inherits cliRoutes, faswitchHome, and codexCliPro
 });
 
 test('checkProxyReachable detects listening vs closed loopback ports', async () => {
-  const server = await startTcpServer();
+  const server = await startProxyServer();
   const closedPort = await getClosedPort();
   try {
     const ok = await checkProxyReachable(`http://127.0.0.1:${server.port}`);
     assert.equal(ok.ok, true);
     assert.equal(ok.port, server.port);
+    assert.equal(ok.listenerPid, process.pid);
+    const mismatch = await checkProxyReachable(`http://127.0.0.1:${server.port}`, { expectedPort: closedPort });
+    assert.equal(mismatch.code, 'invalid-proxy-config');
     const bad = await checkProxyReachable(`http://127.0.0.1:${closedPort}`, { timeoutMs: 300 });
     assert.equal(bad.ok, false);
   } finally {
@@ -262,10 +214,12 @@ test('checkProxyReachable detects listening vs closed loopback ports', async () 
   }
 });
 
-test('readFaswitchRoute returns present:false when FAswitch directory does not exist', async () => {
-  const missing = path.join(tmpdir(), `no-faswitch-${Date.now()}`);
-  const result = await readFaswitchRoute({ faswitchHome: missing, env: {} });
-  assert.equal(result.present, false);
+test('unbound backends refuse dispatch without an endpoint probe', async () => {
+  for (const target of ['codex-cli', 'claude-cli', 'agy-cli']) {
+    const route = await resolveCliRoute({ target, env: { HTTP_PROXY: 'http://localhost:7897', FUTUREAIDE_CLI_PROXY: 'direct' },
+      checkProxy: () => assert.fail('Unbound route attempted a proxy probe') });
+    assert.equal(route.code, 'proxy-required');
+  }
 });
 
 test('Antigravity CLI binds port 7901 and checks it in status for all backends', async t => {
@@ -273,7 +227,7 @@ test('Antigravity CLI binds port 7901 and checks it in status for all backends',
   const configFile = path.join(dir, 'config.json');
   await writeFile(configFile, JSON.stringify({ cliRoutes: { 'codex-cli': 'direct', 'claude-cli': 'direct' } }));
   const seen = [];
-  const service = createScopedAgents({ workspace: dir, stateDirectory: dir, configFile, faswitchHome: dir,
+  const service = createScopedAgents({ workspace: dir, stateDirectory: dir, configFile,
     cliRoutes: { 'codex-cli': 'direct', 'claude-cli': 'direct' },
   }, {
     checkCliProxy: async url => { seen.push(url); return { ok: true }; },
@@ -324,19 +278,18 @@ test('createClaudeCliBackend forwards config, cliPath and resolveRoute into prob
   const probeArgs = [];
   const modelArgs = [];
   const startArgs = [];
-  const fakeFaswitch = path.resolve('fixture-faswitch');
   const fakeWorkspace = path.resolve('fixture-repo');
   const fakeState = path.resolve('fixture-state');
   const fakeCliPath = path.resolve('fixture-claude.exe');
   const resolvedRoute = {
     ok: true,
-    source: 'faswitch',
+    source: 'manual',
     mode: 'proxy',
     proxyUrl: 'http://user:secret@127.0.0.1:17900',
     port: 17900,
     profileName: 'claude-team',
   };
-  const fakeConfig = { faswitchHome: fakeFaswitch, claudeCliPath: fakeCliPath, requireProxy: true };
+  const fakeConfig = { claudeCliPath: fakeCliPath, requireProxy: true };
   const fakeResolveRoute = async () => resolvedRoute;
   const record = {
     agentId: 'agent-1', ownerId: 'owner-1', name: 'helper', sessionId: 'sess-1',
@@ -373,7 +326,7 @@ test('createClaudeCliBackend forwards config, cliPath and resolveRoute into prob
   });
   const probed = await backend.probe();
   assert.deepEqual(probed.route, {
-    source: 'faswitch',
+    source: 'manual',
     mode: 'proxy',
     profile: 'claude-team',
     port: 17900,
@@ -382,21 +335,19 @@ test('createClaudeCliBackend forwards config, cliPath and resolveRoute into prob
   await backend.models();
   await backend.deliver({ requestId: 'req-route-1', message: 'Check route forwarding' });
 
-  assert.equal(probeArgs.length, 1);
-  assert.deepEqual(probeArgs[0], [{ cliPath: fakeCliPath, config: fakeConfig, resolveRoute: fakeResolveRoute }]);
+  assert.equal(probeArgs.length, 3);
+  for (const args of probeArgs) assert.deepEqual(args, [{ cliPath: fakeCliPath, config: fakeConfig, resolveRoute: fakeResolveRoute }]);
   assert.equal(modelArgs.length, 1);
   assert.deepEqual(modelArgs[0], {
     cli: fakeCliPath,
     workspace: fakeWorkspace,
-    route: resolvedRoute,
     config: fakeConfig,
     resolveRoute: fakeResolveRoute,
   });
   assert.equal(startArgs.length, 1);
-  assert.deepEqual(startArgs[0][1], { resolveRoute: fakeResolveRoute, route: resolvedRoute });
+  assert.deepEqual(startArgs[0][1], { resolveRoute: fakeResolveRoute });
 
-  // Backward compatibility: no config/resolveRoute -> probeClaudeCli() called with 0 args,
-  // probe() omits route when absent, models() passes only cli/workspace, and startClaudeTurn gets undefined deps.
+  // Probe and launch accept injected runners without route configuration.
   const bareProbeArgs = [];
   const bareModelArgs = [];
   const bareStartArgs = [];
@@ -418,8 +369,8 @@ test('createClaudeCliBackend forwards config, cliPath and resolveRoute into prob
   assert.equal(Object.hasOwn(bareProbed, 'route'), false);
   await bareBackend.models();
   await bareBackend.deliver({ requestId: 'req-bare-1', message: 'Bare dispatch' });
-  assert.deepEqual(bareProbeArgs, [[]]);
-  assert.deepEqual(bareModelArgs, [{ cli: 'claude.exe', workspace: fakeWorkspace }]);
+  assert.deepEqual(bareProbeArgs, [[{}], [{}], [{}]]);
+  assert.deepEqual(bareModelArgs, [{ cli: 'claude.exe', workspace: fakeWorkspace, config: undefined, resolveRoute: undefined }]);
   assert.equal(bareStartArgs[0][1], undefined);
 });
 
@@ -482,28 +433,21 @@ test('createClaudeCliBackend clears failed preflight promises so subsequent prob
   });
   const recoveredModels = await backend.models();
   assert.equal(recoveredModels.default.model, 'claude-sonnet-4-6');
-  assert.equal(attempt, 4, 'recovered preflight promise is cached once healthy');
+  assert.equal(attempt, 5, 'model discovery checks again after a successful status');
   assert.equal(discoverCalls, 1);
 });
 
 test('discoverClaudeModels injects resolved proxy env and fails closed when proxy is unreachable', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa-claude-models-'));
-  const proxy = await startTcpServer();
+  const proxy = await startProxyServer();
   const closedPort = await getClosedPort();
   const syntheticPath = path.resolve('fixture-system-bin');
   try {
-    await makeFaswitchFixture(dir, { port: proxy.port });
-    await writeFile(path.join(dir, 'state', 'current-accounts.json'), JSON.stringify({
-      schema_version: 1,
-      claude: { profile_id: '1b37fed7-2a5d-4b5a-976b-8571bbcde341' },
-      codex: { profile_id: '1b37fed7-2a5d-4b5a-976b-8571bbcde341' },
-    }));
-
     const spawnCalls = [];
     const catalog = await discoverClaudeModels({
       cli: 'claude.exe',
       workspace: dir,
-      config: { faswitchHome: dir, requireProxy: true },
+      config: { claudeCliProxyPort: proxy.port, requireProxy: true },
       env: {
         PATH: syntheticPath,
         HTTP_PROXY: 'http://127.0.0.1:7897',
@@ -524,23 +468,25 @@ test('discoverClaudeModels injects resolved proxy env and fails closed when prox
     assert.equal(childEnv.https_proxy, `http://127.0.0.1:${proxy.port}`);
     assert.match(childEnv.NO_PROXY, /127\.0\.0\.1/);
 
-    // Explicit rejected proxy route (even with a listening port) must fail closed without spawning
+    // A stale route cannot authorize dispatch without a current binding.
     let spawnedOnRejected = 0;
     await assert.rejects(
       () => discoverClaudeModels({
         cli: 'claude.exe',
         workspace: dir,
+        config: {},
         route: {
           ok: false,
+          source: 'manual',
           mode: 'proxy',
           proxyUrl: `http://127.0.0.1:${proxy.port}`,
           port: proxy.port,
-          code: 'faswitch-profile-mismatch',
-          error: 'Profile mismatch',
+          code: 'proxy-unavailable',
+          error: 'Endpoint unavailable',
         },
         spawn: () => { spawnedOnRejected += 1; return createFakeCatalogChild(); },
       }),
-      err => err.code === 'faswitch-profile-mismatch',
+      err => err.code === 'proxy-required',
     );
     assert.equal(spawnedOnRejected, 0);
 
@@ -550,7 +496,7 @@ test('discoverClaudeModels injects resolved proxy env and fails closed when prox
       cli: 'claude.exe',
       workspace: dir,
       route: null,
-      config: { faswitchHome: dir, requireProxy: true },
+      config: { claudeCliProxyPort: proxy.port, requireProxy: true },
       env: { PATH: syntheticPath, HTTP_PROXY: 'http://127.0.0.1:7897' },
       spawn: (cmd, args, opts) => {
         nullRouteCalls.push({ cmd, args, opts });
@@ -573,9 +519,10 @@ test('discoverClaudeModels injects resolved proxy env and fails closed when prox
     );
     assert.equal(spawnedOnDead, 0);
 
-    // Backward compatibility: calling with only { cli, workspace } does not require proxy resolution
+    // Explicit direct still supports model listing with no proxy.
     const bareCalls = [];
     const bareCatalog = await discoverClaudeModels({
+      config: { cliRoutes: { 'claude-cli': 'direct' } },
       cli: 'claude.exe',
       workspace: dir,
       env: { PATH: syntheticPath },
@@ -594,8 +541,7 @@ test('discoverClaudeModels injects resolved proxy env and fails closed when prox
 
 test('probeClaudeCli, startClaudeTurn, probeAgyCli and probeCodexCli enforce requireProxy fail-closed on direct calls', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa-require-proxy-'));
-  const missingFaswitch = path.join(dir, 'absent-faswitch');
-  const strictConfig = { faswitchHome: missingFaswitch, requireProxy: true };
+  const strictConfig = { requireProxy: true };
   const sessionUuid = '11111111-2222-4333-8444-555555555555';
   let cliSpawned = 0;
   try {

@@ -23,18 +23,18 @@ export function createWorkerExitGrace() {
 }
 
 export function createWorkerStdoutReader(filename, {
-  state, exitGrace, applyLine, isSuccessfulResult, onLine,
+  state, exitGrace, applyLine, isTerminalResult, onLine,
 }, options) {
   let offset = 0;
   let pending = Buffer.alloc(0);
   let handle;
   let statBackoff = 0;
   let nextStatAt = 0;
-  let resultNeedsTerminator = false;
+  let tailNeedsTerminator = false;
   const fold = line => {
     const blank = line === '' || line === '\r';
-    if (resultNeedsTerminator) {
-      resultNeedsTerminator = false;
+    if (tailNeedsTerminator) {
+      tailNeedsTerminator = false;
       if (blank) return 0;
     }
     if (!line.trim()) {
@@ -47,7 +47,7 @@ export function createWorkerStdoutReader(filename, {
       return 0;
     }
     const { kind } = applyLine(state, line);
-    if (isSuccessfulResult(kind, state)) exitGrace.accept(state);
+    if (isTerminalResult(kind, state)) exitGrace.accept(state);
     onLine?.(line, kind);
     return 1;
   };
@@ -86,20 +86,19 @@ export function createWorkerStdoutReader(filename, {
         applied += fold(line);
       }
     }
-    if (pending.length && (final || (offset !== previousOffset && !exitGrace.completed))) {
+    if (pending.length && (final || (!exitGrace.completed && (force || offset !== previousOffset)))) {
       const line = pending.toString('utf8');
-      // A live tail can be an incomplete frame. Probe new bytes on a copy so only
-      // a successful result is consumed before a newline or EOF arrives.
+      // Probe on a copy so only a complete native result commits a live tail.
       let consume = final;
       if (!consume && line.trimEnd().endsWith('}') && applyLine.canReadLiveLine?.(state, line) !== false) {
         const trial = structuredClone(state);
         const { kind } = applyLine(trial, line);
-        consume = isSuccessfulResult(kind, trial);
+        consume = isTerminalResult(kind, trial);
       }
       if (consume) {
         pending = Buffer.alloc(0);
         applied += fold(line);
-        resultNeedsTerminator = !final;
+        tailNeedsTerminator = !final;
       }
     }
     if (final) await close();

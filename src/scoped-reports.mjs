@@ -21,7 +21,7 @@ import { finalReportReady, treeReleaseText, finalReportDeadline, TREE_RELEASE_MS
 import { presentedNativeQuestion } from './report-contract.mjs';
 import { readCodexOwnerTurns, readCodexOwnerItems } from './codex-notify.mjs';
 import { threadFromResult, callingThread, ownerIdForSource, ownerIdFor } from './calling-context.mjs';
-import { retryDelayMs } from './scoped-monitor.mjs';
+import { noticeDue, retryDelayMs } from './scoped-monitor.mjs';
 import { legacyAntigravityFinalReady, readsWaitReceipt, retainedWaitMember } from './scoped-wait.mjs';
 import { submitFeedback, feedbackRecordError } from './feedback-client.mjs';
 
@@ -444,7 +444,7 @@ export function createScopedReports({
 
   // The submission owns delivery after absorption too. Current task bodies and
   // archives supply legacy evidence by submission ID, never a second sender.
-  async function drainSubmissions(record, { currentOnly = false, readOnDemand = false } = {}) {
+  async function drainSubmissions(record, { currentOnly = false, readOnDemand = false, dueOnly = false } = {}) {
     if (record.closed || (currentOnly && !record.task)) return;
     const task = record.task;
     if (store.reconcileFinalDeliveries(record)) mergeDeliveryProofs(task, store.get(record.agentId).task);
@@ -487,6 +487,9 @@ export function createScopedReports({
       const matchingReport = entry => entry.id === ref || entry.id === item.id || entry.sharedSubmission === item.id;
       const report = item.kind === 'report' ? round?.reports?.find(matchingReport) : undefined;
       const notice = submissionNotice(item, report?.delivery ?? round?.questionNotices?.[ref]);
+      // A final waiting on its tree must still adopt an early settlement or a
+      // corrected release deadline. Terminal mirrors retain the normal repair path.
+      if (dueOnly && !terminalNotice(notice) && !notice.waitingForTree && noticeDue(notice) > Date.now()) continue;
       let message;
       if (report?.treeRelease) Object.assign(notice, { treeRelease: report.treeRelease, treeReleaseAt: report.treeRelease.deadlineAt, treeReleased: true });
       const mirrorNotice = target => {
@@ -579,7 +582,7 @@ export function createScopedReports({
     }
   }
 
-  const CODEX_PROFILE_MISSING = '当前 Codex 档案里看不到这个对话；报告正文已保留。请在 FAswitch 切回创建它的档案，或删除这个名称后重新派单；不会继续重试。';
+  const CODEX_PROFILE_MISSING = '当前 Codex 档案里看不到这个对话；报告正文已保留。请切回创建它的档案，或删除这个名称后重新派单；不会继续重试。';
 
   const terminalCodexOwnerError = error => error?.terminal === true || error?.code === 'codex-thread-not-found';
 
@@ -880,7 +883,7 @@ export function createScopedReports({
     }
   }
 
-  async function notifyFailure(record, terminal, view, finalDispatch) {
+  async function notifyFailure(record, terminal, view, finalDispatch, { dueOnly = false } = {}) {
     const task = record.task;
     if (!task || terminal !== 'failed' || (task.cancelRequested && record.state !== 'cleanup_failed') || !store.stillCurrentTurn(record)) return;
     const cause = record.error ?? finalDispatch?.failure ?? finalDispatch?.error ?? rootSummary(view)?.reply;
@@ -899,7 +902,9 @@ export function createScopedReports({
     if (index < 0) reports.push(failure);
     else reports[index] = failure;
     wakeWaiters();
-    await deliver(record, failure.delivery, failure.message, { escalation: true });
+    if (!dueOnly || noticeDue(failure.delivery) <= Date.now()) {
+      await deliver(record, failure.delivery, failure.message, { escalation: true });
+    }
   }
 
   async function deliver(record, notice, text, {
@@ -1338,12 +1343,14 @@ export function createScopedReports({
   };
 
   // Only persisted report_parent calls may wake the parent chat.
-  async function deliverReports(record, { readOnDemand = false } = {}) {
-    await drainSubmissions(record, { currentOnly: true, readOnDemand });
+  async function deliverReports(record, { readOnDemand = false, dueOnly = false } = {}) {
+    await drainSubmissions(record, { currentOnly: true, readOnDemand, dueOnly });
     let finalTerminal = true;
     let changed = false;
     for (const report of record.task?.reports ?? []) {
-      if (fromSubmission(report.id)) {
+      if (dueOnly && record.state === 'cleanup_failed' && !report.failure) continue;
+      if (fromSubmission(report.id) || (dueOnly && (!report.final || finalReportReady(report) || report.failure)
+          && noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt ?? record.task.startedAt) > Date.now())) {
         if (report.final && !terminalNotice(report.delivery)) finalTerminal = false;
         continue;
       }
@@ -1394,7 +1401,7 @@ export function createScopedReports({
   }
 
   const questionPrompt = (record, message) =>
-    `${hostLabel(record)} 子代理「${record.name}」等待回答：\n${message}\n\n请调用 futureaide_answer，name=${JSON.stringify(record.name)}，message 为回答正文。任务保持等待；无需文件、命令或内部编号。`;
+    `${hostLabel(record)} 子代理「${record.name}」等待回答：\n${message}\n\n请调用 fac_answer，name=${JSON.stringify(record.name)}，message 为回答正文。任务保持等待；无需文件、命令或内部编号。`;
 
   async function deliverQuestions(record, questions) {
     for (const question of questions) {
@@ -1562,12 +1569,12 @@ export function createScopedReports({
     return afterTerminal(record);
   }
 
-  async function finishReports(record, view) {
+  async function finishReports(record, view, { dueOnly = false } = {}) {
     const task = record.task;
     task.reports ??= [];
     // An observation can see a newly accepted callback, but only its submission
     // row can project or send it. Absorb again before proving the final gate.
-    await drainSubmissions(record, { currentOnly: true });
+    await drainSubmissions(record, { currentOnly: true, dueOnly });
     for (const incoming of view.reports ?? []) {
       if (incoming.taskId !== task.taskId || typeof incoming.id !== 'string'
           || typeof incoming.message !== 'string' || !incoming.message.trim()
@@ -1629,7 +1636,7 @@ export function createScopedReports({
     // The earlier submission wake can come before the tree is ready. Wake
     // again after committing the readiness proof, before workspace inspection.
     if (store.save(record) && !wasReady && finalReportReady(final)) wakeWaiters();
-    const delivered = await deliverReports(record);
+    const delivered = await deliverReports(record, { dueOnly });
     if (final && finalReportReady(final)) {
       // Compared only after the tree settled and only once, because polls repeat this
       // block until delivery ends. The report never waits for git and a failed
@@ -1880,6 +1887,7 @@ export function createScopedReports({
     const { ownerId } = owner;
     const returned = new Map(batch.filter(event => event.advance !== false).map(event => [event.id, event]));
     const selected = deliveries.filter(item => returned.has(item.eventId));
+    const failures = (options?.failures ?? []).filter(item => returned.has(item.eventId));
     const retainedReceipts = options?.retainedReceipts ?? [];
     const delivered = [];
     const skipped = new Set();
@@ -1895,7 +1903,7 @@ export function createScopedReports({
       settlements.set(mapping.agentId, { ...mapping, ownerId });
     };
     try {
-      if (selected.length || retainedReceipts.length || options?.answerBinding || options?.failures?.length || (options && rounds.length)) {
+      if (selected.length || retainedReceipts.length || options?.answerBinding || options?.prepare || failures.length || (options && rounds.length)) {
         const committed = writeDeliveryTransaction(() => {
           if (options?.managedBinding && !store.managedWaitRecord(options.managedBinding)) throw pullChanged();
           // Archived events can already have a body without a live delivery to claim.
@@ -1944,32 +1952,32 @@ export function createScopedReports({
             }
             if (unreadableRounds.length || rescan) return false;
           }
-          if (options?.prepare) {
-            const failures = (options.failures ?? []).map(failure => ({
-              failure, record: pullRecord(ownerId, { mapping: failure }, { cleanup: true }),
-            }));
-            for (const { record, failure } of failures) {
-              if (options.canClaim && !options.canClaim(record)) throw pullChanged();
-              if (!readsMemberNotices(store, owner, record, failure.taskId)
-                  || terminalRound(record) !== 'failed' && record.state !== 'cleanup_failed') return false;
-              if (options.implicit && store.waitFailureClaimed(record)) skipped.add(failure.eventId);
-            }
-            options.prepare(skipped, config.configFile);
-            for (const { record, failure } of failures) {
-              if (skipped.has(failure.eventId)) continue;
-              if (options.implicit && !store.claimWaitFailure(record)) {
-                skipped.add(failure.eventId);
-                continue;
-              }
-              const cleanup = record.state === 'cleanup_failed';
-              const notice = record.task.reports?.find(report => report.failure && Boolean(report.cleanup) === cleanup)?.delivery;
-              if (notice && ['pending', 'pull_ready'].includes(notice.state)) {
-                Object.assign(notice, { state: 'delivered', deliveredAt: now(), nextAttemptAt: undefined });
-                if (!store.save(record)) throw pullChanged();
-              }
-            }
-            if (options.answerBinding) parentAnswers = store.parentAnswers(options.answerBinding, { consume: true });
+          const failureRecords = failures.map(failure => ({
+            failure, record: pullRecord(ownerId, { mapping: failure }, { cleanup: true }),
+          }));
+          for (const { record, failure } of failureRecords) {
+            if (options.canClaim && !options.canClaim(record)) throw pullChanged();
+            if (!readsMemberNotices(store, owner, record, failure.taskId)
+                || (terminalRound(record) !== 'failed' && record.state !== 'cleanup_failed')) return false;
+            if (options.implicit && store.waitFailureClaimed(record)) skipped.add(failure.eventId);
           }
+          options?.prepare?.(skipped, config.configFile);
+          for (const { record, failure } of failureRecords) {
+            if (skipped.has(failure.eventId)) continue;
+            const event = returned.get(failure.eventId);
+            if (!event.taskKey && record.task.requestId) {
+              event.taskKey = store.saveTaskKey(ownerId, record.agentId, record.task.requestId, failure.taskId);
+            }
+            const claimed = store.claimWaitFailure(record);
+            if (options.implicit && !claimed) { skipped.add(failure.eventId); continue; }
+            const cleanup = record.state === 'cleanup_failed';
+            const notice = record.task.reports?.find(report => report.failure && Boolean(report.cleanup) === cleanup)?.delivery;
+            if (notice && ['pending', 'pull_ready'].includes(notice.state)) {
+              Object.assign(notice, { state: 'delivered', deliveredAt: now(), nextAttemptAt: undefined });
+              if (!store.save(record)) throw pullChanged();
+            }
+          }
+          if (options?.answerBinding) parentAnswers = store.parentAnswers(options.answerBinding, { consume: true });
           for (const item of [...selected].sort((a, b) => Number(Boolean(a.final)) - Number(Boolean(b.final)))) {
             if (skipped.has(item.eventId)) continue;
             const entry = readPullItem(owner, item, options);
@@ -1980,9 +1988,11 @@ export function createScopedReports({
           return true;
         });
         if (!committed) return { rescan: true, unreadableRounds };
-      } else options?.prepare?.(skipped, config.configFile);
+      }
     } catch (error) {
-      for (const agentId of new Set(selected.map(item => item.mapping.agentId))) store.touched(agentId);
+      for (const agentId of new Set([...selected.map(item => item.mapping.agentId), ...failures.map(item => item.agentId)])) {
+        store.touched(agentId);
+      }
       if (options?.answerBinding) store.touched(options.answerBinding.agentId);
       // A writer can time out before obtaining the lock. Retry from the same cursor.
       if ([5, 6].includes(error.errcode & 255) || error.code === 'cleanup-claimed') throw pullChanged();

@@ -14,12 +14,12 @@ import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { ensureReportService, readReportStatus, reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
-import { CURRENT_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, legacyTeamSchema, publicTool } from '../src/tool-contract.mjs';
+import { FAC_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, legacyTeamSchema, publicTool } from '../src/tool-contract.mjs';
 
 const localCallbacks = ['ask_parent', 'feedback', 'report_parent'];
 const managedDirectory = [...localCallbacks, ...PUBLIC_TOOLS].sort();
 const healthPath = new URL('healthz', reportUrl(0)).pathname;
-const health = (res, roster, surface = CURRENT_SURFACE) => {
+const health = (res, roster, surface = FAC_SURFACE) => {
   reply(res, { ok: true, roster, management: true, surface });
 };
 const reply = (res, value, status = 200) => {
@@ -49,7 +49,7 @@ async function connect(server) {
 async function onlineDirectory(store, record) {
   const managedCaller = verifyManagedCaller(store, dispatch(record));
   const server = new McpServer({ name: 'roster-directory', version: '1.0.0' });
-  scopedManagement({ service: { store } })({ server, managedCaller, trusted: managedCaller, surface: CURRENT_SURFACE });
+  scopedManagement({ service: { store } })({ server, managedCaller, trusted: managedCaller, surface: FAC_SURFACE });
   const client = await connect(server);
   try { return (await client.listTools()).tools; }
   finally { await client.close(); await server.close(); }
@@ -257,7 +257,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       [res => res.socket.end('This is not HTTP.\r\n'), 'report-service-invalid-rpc', 'report-service-invalid-rpc'],
       [res => res.end('invalid JSON'), 'report-service-invalid-rpc (HTTP 200)', 'report-service-invalid-rpc'],
       [res => reply(res, { jsonrpc: '1.0', id: 1, result: { tools: [] } }), 'report-service-invalid-rpc (HTTP 200)', 'report-service-invalid-rpc'],
-      [res => rpc(res, { tools: [{ name: 'futureaide_run' }] }), 'report-service-invalid-rpc (HTTP 200)', 'report-service-invalid-rpc'],
+      [res => rpc(res, { tools: [{ name: 'fac_run' }] }), 'report-service-invalid-rpc (HTTP 200)', 'report-service-invalid-rpc'],
       [res => reply(res, { jsonrpc: '2.0', id: 1,
         error: { code: -32601, message: 'Refused', data: { code: 'report-service-rpc-disconnected' } } }),
       'report-service-rpc-disconnected (HTTP 200)', 'report-service-rpc-disconnected'],
@@ -269,7 +269,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       assert.equal(diagnostics.at(-1), diagnostic);
       box.evidence(sub, [1, 1, 0, 0]);
       box.prepare({ health: oldHealth, list: fault });
-      assert.equal(data(await bridge.callTool('futureaide_board', { message: 'blocked preflight' })).error.code, code);
+      assert.equal(data(await bridge.callTool('fac_board', { message: 'blocked preflight' })).error.code, code);
       box.evidence(sub, [1, 1, 0, 0]);
     }
     assert.equal(boardRows().length, 0);
@@ -277,8 +277,8 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
 
   await t.test('a narrower remote directory and changed role do not change the local directory', async sub => {
     const expected = await onlineDirectory(box.store, lead);
-    const team = expected.find(tool => tool.name === 'futureaide_team');
-    for (const remote of [[], [team, advertised('futureaide_status'), advertised('unrelated')]]) {
+    const team = expected.find(tool => tool.name === 'fac_team');
+    for (const remote of [[], [team, advertised('fac_status'), advertised('unrelated')]]) {
       box.prepare({ list: res => rpc(res, { tools: remote }) });
       const result = await bridge.listTools();
       assert.deepEqual(names(result), managedDirectory);
@@ -351,13 +351,13 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
         box.store.postBoardMessage({ rootOwnerId: lead.ownerId, text: message.params.arguments.message });
         rpc(res, { content: [{ type: 'text', text: JSON.stringify({ posted: true }) }] });
       } });
-    assert.equal(data(await bridge.callTool('futureaide_board', { message: 'one mapped write' })).posted, true);
+    assert.equal(data(await bridge.callTool('fac_board', { message: 'one mapped write' })).posted, true);
     box.evidence(sub, [1, 2, 1, 0]);
     box.backoff('list');
     assert.equal(boardRows().filter(message => message.text === 'one mapped write').length, 1);
 
     box.prepare({ health: res => health(res, box.roster, LEGACY_SURFACE), list: disconnect });
-    assert.equal(data(await bridge.callTool('futureaide_board', { message: 'discovery lost' })).error.code,
+    assert.equal(data(await bridge.callTool('fac_board', { message: 'discovery lost' })).error.code,
       'report-service-rpc-disconnected');
     box.evidence(sub, [1, 2, 0, 0]);
     assert.equal(boardRows().length, 1);
@@ -369,8 +369,8 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       call: (res, _attempt, message) => rpc(res, { content: [{ type: 'text', text: JSON.stringify(message.params) }] }) });
     assert.deepEqual(names(await bridge.listTools()), managedDirectory);
     const args = { action: 'resume', target: child.name };
-    assert.deepEqual(data(await bridge.callTool(team.name, args)), { name: team.name, arguments: args });
-    box.evidence(sub, [2, 2, 1, 0]);
+    assert.equal(data(await bridge.callTool('fac_team', args)).error.code, 'surface-upgrade-required');
+    box.evidence(sub, [2, 2, 0, 0]);
   });
 
   await t.test('a read-only 401 recovers if the credential rotates', async sub => {
@@ -456,7 +456,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
       box.store.postBoardMessage({ rootOwnerId: lead.ownerId, text: message.params.arguments.message });
       disconnect(res);
     } });
-    const result = await bridge.callTool('futureaide_board', { message: 'committed board post' });
+    const result = await bridge.callTool('fac_board', { message: 'committed board post' });
     assert.equal(data(result).error.code, 'write-outcome-unknown');
     assert.equal(boardRows().filter(message => message.text === 'committed board post').length, 1);
     box.evidence(sub, [1, 0, 1, 0]);

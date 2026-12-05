@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { RosterStore } from '../src/roster-store.mjs';
+
+test('P3 a destructive receipt fences stale polls, old parents and duplicate sends', t => {
+  const store = new RosterStore(':memory:');
+  t.after(() => store.close());
+  const root = { agentId: 'r', name: 'root', ownerId: 'o', sessionId: 's', target: 'codex-cli', state: 'idle' };
+  const child = { ...root, agentId: 'c', name: 'child', parentAgentId: 'r' };
+  store.insert(root); store.insert(child);
+  const open = store.get('r');
+  assert.equal(store.compareAndSetCleanupIntent(open, null, 'ready'), false);
+  assert.equal(store.requestCleanup(root, [root, child].map(r => store.get(r.agentId))), true);
+  open.state = 'running';
+  assert.equal(store.save(open), false);
+  const claimed = store.get('r'), stale = store.get('r');
+  assert.equal(store.compareAndSetCleanupIntent(claimed, 'ready', 'sending'), true);
+  assert.equal(store.compareAndSetCleanupIntent(stale, 'ready', 'sending'), false);
+  assert.equal(store.save(stale), false);
+  assert.equal(store.compareAndSetCleanupIntent(claimed, 'sending', 'ready'), true);
+  assert.equal(store.compareAndSetCleanupIntent(claimed, 'ready', 'sending'), true);
+  const nested = store.get('c');
+  assert.equal(store.compareAndSetCleanupIntent({ ...nested, parentAgentId: 'other' }, null, 'ready'), false);
+  assert.equal(store.compareAndSetCleanupIntent(nested, null, 'ready'), true);
+  assert.equal(store.compareAndSetCleanupIntent(nested, 'ready', 'sending'), true);
+  const beforeDone = store.get('c');
+  assert.equal(store.compareAndSetCleanupIntent(nested, 'sending', 'sending', { nativeDestroyed: true, nativeSessionRetained: true }), true);
+  assert.equal(store.save(beforeDone), false);
+  assert.equal(store.get('c').nativeSessionRetained, true);
+  assert.equal(store.compareAndSetCleanupIntent(claimed, 'sending', 'unknown'), true);
+  assert.equal(store.compareAndSetCleanupIntent(claimed, 'unknown', 'ready'), false);
+  assert.deepEqual([store.get('r').closed, store.get('r').cleanupDestroyIntent], [true, 'unknown']);
+});
+
+test('P3 an explicit single-member claim preserves open children and refuses closed orphans', t => {
+  const store = new RosterStore(':memory:');
+  t.after(() => store.close());
+  const root = { agentId: 'r', name: 'root', ownerId: 'o', sessionId: 's', state: 'idle' };
+  store.insert(root); store.insert({ ...root, agentId: 'c', name: 'child', parentAgentId: 'r' });
+  const orphan = { ...root, agentId: 'old', name: 'orphan', closed: true, state: 'cleaning' };
+  store.insert(orphan);
+  assert.equal(store.compareAndSetCleanupIntent(root, null, 'ready', { allowOpen: true }), true);
+  assert.equal(store.get('r').cleanupSingleOnly, true);
+  assert.equal(store.listMemberIdentities().find(row => row.agentId === 'r').cleanupSingleOnly, true);
+  const stale = store.get('r'); delete stale.cleanupSingleOnly;
+  assert.equal(store.save(stale), false);
+  assert.equal(store.listWorkerCandidates().find(row => row.agentId === 'r').cleanupSingleOnly, true);
+  assert.equal(store.get('c').closed, undefined);
+  assert.equal(store.compareAndSetCleanupIntent(orphan, null, 'ready', { allowOpen: true }), false);
+  assert.equal(store.requestCleanup(orphan, [store.get('old')]), false);
+});

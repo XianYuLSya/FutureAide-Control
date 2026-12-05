@@ -174,7 +174,7 @@ test('A03 closing MCP cancels monitor health and fences configuration and resume
       const server = makeScopedServer({ configReady: Promise.resolve(config), env: {}, scopedFactory: () => service });
       const client = await connectClient(server);
       try {
-        const result = await client.callTool({ name: 'futureaide_list', arguments: {} });
+        const result = await client.callTool({ name: 'fac_list', arguments: {} });
         assert.equal(result.isError, true);
         assert.equal(JSON.parse(result.content[0].text).error.message, `failed in ${phase}`);
         assert.equal(service.store.db.isOpen, false);
@@ -186,7 +186,7 @@ test('A03 closing MCP cancels monitor health and fences configuration and resume
 
 test('A09 oversized batch diagnostics never replace durable receipts with an opaque preview', async () => {
   const taskKey = '7dbc4765-5680-43e1-8d54-b82e13253683';
-  const wakeCmd = 'futureaide-wait --task-keys "' + taskKey + '" --follow-chain';
+  const wakeCmd = 'fac-wait --task-keys "' + taskKey + '" --follow-chain';
   const error = { code: 'worktree-io-failed', message: '"'.repeat(1200) };
   const failed = Array.from({ length: 19 }, (_, n) => ({ name: 'failed-' + n, error }));
   const server = makeScopedServer({ configReady: Promise.resolve({}), env: {}, scopedFactory: () => ({
@@ -197,14 +197,14 @@ test('A09 oversized batch diagnostics never replace durable receipts with an opa
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   try {
-    for (const name of ['futureaide_run', 'futureaide_run_agent']) {
+    for (const name of ['fac_run', 'futureaide_run_agent']) {
       for (const detail of [false, true]) {
         const result = await client.callTool({ name, arguments: { detail, tasks: [{ name: 'accepted', message: 'dispatch' }] } });
         assert.notEqual(result.isError, true);
         const receipt = JSON.parse(result.content[0].text);
         assert.equal(receipt.truncated, undefined);
         assert.equal(receipt.wakeCmd, wakeCmd);
-        const items = name === 'futureaide_run' ? receipt.items : receipt.agents;
+        const items = name === 'fac_run' ? receipt.items : receipt.agents;
         assert.equal(items.at(-1).taskKey, taskKey);
         assert.equal(items[0].error.code, error.code);
       }

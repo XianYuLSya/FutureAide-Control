@@ -9,7 +9,7 @@ import { loadConfig, loadManagedRosterConfig } from '../src/config.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { CURRENT_SURFACE } from '../src/tool-contract.mjs';
 
-test('dispatch ignores legacy configuration and honors explicit model, effort and timeout', { timeout: 15000 }, async t => {
+test('dispatch ignores legacy configuration and honors explicit model and effort', { timeout: 15000 }, async t => {
   const workspace = await mkdtemp(path.join(tmpdir(), 'v260-roles-'));
   const teamConfigPath = path.join(workspace, "roles.md");
   await writeFile(teamConfigPath, "Ignored legacy configuration");
@@ -69,10 +69,10 @@ test('dispatch ignores legacy configuration and honors explicit model, effort an
   await run({ name: 'sample3', timeout: 300 });
   await run({ name: 'sample4', model: models[1], effort: 'xhigh', timeout: 'max' });
   assert.deepEqual(deliveries, [
-    ['codex-cli', models[0], 'xhigh', 35 * 60_000],
-    ['codex-cli', models[0], 'xhigh', 0],
-    ['codex-cli', models[0], 'xhigh', 300 * 60_000],
-    ['codex-cli', models[1], 'xhigh', 0],
+    ['codex-cli', models[0], 'xhigh', undefined],
+    ['codex-cli', models[0], 'xhigh', undefined],
+    ['codex-cli', models[0], 'xhigh', undefined],
+    ['codex-cli', models[1], 'xhigh', undefined],
   ]);
 });
 
@@ -107,6 +107,24 @@ test('resource limits default for missing config and older base and profile file
   const loaded = await loadConfig(base, 'local');
   assert.deepEqual(resourceSettings(loaded), resourceDefaults);
   assert.equal(loaded.idleSessionCleanup, false);
+});
+
+test('requireProxy defaults to true and preserves explicit base and profile values', async t => {
+  const { workspace, base, profile } = await resourceFixture(t);
+  await writeFile(profile, JSON.stringify({ workspace }));
+  assert.equal((await loadConfig(base)).requireProxy, true);
+  assert.equal((await loadConfig(base, 'local')).requireProxy, true);
+  await writeFile(base, JSON.stringify({ requireProxy: false }));
+  assert.equal((await loadConfig(base)).requireProxy, false);
+  const inherited = await loadConfig(base, 'local');
+  assert.equal(inherited.requireProxy, false);
+  const roster = path.join(inherited.stateDirectory, 'roster.sqlite');
+  assert.equal((await loadManagedRosterConfig(base, roster)).requireProxy, false);
+  await writeFile(profile, JSON.stringify({ workspace, requireProxy: true }));
+  assert.equal((await loadConfig(base, 'local')).requireProxy, true);
+  await writeFile(base, JSON.stringify({ requireProxy: true }));
+  await writeFile(profile, JSON.stringify({ workspace, requireProxy: false }));
+  assert.equal((await loadConfig(base, 'local')).requireProxy, false);
 });
 
 test('base config and named profiles apply independent resource overrides', async t => {

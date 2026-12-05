@@ -250,7 +250,7 @@ function stableHost(identity, target) {
   if (identity?.profileId) {
     return { application: identity.application ?? null, profileId: String(identity.profileId) };
   }
-  // Codex home changes wholesale when FAswitch switches profiles, and the thread
+  // Codex home changes wholesale when the active account changes, and the thread
   // read is the real ownership test. Compare only the application there.
   if (target === 'codex-desktop' || isHeadlessCli(target)) return { application: identity.application ?? null };
   return { application: identity.application ?? null, dataRoot: path.resolve(identity.dataRoot ?? '') };
@@ -312,7 +312,7 @@ function hasRunningDescendants(store, record) {
       || ['creating', 'running', 'awaiting_input', 'awaiting_report', 'reconnecting', 'cleaning'].includes(child.state)));
 }
 
-// A member with running helpers, or one blocked in an in-flight futureaide-wait,
+// A member with running helpers, or one blocked in an in-flight fac-wait,
 // is waiting on others: its silence is expected and must never read as a stall.
 const WAITING_ON_CHILDREN = '等待下属收工';
 function isWaitingOnHelpers(record, view, runningChildren = 0) {
@@ -468,6 +468,20 @@ function attributedChanges(record, view, workspace = record.task?.workspace) {
   return withWorkspaceChanges(changes, workspace, record.name);
 }
 
+function displayedActivity(value) {
+  if (!value || value.waitingInFlight || value.running !== true && value.status !== 'running') return value;
+  let at = Date.parse(value.activityAt), step = value.activityStep;
+  if (!Number.isFinite(at) && Number.isFinite(value.silentSeconds) && value.capturedAt) {
+    const legacy = /^(?:⚠ 已静默 \d+s|\d+s前) · (.*)$/s.exec(value.activity ?? '');
+    if (legacy) { at = Date.parse(value.capturedAt) - value.silentSeconds * 1000; step = legacy[1]; }
+  }
+  if (!Number.isFinite(at) || !step) return value;
+  const silentSeconds = Math.max(0, Math.floor((Date.now() - at) / 1000));
+  const stalled = silentSeconds >= 180;
+  return { ...value, activityAt: new Date(at).toISOString(), activityStep: step, silentSeconds, stalled,
+    activity: stalled ? `⚠ 已静默 ${silentSeconds}s · ${step}` : `${silentSeconds}s前 · ${step}` };
+}
+
 function publicTree(record, view, { runningChildren = 0 } = {}) {
   const { nodes, complete } = ownedTree(record, view);
   const observationError = view.tree?.observationError ?? view.observationError;
@@ -483,10 +497,12 @@ function publicTree(record, view, { runningChildren = 0 } = {}) {
       const rootWaits = depth === 0 && rootRunning && (runningChildren > 0 || view.waitingInFlight === true);
       const waits = node.status === 'running'
         && (rootWaits || busyParents.has(node.sessionId) || node.waitingInFlight === true);
+      const display = depth === 0 && view.activityAt && !node.activityAt
+        ? displayedActivity({ ...node, activityAt: view.activityAt, activityStep: view.activityStep }) : displayedActivity(node);
       return { name: agentPath.at(-1),
         parentName: depth ? agentPath.at(-2) : null, agentPath, depth, status: node.status,
-        activity: waits ? WAITING_ON_CHILDREN : node.activity,
-        ...(node.stalled === true && !waits ? { stalled: true } : {}),
+        activity: waits ? WAITING_ON_CHILDREN : display.activity,
+        ...(display.stalled === true && !waits ? { stalled: true } : {}),
         changes: (node.changes ?? []).slice(0, 12).map(change => fileSummary({ ...change, agentPath })),
         coverage: node.coverage ?? 'Not observed' };
     }) };
@@ -512,7 +528,7 @@ function publicResult(record, { fullResult = false, runningChildren = 0 } = {}) 
   const plannedSelection = task ? taskSelection(task, activeDispatch) : record.creationSelection;
   const error = record.error ?? task?.cancelError ?? (lastDispatch?.state === 'failed' ? lastDispatch.failure : undefined)
     ?? (!['completed', 'cancelled'].includes(lastDispatch?.state) ? lastDispatch?.error : undefined);
-  const view = record.observation ?? {};
+  const view = displayedActivity(record.observation ?? {});
   const waitingOnHelpers = isWaitingOnHelpers(record, view, runningChildren);
   const changes = attributedChanges(record, view);
   const explicitReports = (task?.reports ?? []).filter(report => !report.failure);
@@ -585,6 +601,7 @@ function publicResult(record, { fullResult = false, runningChildren = 0 } = {}) 
  */
 function waitItem(record, taskKey, bodyText, { runningChildren = 0 } = {}) {
   const item = publicResult(record, { runningChildren });
+  if (taskKey && (['failed', 'cleanup_failed'].includes(item.state) || terminalRound(record) === 'failed')) item.taskKey = taskKey;
   if (item.task?.result) {
     delete item.task.result.reply;
     delete item.task.result.summary;
@@ -949,7 +966,8 @@ export function createScopedProjections({
   async function keepChildSnapshot(child) {
     const parent = store.get(child.parentAgentId);
     if (!parent?.task) return;
-    const view = child.nativeDestroyed ? child.observation ?? {} : await observe(child);
+    const composed = child.nativeDestroyed ? child.observation ?? {} : await observe(child);
+    const view = store.observationWithHistory?.({ ...child, observation: composed }) ?? composed;
     const nodes = [];
     for (const { node } of ownedTree(child, view).nodes) {
       const saved = { ...node };
@@ -991,13 +1009,13 @@ export function createScopedProjections({
       return Number.isFinite(refTime) && nowMs - refTime > STALE_IDLE_MS;
     };
 
-    const decorateRecord = (record, runningMonitor, activity, runningChildren = 0) => {
+    const decorateRecord = (record, runningMonitor, activity, runningChildren = 0, ancestry) => {
       const base = publicResult(record, { runningChildren });
       if (!modern) delete base.priority;
       if (isWaitingOnHelpers(record, record.observation, runningChildren)) base.stalled = false;
-      const pathStr = managedPath(record);
+      const pathStr = ancestry?.path ?? managedPath(record);
       const segments = pathStr.split('/');
-      const parentRec = record.parentAgentId ? store.get(record.parentAgentId) : undefined;
+      const parentRec = ancestry ? ancestry.parent : record.parentAgentId ? store.get(record.parentAgentId) : undefined;
       const { answered, answeredPendingDelivery } = answerProjection(record.task);
       const unabsorbed = modern ? { questions: isCancelledRound(record) ? [] : (activity?.questions ?? [])
         .map(question => ({ ...question, id: submissionRef(question.id), state: 'pending' })) }
@@ -1148,32 +1166,43 @@ export function createScopedProjections({
 
     if (scope === 'all') {
       const nowMs = Date.now();
-      let allRecords = store.list();
-      const counts = runningChildCounts(allRecords);
-      if (wantedName !== undefined) {
-        allRecords = allRecords.filter(r => r.name === wantedName || managedPath(r) === wantedName);
-      }
-      if (wantedState !== undefined) {
-        allRecords = allRecords.filter(r => wantedState === 'active'
-          ? !INACTIVE_STATES.has(r.state) : r.state === wantedState);
-      } else if (wantedName === undefined) {
-        allRecords = allRecords.filter(r => !r.closed && !INACTIVE_STATES.has(r.state) && !isStaleIdle(r, nowMs));
-      }
-      const activity = modern ? store.listActivity(allRecords) : undefined;
-      const running = !modern && allRecords.some(record => !record.sleep)
-        && await monitorAlive(store, nowMs, { idleSessionCleanup: config.idleSessionCleanup !== false });
+      const identities = store.listMemberIdentities();
+      const byId = new Map(identities.map(record => [record.agentId, record]));
+      const counts = runningChildCounts(identities);
+      const ancestryOf = record => {
+        const names = [], seen = new Set();
+        let current = record, root = record;
+        while (current && !seen.has(current.agentId)) {
+          seen.add(current.agentId);
+          names.unshift(current.name);
+          root = current;
+          current = byId.get(current.parentAgentId);
+        }
+        return { path: names.join('/'), parent: byId.get(record.parentAgentId), ownerId: (current ?? root).ownerId };
+      };
+      const selected = identities.filter(r => {
+        if (wantedState !== undefined && !(wantedState === 'active' ? !INACTIVE_STATES.has(r.state) : r.state === wantedState)) return false;
+        if (wantedName !== undefined) return r.name === wantedName || ancestryOf(r).path === wantedName;
+        return wantedState !== undefined || (!r.closed && !INACTIVE_STATES.has(r.state));
+      });
+      const activity = modern ? store.listActivity(selected) : undefined;
+      let running, total = 0;
       const byRoot = new Map();
       const allItems = modern ? undefined : [];
-      for (const record of allRecords) {
-        const teamOwnerId = rootOwnerIdForRecord(record);
-        const item = decorateRecord(record, running, activity?.get(record.agentId), counts.get(record.agentId));
+      for (const id of selected) {
+        const record = store.get(id.agentId);
+        if (!record || wantedName === undefined && wantedState === undefined && isStaleIdle(record, nowMs)) continue;
+        if (!modern && !record.sleep) running ??= await monitorAlive(store, nowMs, { idleSessionCleanup: config.idleSessionCleanup !== false });
+        const ancestry = ancestryOf(record);
+        const item = decorateRecord(record, running, activity?.get(record.agentId), counts.get(record.agentId), ancestry);
         allItems?.push(item);
-        let bucket = byRoot.get(teamOwnerId);
+        let bucket = byRoot.get(ancestry.ownerId);
         if (!bucket) {
           bucket = { members: [], workspace: record.workspace };
-          byRoot.set(teamOwnerId, bucket);
+          byRoot.set(ancestry.ownerId, bucket);
         }
         bucket.members.push(item);
+        total++;
       }
       const teams = [];
       for (const [teamOwnerId, { members, workspace }] of byRoot) {
@@ -1190,7 +1219,7 @@ export function createScopedProjections({
           members,
         });
       }
-      return { scope: 'all', teams, ...(!modern ? { groups: teams, items: allItems } : {}), total: allRecords.length };
+      return { scope: 'all', teams, ...(!modern ? { groups: teams, items: allItems } : {}), total };
     }
 
     // Default: scope === 'team' — whole team tree under this root owner.
@@ -1205,7 +1234,10 @@ export function createScopedProjections({
       selected = selected.filter(r => wantedState === 'active'
         ? !INACTIVE_STATES.has(r.state) : r.state === wantedState);
     } else if (wantedName === undefined) {
-      selected = selected.filter(r => !INACTIVE_STATES.has(r.state) && !isStaleIdle(r, nowMs));
+      selected = selected.filter(record => (!INACTIVE_STATES.has(record.state) && !isStaleIdle(record, nowMs))
+        || (modern && record.state === 'failed' && record.lifetime === 'once' && !record.closed
+          && record.ownerId === owner.ownerId && record.task?.taskId
+          && readsMemberNotices(store, owner, record, record.task.taskId) && !store.waitFailureClaimed(record)));
     }
     const selectedIds = selected.map(r => r.agentId);
     let ensured;
@@ -1220,6 +1252,9 @@ export function createScopedProjections({
     return { scope: 'team', ownerId: rootOwnerId, hasHierarchy, items, total: items.length };
   }
 
+  const historyAt = (record, index) => index > 0
+    ? store.historyFor(record.agentId, { limit: 1, offset: index - 1 })[0] : undefined;
+
   async function entryChanges(args, extra) {
     const { name, task = 0 } = args;
     const current = extra?.contract === '2.6';
@@ -1228,7 +1263,7 @@ export function createScopedProjections({
       const earlierRound = mappedTask && mappedTask !== record.task?.taskId;
       if (earlierRound || task !== 0) {
         const historical = earlierRound ? store.historyFor(record.agentId).find(item => item.taskId === mappedTask)
-          : store.historyFor(record.agentId, { limit: task }).at(-task);
+          : historyAt(record, task);
         if (!historical) throw new Error('That earlier task is not available. Use 0 for the current or latest task.');
         return { name: current ? record.name : name, task, message: historical.message, changes: historical.changes ?? historical.result?.changes ?? [],
           coverage: historical.coverage, tree: historical.tree ?? historical.result?.tree };
@@ -1279,9 +1314,23 @@ export function createScopedProjections({
     const { mapping, archived } = selected;
     const reportView = args.view === 'report' || (archived && (args.view === undefined || args.defaultView === true));
     const retained = archived && record.taskKey;
-    const receipt = mapping ?? (retained ? store.resolveTaskKey(record.ownerId, retained, { readOnly: true }) : undefined);
+    const archiveReceipt = retained ? store.resolveTaskKey(record.ownerId, retained, { readOnly: true }) : undefined;
+    let receipt = mapping ?? archiveReceipt;
+    if (args.view === 'report' && args.task !== undefined) {
+      const taskId = args.task === 0 ? record.task?.taskId ?? archiveReceipt?.taskId
+        : historyAt(record, args.task)?.taskId;
+      if (args.task !== 0 && !taskId) {
+        throw Object.assign(new Error('That earlier task is not available. Use 0 for the current or latest task.'),
+          { code: 'report-body-unavailable' });
+      }
+      if (mapping && mapping.taskId !== taskId) {
+        throw Object.assign(new Error('The selectors must identify the same member and round.'),
+          { code: 'member-selector-conflict' });
+      }
+      if (args.task > 0 && !mapping) receipt = { taskId };
+    }
     const { taskKey, task, items, reports: liveReports } = inspectReports(record, receipt);
-    const oldRound = mapping && mapping.taskId !== record.task?.taskId;
+    const oldRound = receipt && receipt.taskId !== record.task?.taskId;
     let inspected = { ...record, task };
     if (archived || oldRound) {
       const archivedError = receipt?.baseline?.reportArchive?.member?.error ?? (!mapping ? record.error : undefined);
@@ -1333,8 +1382,29 @@ export function createScopedProjections({
     if (!Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > 100) throw new Error('Inspect between 1 and 100 messages per tree node.');
     const current = extra?.contract === '2.6';
     if (current && inspectView !== 'messages') {
-      return withName(extra, name, (record, owner, selected) => inspectReadable(record, selected, args),
-        { selectors: args, archive: true, readOnly: true });
+      const summary = (inspectView ?? 'summary') === 'summary';
+      const exitRequestId = summary ? extra._meta?.['futureaide/inspectExitRequestId'] : undefined;
+      if (exitRequestId !== undefined) {
+        const owner = await queryContext(extra);
+        const receipt = store.readExitReceipt(owner.ownerId, exitRequestId, owner.callerAgentId ?? null);
+        return { exitReceipt: receipt ?? null };
+      }
+      const exitName = summary && !args.taskKey && (!name || !args.target || name === args.target)
+        ? name ?? args.target : undefined;
+      const listExitReceipts = (owner, address) =>
+        store.listExitReceipts?.(owner.ownerId, address, owner.callerAgentId ?? null) ?? [];
+      try {
+        return await withName(extra, name, (record, owner, selected) => {
+          const inspected = inspectReadable(record, selected, args);
+          const exitReceipts = exitName && !selected.mapping ? listExitReceipts(owner, record.name) : [];
+          return exitReceipts.length ? { ...inspected, exitReceipts } : inspected;
+        }, { selectors: args, archive: true, readOnly: true });
+      } catch (error) {
+        if (error.code !== 'agent-not-found' || !exitName) throw error;
+        const exitReceipts = listExitReceipts(await queryContext(extra), exitName);
+        if (!exitReceipts.length) throw error;
+        return { exitReceipts };
+      }
     }
     return withName(extra, name, async (record, owner, selected) => {
       if (selected?.mapping && selected.mapping.taskId !== record.task?.taskId) {
@@ -1344,8 +1414,9 @@ export function createScopedProjections({
         const runningChildren = activeChildCount(store, record.agentId);
         return { ...publicResult(record, { runningChildren }), inputs: taskInputs(store, record) };
       }
-      const view = await observe(record);
+      const composed = await observe(record);
       store.save(record);
+      const view = store.observationWithHistory?.({ ...record, observation: composed }) ?? composed;
       const runningChildren = activeChildCount(store, record.agentId);
       // Newly created and historical idle leaf records need no execution
       // handshake just to read their own history.

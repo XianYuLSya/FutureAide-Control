@@ -62,9 +62,6 @@ export function createScopedAgents(config, {
   // notification area. A drill replaces this seam; nothing is ever shown in a test.
   notifyDesktop = undefined,
   checkCliProxy = undefined,
-  spawnFaswitch = undefined,
-  findFaswitchExe = undefined,
-  faswitchWakeTimeoutMs = 5000,
   mergeScopedWorktree = undefined,
   getWorkerCapacitySnapshot = processCage.getWorkerCapacitySnapshot,
   checkWorkerCapacity = processCage.checkWorkerCapacity,
@@ -103,7 +100,7 @@ export function createScopedAgents(config, {
   const callManageTeam = (...args) => service.manageTeam(...args);
   const callMonitorScan = (...args) => service.monitorScan(...args);
   const context = createScopedContext({
-    findFaswitchExe, spawnFaswitch, config, checkCliProxy, faswitchWakeTimeoutMs,
+    config, checkCliProxy,
     removeTree, store, beginCodexReports: (...args) => reports.beginCodexReports(...args),
     readParentSubmissions: (...args) => reports.readParentSubmissions(...args),
     readCodexReportStatus: (...args) => reports.readCodexReportStatus(...args), backendAdapters,

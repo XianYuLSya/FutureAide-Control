@@ -27,7 +27,7 @@ export function nextPeerBoardWake(previous, { authorId, targetId, isPeer, reset 
 }
 
 export function boardPrompt(author, message) {
-  return `[团队黑板点名 · 来自 ${author}]\n${message}\n\n仅在收到明确提问或接口变更必须同步时，用 futureaide_board 的 message 参数回帖。纯确认或待命时禁止礼貌互相 @。原任务未完成时继续原任务。原任务已结案且无需回复时，结束待命。`;
+  return `[团队黑板点名 · 来自 ${author}]\n${message}\n\n仅在收到明确提问或接口变更必须同步时，用 fac_board 的 message 参数回帖。纯确认或待命时禁止礼貌互相 @。原任务未完成时继续原任务。原任务已结案且无需回复时，结束待命。`;
 }
 
 export function isDescendant(store, record, ancestorId) {

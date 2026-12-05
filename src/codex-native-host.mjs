@@ -417,7 +417,7 @@ export function createCodexHost(options = {}) {
         const code = reason?.code ?? 'codex-native-rpc-unavailable';
         const missingRenderer = code === 'codex-native-rpc-unavailable' && reason?.discoveryReason === 'no-match';
         const message = missingRenderer
-          ? 'Codex Desktop is not reachable over its local debug port. Open Codex from FAswitch, then retry.'
+          ? 'Codex Desktop is not reachable over its local debug port. Open Codex Desktop, then retry.'
             + (reason?.message ? ` (${reason.message})` : '')
           : reason?.message ?? 'The Codex Desktop readiness read failed.';
         throw Object.assign(new Error(message, { cause: reason }), reason, { code, message });

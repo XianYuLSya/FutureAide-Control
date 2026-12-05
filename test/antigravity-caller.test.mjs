@@ -275,7 +275,7 @@ test('antigravity-caller-bootstrap respects --no-cold-start and never spawns mon
   assert.equal(bridge.ready, false);
   assert.equal(ensureCalled, 0);
 
-  const result = await bridge.callTool('futureaide_status', {}, {
+  const result = await bridge.callTool('fac_status', {}, {
     params: { _meta: { 'antigravity.google/conversation_id': 'conv-offline' } },
   }, {});
   assert.equal(result.isError, true);
@@ -326,11 +326,14 @@ test('antigravity-caller-bootstrap wakes shared monitor on demand when coldStart
   });
   t.after(() => bridge.close());
 
+  assert.equal(wakeCalls, 0);
+  const warm = await bridge.listRemoteTools({ params: { _meta: { 'antigravity.google/conversation_id': 'conv-woken' } } });
+  assert.equal(warm.ok, true);
   assert.equal(wakeCalls, 1);
   assert.equal(bridge.ready, true);
   assert.equal(bridge.tools, 1);
 
-  const res = await bridge.callTool('futureaide_status', {}, {
+  const res = await bridge.callTool('fac_status', {}, {
     params: { _meta: { 'antigravity.google/conversation_id': 'conv-woken' } },
   }, {});
   assert.equal(res.isError, undefined);
@@ -465,11 +468,11 @@ test('Antigravity caller works end-to-end against createScopedAgents status & li
   });
   t.after(() => bridge.close());
 
+  const metaReq = { params: { _meta: { 'antigravity.google/conversation_id': 'conv-live-001' } } };
+  assert.equal((await bridge.listRemoteTools(metaReq)).ok, true);
   assert.equal(bridge.ready, true);
   assert.equal(bridge.tools, 8);
-
-  const metaReq = { params: { _meta: { 'antigravity.google/conversation_id': 'conv-live-001' } } };
-  const statusRes = await bridge.callTool('futureaide_status', { detail: true }, metaReq, {});
+  const statusRes = await bridge.callTool('fac_status', { detail: true }, metaReq, {});
   const statusBody = JSON.parse(statusRes.content[0].text);
   assert.deepEqual(Object.keys(statusBody).sort(), ['backends', 'capacity', 'ready']);
   assert.ok(Array.isArray(statusBody.backends));

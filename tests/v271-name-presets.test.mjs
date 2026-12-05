@@ -89,10 +89,10 @@ test('single and batch dispatch choose the longest matching Unicode prefix', asy
   assert.ok(single.taskKey, JSON.stringify(single));
   assert.equal(batch.errors, undefined);
   assert.equal(batch.taskKeys.length, 2);
-  const longest = ['claude-cli', 'beta', 'high', 'persistent', 'inherit', 47 * 60_000];
+  const longest = ['claude-cli', 'beta', 'high', 'persistent', 'inherit', undefined];
   assert.deepEqual(settings(record('样本-single')), longest);
   assert.deepEqual(settings(record('样本-batch')), longest);
-  assert.deepEqual(settings(record('样-batch')), ['codex-cli', 'alpha', 'low', 'once', 'inherit', 12 * 60_000]);
+  assert.deepEqual(settings(record('样-batch')), ['codex-cli', 'alpha', 'low', 'once', 'inherit', undefined]);
 });
 
 test('explicit settings override the preset in single and batch dispatch', async t => {
@@ -109,17 +109,17 @@ test('explicit settings override the preset in single and batch dispatch', async
     const name = `sample-single-${index}`;
     const result = await run({ name, message, ...explicit, ...options });
     assert.ok(result.taskKey, JSON.stringify(result));
-    assert.deepEqual(settings(record(name)), [...common, timeoutMs]);
+    assert.deepEqual(settings(record(name)), [...common, undefined]);
   }
   const result = await run({ ...explicit, workspaceMode: 'worktree', timeout: 'medium',
     tasks: cases.map(([options], index) => ({ name: `sample-batch-${index}`, message, ...options })) });
   assert.equal(result.errors, undefined);
   for (const [index, [, timeoutMs]] of cases.entries()) {
-    assert.deepEqual(settings(record(`sample-batch-${index}`)), [...common, timeoutMs]);
+    assert.deepEqual(settings(record(`sample-batch-${index}`)), [...common, undefined]);
   }
   const shared = await run({ worktree: false, timeout_minutes: 9, tasks: [{ name: 'sample-shared', message }] });
   assert.equal(shared.errors, undefined);
-  assert.deepEqual(settings(record('sample-shared')), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', 9 * 60_000]);
+  assert.deepEqual(settings(record('sample-shared')), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', undefined]);
 });
 
 test('worktree presets participate in workspace preflight on single and batch dispatch', async t => {
@@ -163,19 +163,19 @@ test('continuing a member by team path preserves its binding and accepts explici
   assert.ok(first.taskKey, JSON.stringify(first));
   const child = record('sample-child');
   assert.equal(child.parentAgentId, parent.agentId);
-  assert.deepEqual(settings(child), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', 17 * 60_000]);
+  assert.deepEqual(settings(child), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', undefined]);
   teamPresets.sample = { ...presets['样'], worktree: true };
   const childPath = 'team/sample-child';
   const next = await run({ name: childPath, message: 'Continue' }, caller);
   assert.equal(next.reused, true, JSON.stringify(next));
-  assert.equal(next.timeoutMinutes, 17);
+  assert.equal(next.timeoutMinutes, undefined);
   const batch = await run({ tasks: [{ name: childPath, message: 'Continue with overrides', model: 'alpha', effort: 'low', timeout: 29 }] }, caller);
   assert.equal(batch.errors, undefined);
   assert.equal(batch.items[0].reused, true);
-  assert.equal(batch.items[0].timeoutMinutes, 29);
+  assert.equal(batch.items[0].timeoutMinutes, undefined);
   const queued = service.store.supplement(batch.items[0].requestId);
-  assert.deepEqual([queued.selection.model, queued.selection.reasoningEffort, queued.timeoutMs], ['alpha', 'low', 29 * 60_000]);
-  assert.deepEqual(settings(record('sample-child')), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', 17 * 60_000]);
+  assert.deepEqual([queued.selection.model, queued.selection.reasoningEffort, queued.timeoutMs], ['alpha', 'low', undefined]);
+  assert.deepEqual(settings(record('sample-child')), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', undefined]);
   assert.equal(record('sample-child').agentId, child.agentId);
 });
 
@@ -186,7 +186,7 @@ test('unmatched and targetless presets fall back only when the default target is
   assert.ok(fallback.taskKey);
   const partial = await available.run({ name: 'sample', message });
   assert.equal(partial.target, 'codex-cli');
-  assert.equal(partial.timeoutMinutes, 29);
+  assert.equal(partial.timeoutMinutes, undefined);
   const disabled = await fixture(t, { disabledTargets: ['codex-cli'], presets: { ...presets, sample: { timeout: 29 } } });
   for (const args of [{ name: 'unmatched', message }, { name: 'sample', message },
     { tasks: [{ name: '样本-valid', message }, { name: 'unmatched', message }] }]) {
@@ -198,7 +198,7 @@ test('unmatched and targetless presets fall back only when the default target is
   const matched = await disabled.run({ name: '样本-valid', message });
   assert.equal(matched.target, 'claude-cli');
   const explicit = await disabled.run({ name: 'sample-explicit', message, target: 'claude-cli' });
-  assert.equal(explicit.timeoutMinutes, 29);
+  assert.equal(explicit.timeoutMinutes, undefined);
   const noPresets = await fixture(t, { disabledTargets: ['codex-cli'] });
   await assert.rejects(noPresets.run({ name: 'unmatched', message }), {
     code: 'target-required', message: /Provide target for a new member\.$/,
@@ -211,12 +211,14 @@ test('profile config inherits presets, replaces entries by key, and removes null
   const profile = path.join(profiles, 'local.json');
   await mkdir(profiles);
   await writeFile(configFile, JSON.stringify({ workspace, presets }));
+  const activePresets = Object.fromEntries(Object.entries(presets).map(([key, { timeout, ...preset }]) => [key, preset]));
   const replacement = { target: 'codex-cli' };
   for (const [scenario, overrides, expected] of [
-    ['omitted presets', {}, presets],
-    ['empty presets', { presets: {} }, presets],
-    ['replaced entry', { presets: { '样本': replacement } }, { ...presets, '样本': replacement }],
-    ['removed entry', { presets: { '样本': null } }, { '样': presets['样'] }],
+    ['omitted presets', {}, activePresets],
+    ['empty presets', { presets: {} }, activePresets],
+    ['replaced entry', { presets: { '样本': replacement } }, { ...activePresets, '样本': replacement }],
+    ['legacy timeout-only entry', { presets: { '样本': { timeout: 60 } } }, { ...activePresets, '样本': {} }],
+    ['removed entry', { presets: { '样本': null } }, { '样': activePresets['样'] }],
   ]) {
     await writeFile(profile, JSON.stringify({ workspace, ...overrides }));
     assert.deepEqual({ ...(await loadConfig(configFile, 'local')).presets }, expected, scenario);
@@ -227,7 +229,7 @@ test('config rejects malformed preset maps and fields', async t => {
   const { workspace, configFile } = await sandbox(t);
   for (const value of [[], { sample: false }, { sample: { target: 'unknown' } }, { sample: { model: 3 } },
     { sample: { effort: 3 } }, { sample: { lifetime: 'forever' } }, { sample: { worktree: 'true' } },
-    { sample: { timeout: 0 } }]) {
+    { sample: { unsupported: 0 } }]) {
     await writeFile(configFile, JSON.stringify({ workspace, presets: value }));
     await assert.rejects(loadConfig(configFile), /presets|preset/i, JSON.stringify(value));
   }
@@ -256,7 +258,7 @@ async function cliFixture(t, cliPresets = presets) {
     } });
   `);
   const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => !/^(FUTUREAIDE|CODEX|ANTIGRAVITY|AGY|CLAUDE|FASWITCH)_/i.test(key)));
+    .filter(([key]) => !/^(FUTUREAIDE|CODEX|ANTIGRAVITY|AGY|CLAUDE)_/i.test(key)));
   Object.assign(env, { HOME: directory, USERPROFILE: directory, APPDATA: directory, LOCALAPPDATA: directory, XDG_CONFIG_HOME: directory });
   const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
   const run = async (name, ...flags) => {
@@ -280,8 +282,8 @@ test('CLI team run uses presets from its config file and accepts explicit flags'
   const store = new RosterStore(rosterFile);
   try {
     const record = name => store.list().find(member => member.name === name);
-    assert.deepEqual(settings(record('样本-cli')), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', 120 * 60_000]);
-    assert.deepEqual(settings(record('样本-override')), ['codex-cli', 'alpha', 'low', 'once', 'inherit', 39 * 60_000]);
+    assert.deepEqual(settings(record('样本-cli')), ['claude-cli', 'beta', 'high', 'persistent', 'inherit', undefined]);
+    assert.deepEqual(settings(record('样本-override')), ['codex-cli', 'alpha', 'low', 'once', 'inherit', undefined]);
   } finally { store.close(); }
 });
 

@@ -18,7 +18,6 @@ import { authorizeManagedTool, MEMBER_NAME_IN_USE_MESSAGE, mergeRunTaskDefaults,
 import { DEFAULT_TARGET, hostLabel, isTargetDisabled, TARGET_LABELS } from './agent-backend.mjs';
 import { inputWakeCursor } from './scoped-wait.mjs';
 import { CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId, priorities } from './tool-contract.mjs';
-import { hasTurnTimeout, turnTimeoutFields } from './turn-timeout.mjs';
 
 const preflightBinding = Symbol('run workdir preflight');
 const initialMessage = Symbol('run initial message');
@@ -39,20 +38,20 @@ export function createScopedInput({
     const model = result.actualModel ?? actualModelName(selection) ?? actualModelName(record.modelPin);
     const effort = result.actualEffort ?? selection?.reasoningEffort ?? record.modelPin?.reasoningEffort;
     const spec = [targetOf(record), model && (effort ? `${model} (${effort})` : model)].filter(Boolean).join(' · ');
-    return { spec, timeoutMinutes: result.timeoutMinutes ?? turnTimeoutFields(record, {}, config).turnTimeoutMinutes };
+    return { spec };
   }
 
   function shortWakeCmd(owner) {
-    if (owner?.source !== 'claude-desktop') return 'futureaide-wait';
+    if (owner?.source !== 'claude-desktop') return 'fac-wait';
     const native = owner.nativeSessionId?.toLowerCase();
     if (!native || !isWakeConversationId(native)) return undefined;
     const others = store.listOwners().filter(other => other.ownerId !== owner.ownerId);
     for (let length = 8; length <= native.length; length++) {
       const prefix = native.slice(0, length);
       if (others.every(other => [other.nativeSessionId, other.conversationId, other.threadId, other.ownerId?.replace(/^owner-/, '')]
-        .every(value => !value?.toLowerCase().startsWith(prefix)))) return `futureaide-wait -c ${prefix}`;
+        .every(value => !value?.toLowerCase().startsWith(prefix)))) return `fac-wait -c ${prefix}`;
     }
-    return `futureaide-wait -c ${native}`;
+    return `fac-wait -c ${native}`;
   }
 
   function buildWakeCmd(owner, taskKeys, { batch = false, surface, after, extra } = {}) {
@@ -74,7 +73,7 @@ export function createScopedInput({
     const convArg = conv ? ` --conv "${conv}"` : '';
     const barrierArg = batch || keys.length > 1 ? ' --barrier all' : '';
     const afterArg = cursor ? ` --after "${cursor}"` : '';
-    return `futureaide-wait${convArg} ${modern ? '--task-keys' : '--keys'} "${keys.join(',')}"${modern ? ' --follow-chain' : ''}${barrierArg}${afterArg}`;
+    return `fac-wait${convArg} ${modern ? '--task-keys' : '--keys'} "${keys.join(',')}"${modern ? ' --follow-chain' : ''}${barrierArg}${afterArg}`;
   }
 
   function confirmedAnswer(record, answer) {
@@ -331,7 +330,7 @@ export function createScopedInput({
       store.save(record);
       await ensureWorker(record, { wake: true });
       return { name: record.name, answered: false, state: record.state, answerId: answer.answerId,
-        error: { code: 'answer-not-delivered', message: `“${record.name}” had already submitted its final report, so this answer was not delivered. The final report is released to you now; if the work should continue, assign it again with futureaide_run.` } };
+        error: { code: 'answer-not-delivered', message: `“${record.name}” had already submitted its final report, so this answer was not delivered. The final report is released to you now; if the work should continue, assign it again with fac_run.` } };
     }
     record.state = 'running'; record.task.state = 'running'; store.save(record);
     await ensureWorker(record, { wake: true });
@@ -363,9 +362,6 @@ export function createScopedInput({
     }
     if (resolved.workspaceMode === undefined && preset.worktree !== undefined) {
       resolved.workspaceMode = preset.worktree ? 'worktree' : 'inherit';
-    }
-    if (resolved.timeout === undefined && resolved.timeoutMinutes === undefined && resolved.timeoutMs === undefined) {
-      resolved.timeout = preset.timeout;
     }
     if (resolved.target === undefined && isTargetDisabled(DEFAULT_TARGET, config)) {
       const hint = prefixes.length ? ` Configured preset prefixes: ${prefixes.join(', ')}.` : '';
@@ -421,7 +417,7 @@ export function createScopedInput({
       ...(isolation ? { checkout: isolation.checkout, base: isolation.base, subdir: isolation.subdir } : {}) };
   }
 
-  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, timeout, timeoutMinutes, timeoutMs, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding } = {}, extra) {
+  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding } = {}, extra) {
     const restoration = extra?.[TEAM_RESTORE_CREATION];
     const boardRoute = restoration?.boardRoute;
     if (!boardRoute) store.assertIntakeOpen();
@@ -432,7 +428,6 @@ export function createScopedInput({
     }
     const chosenName = assertName(name);
     if (chosenName.includes("/")) throw worktreeError("invalid-name", "Use a member name without slashes for a new member.");
-    const timeoutFields = turnTimeoutFields(_revivedSettings, { timeout, timeoutMinutes, timeoutMs }, config);
     const resolvedWorkspaceMode = workspaceMode ?? workspace_mode ?? (worktree === true ? 'worktree' : worktree === false ? 'inherit' : 'inherit');
     if (!['inherit', 'worktree'].includes(resolvedWorkspaceMode)) {
       throw Object.assign(new Error('workspaceMode must be "inherit" or "worktree".'), { code: 'invalid-workspace-mode' });
@@ -446,13 +441,9 @@ export function createScopedInput({
     if (!['once', 'persistent'].includes(lifetime)) throw new Error('lifetime must be once or persistent.');
     let normalizedProxyOverride;
     if (proxy !== undefined && proxy !== null && proxy !== '') {
-      const proxyStr = typeof proxy === 'string' ? proxy.trim().toLowerCase() : '';
-      if (proxyStr !== 'faswitch' && proxyStr !== 'auto') {
-        normalizeProxySpec(proxy);
-        normalizedProxyOverride = typeof proxy === 'string' && /^\d{1,5}$/.test(proxy.trim())
-          ? Number.parseInt(proxy.trim(), 10)
-          : proxy;
-      }
+      normalizeProxySpec(proxy);
+      normalizedProxyOverride = typeof proxy === 'string' && /^\d{1,5}$/.test(proxy.trim())
+        ? Number(proxy.trim()) : proxy;
     }
     const backendTarget = normalizeTarget(target);
     let owner = restoration ? store.owner(restoration.ownerId)
@@ -519,7 +510,6 @@ export function createScopedInput({
       ...(!isolated && inheritedAnchor ? { workspaceAnchor: inheritedAnchor } : {}),
       ...(_revivedFrom ? { revivedFrom: _revivedFrom } : {}),
       ...(normalizedProxyOverride !== undefined ? { proxyOverride: normalizedProxyOverride } : {}),
-      ...timeoutFields,
       ...(_revivedSettings?.modelPin ? { modelPin: _revivedSettings.modelPin } : {}),
       state: 'creating',
       createdAt: now(),
@@ -579,7 +569,7 @@ export function createScopedInput({
           const finishedAt = now();
           const failed = { ...record, state: 'failed', error: failure,
             task: { taskId: uid('task'), requestId, message: dispatchMessage, state: 'failed',
-              startedAt: finishedAt, finishedAt, dispatches: [], answers: [], ...timeoutFields, failure } };
+              startedAt: finishedAt, finishedAt, dispatches: [], answers: [], failure } };
           const assignment = { rootOwnerId: resolveTeamRootOwnerId(owner, extra), authorAgentId: parent?.agentId };
           if (!store.replaceTask(failed, record, undefined, { existingIntake: true, assignment })) throw error;
           const taskKey = store.taskKeyForRequest(failed.ownerId, requestId, failed.agentId);
@@ -598,12 +588,9 @@ export function createScopedInput({
     });
   }
 
-  async function entrySendUnkeyed({ name, message, model, effort, mode, priority, defaultPriority, timeout, timeoutMinutes, timeoutMs, surface, requestId: inputId }, extra, setReceiptOwner) {
+  async function entrySendUnkeyed({ name, message, model, effort, mode, priority, defaultPriority, surface, requestId: inputId }, extra, setReceiptOwner) {
     store.assertIntakeOpen();
     textMessage(message);
-    const timeoutRequest = { timeout, timeoutMs, timeoutMinutes };
-    const wantsTimeout = hasTurnTimeout(timeoutRequest);
-    if (wantsTimeout) turnTimeoutFields(undefined, timeoutRequest, config);
     const requestedMode = normalizeRequestedMode(mode, surface);
     const modern = surface === 'v2.5';
     const priorityFor = record => priority ?? (defaultPriority !== undefined
@@ -638,23 +625,16 @@ export function createScopedInput({
       // The receipt reports the full ID resolved for this input, not a stale
       // display value from before the pin changed.
       ...effortReceipt(pin),
-      ...(extraReceipt.timeoutMinutes !== undefined ? { timeoutMinutes: extraReceipt.timeoutMinutes } : {}),
 
       actualModel: actualModelName(pin) ?? actualModelName(record.model),
       ...(record.callbackBlocked ? { callbackError: { code: 'native-callback-unavailable', message: 'The desktop does not permit background reports to this native multi-agent v2 sub-agent.' } } : {}),
     });
     const queue = async (record, pin, { savePin = false, requestId = uid('request'), mode, selectionExplicit = false, afterTurnId } = {}) => {
       pin ??= await resolveRequestedPin(record, request);
-      const effective = turnTimeoutFields(record, timeoutRequest, config);
-      const updatingPin = savePin && Boolean(pin);
-      const update = wantsTimeout || updatingPin;
-      const next = update ? { ...record,
-        ...(updatingPin ? { modelPin: nameModelPin(record, pin) } : {}),
-        ...(wantsTimeout ? effective : {}),
-      } : record;
+      const update = savePin && Boolean(pin);
+      const next = update ? { ...record, modelPin: nameModelPin(record, pin) } : record;
       const changed = store.enqueueSupplement(next, requestId, message, pin,
-        { saveRecord: update, mode: mode ?? 'steer', selectionExplicit, priority: priorityFor(record), assignment,
-          timeout: effective.timeout, timeoutMs: effective.turnTimeoutMs });
+        { saveRecord: update, mode: mode ?? 'steer', selectionExplicit, priority: priorityFor(record), assignment });
       if (!changed) {
         throw Object.assign(new Error('The task changed, stopped or is no longer accepting supplements.'), { code: 'supplement-unavailable' });
       }
@@ -672,7 +652,7 @@ export function createScopedInput({
         { delivery: 'after-current', afterTurnId: waitTurnId, mode: queuedMode,
           accepted: false, queued: true, selectionExplicit: selectionExplicit === true });
       return queued(current, pin,
-        { requestId, taskKey, mode: queuedMode, timeoutMinutes: effective.turnTimeoutMinutes, delivery: waitTurnId ? 'after-current' : 'local-pending',
+        { requestId, taskKey, mode: queuedMode, delivery: waitTurnId ? 'after-current' : 'local-pending',
           ...(waitTurnId ? { afterTurnId: waitTurnId } : {}) });
     };
     const enqueueWithoutWait = async (record, { mode, afterTurnId } = {}) => {
@@ -745,9 +725,7 @@ export function createScopedInput({
       if (requestedMode === 'urgent' && activeTask) {
         if (isHeadlessCli(target)) {
           const pin = await resolveRequestedPin(record, request);
-          const effective = turnTimeoutFields(record, timeoutRequest, config);
-          return urgentSend(record, owner, extra, { message, pin, priority: priorityFor(record), requestId: inputId,
-            timeout: effective.timeout, timeoutMs: effective.turnTimeoutMs });
+          return urgentSend(record, owner, extra, { message, pin, priority: priorityFor(record), requestId: inputId });
         }
         if (target !== 'codex-desktop') return modeUnsupported(record, 'urgent', []);
         const root = await rootTurnFor(record).catch(() => ({}));
@@ -897,21 +875,20 @@ export function createScopedInput({
       // The selected model is frozen with the task: a desktop first dispatch is
       // delayed through the worker queue and must not read a later pin change.
       const requestId = uid('request');
-      const archivedUsage = sumTwoUsages(record.historicalUsage, record.task?.usage);
-      const effective = turnTimeoutFields(record, timeoutRequest, config);
+      const agy = target === 'agy-cli';
+      const archivedUsage = agy ? undefined : sumTwoUsages(record.historicalUsage, record.task?.usage);
       const effectivePriority = priorityFor(record);
       const next = { ...record, state: 'running', observation: undefined, error: undefined,
         priority: effectivePriority,
         nextAttemptAt: undefined, retryAttempts: 0, sleep: undefined,
-        ...(archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
+        ...(agy ? { historicalUsage: undefined, usage: undefined }
+          : archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
         ...((isHeadlessCli(target) || request.model !== undefined) && pin ? { modelPin: nameModelPin(record, pin) } : {}),
-        ...effective,
         pendingEffort: undefined,
         // A pin saved before the lock was turned on goes with the next task.
 
         task: { taskId: uid('task'), requestId, message, mode: requestedMode ?? 'steer', priority: effectivePriority,
           state: 'starting', startedAt: now(), dispatches: [], answers: [],
-          ...effective,
           modelSelection: pin ? { ...pin } : null, ...(pendingSelection ? { pendingSelection } : {}), selectionExplicit: wantsSelection, finalReminder: 'armed' } };
       // A task assignment ends the previous round for good: its release attempt loses
       // its ticket here, so the host refuses it at the point where it would unsubscribe
@@ -927,7 +904,7 @@ export function createScopedInput({
       const taskKey = store.taskKeyForRequest(record.ownerId, requestId, record.agentId);
       await ensureWorker(record, { wake: true });
       return { priority: effectivePriority, ...queued(record, pin, { requestId, taskKey, mode: effectiveMode(record, { start: true }),
-        delivery: 'local-pending', timeoutMinutes: effective.turnTimeoutMinutes }), ...(previousReport ? { previousReport } : {}) };
+        delivery: 'local-pending' }), ...(previousReport ? { previousReport } : {}) };
     };
     const nameOptions = { extended: modern, ...(requestedMode === 'urgent' ? {} : { waitMs: 0 }) };
     try { return await withName(extra, name, operation, nameOptions); } catch (error) {
@@ -952,7 +929,6 @@ export function createScopedInput({
         try { root = await rootTurnFor(record); }
         catch { root = { known: false }; }
       }
-      if (wantsTimeout) return withName(extra, name, operation, { extended: modern });
       if (wantsSelection && activeTask && target === 'codex-desktop') {
         const pin = await resolveRequestedPin(record, request);
         if (!root || root.known === false) {
@@ -1009,7 +985,7 @@ export function createScopedInput({
     return { ...result, ...await capacityWatermarks() };
   }
 
-  async function run({ tasks, name, message, lifetime, target, model, effort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, timeout, timeout_minutes, timeoutMinutes = timeout_minutes, timeoutMs, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface } = {}) {
+  async function run({ tasks, name, message, lifetime, target, model, effort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface } = {}) {
     store.assertIntakeOpen();
     const modern = surface === CURRENT_SURFACE || extra?.contract === '2.6';
     const caller = effectiveTrustedCaller(extra);
@@ -1026,7 +1002,7 @@ export function createScopedInput({
     if (surface === LEGACY_SURFACE && (workdir !== undefined || Array.isArray(tasks) && tasks.some(item => item?.workdir !== undefined))) {
       throw worktreeError('surface-upgrade-required', 'workdir requires a v2.5.2 loopback service.');
     }
-    if (verified) authorizeManagedTool(store, verified, modern ? 'futureaide_run' : 'futureaide_run_agent', {
+    if (verified) authorizeManagedTool(store, verified, modern ? 'fac_run' : 'futureaide_run_agent', {
       tasks, name, message, lifetime, target, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy,
     }, extra);
     if (tasks !== undefined) {
@@ -1037,16 +1013,13 @@ export function createScopedInput({
       const selectedNames = new Set();
       const hasWorkdir = workdir !== undefined || tasks.some(item => item?.workdir !== undefined);
       const shared = { lifetime, target, model, effort,
-        mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, timeout, timeoutMinutes, timeoutMs };
+        mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy };
       const prepared = await Promise.all(tasks.map(async item => {
         if (!item || typeof item !== 'object' || Array.isArray(item)) {
           throw Object.assign(new Error('Each entry in tasks must be an object.'), { code: 'invalid-arguments' });
         }
         const explicit = mergeRunTaskDefaults(shared, item);
         validatePriority(explicit.priority);
-        if (hasTurnTimeout({ ...item, timeoutMinutes: item.timeoutMinutes ?? item.timeout_minutes })) {
-          Object.assign(explicit, { timeout: item.timeout, timeoutMs: item.timeoutMs, timeoutMinutes: item.timeoutMinutes ?? item.timeout_minutes });
-        }
         normalizeRequestedMode(explicit.mode, surface);
         textMessage(explicit.message);
         const assignedName = assertMemberPath(item.name);
@@ -1054,14 +1027,13 @@ export function createScopedInput({
         try { existing = named(owner, assignedName, extra, { extended: modern }); }
         catch (error) { if (error.code !== 'agent-not-found' || assignedName.includes('/')) throw error; }
         const spec = existing ? explicit : newMemberRunSpec(assignedName, explicit);
-        turnTimeoutFields(undefined, spec, config);
         if (spec.workspaceMode !== undefined && !['inherit', 'worktree'].includes(spec.workspaceMode)) {
           throw worktreeError('invalid-workspace-mode', 'workspaceMode must be "inherit" or "worktree".');
         }
         if (spec.lifetime !== undefined && !['once', 'persistent'].includes(spec.lifetime)) {
           throw worktreeError('invalid-arguments', 'lifetime must be once or persistent.');
         }
-        if (spec.proxy != null && spec.proxy !== '' && !/^(?:faswitch|auto)$/i.test(String(spec.proxy).trim())) {
+        if (spec.proxy != null && spec.proxy !== '') {
           normalizeProxySpec(spec.proxy);
         }
         if (spec.baseSha !== undefined && (spec.workspaceMode !== "worktree" || !fullSha(spec.baseSha))) {
@@ -1109,12 +1081,11 @@ export function createScopedInput({
     let existing;
     try { existing = named(owner, trimmedName, extra, { extended: modern }); }
     catch (error) { if (error.code !== "agent-not-found" || trimmedName.includes("/")) throw error; }
-    const explicit = { lifetime, target, model, effort, timeout, timeoutMinutes, timeoutMs,
+    const explicit = { lifetime, target, model, effort,
       workspaceMode: workspaceMode ?? workspace_mode ?? (worktree === true ? 'worktree' : worktree === false ? 'inherit' : undefined) };
     const spec = existing ? explicit : newMemberRunSpec(trimmedName, explicit);
     const wanted = normalizeTarget(spec.target);
     const createdLifetime = spec.lifetime ?? 'once';
-    turnTimeoutFields(undefined, spec, config);
     if (!['once', 'persistent'].includes(createdLifetime)) throw new Error('lifetime must be once or persistent.');
     const effectiveWorkspaceMode = spec.workspaceMode;
     if (baseSha !== undefined && (effectiveWorkspaceMode !== "worktree" || !fullSha(baseSha))) {
@@ -1147,7 +1118,7 @@ export function createScopedInput({
         workspaceMode: modern ? effectiveWorkspaceMode : undefined });
       await preflightRunWorkspace(owner, parent, { workdir, workspaceMode: effectiveWorkspaceMode, baseSha }, existing);
       const result = await callSend({ name: trimmedName, message, model, effort,
-        mode: requestedMode, priority: forcedPriority, defaultPriority, timeout, timeoutMinutes, timeoutMs,
+        mode: requestedMode, priority: forcedPriority, defaultPriority,
         surface: modern ? CURRENT_SURFACE : surface, requestId }, extra);
       const wakeCmd = result.wakeCmd ?? buildWakeCmd(owner, result.taskKey, { surface, extra });
       return {
@@ -1179,7 +1150,6 @@ export function createScopedInput({
     try {
       const result = await callSend({ name: finalName, message, model: spec.model, effort: spec.effort,
         mode: requestedMode, priority: forcedPriority, defaultPriority,
-        timeout: spec.timeout, timeoutMinutes: spec.timeoutMinutes, timeoutMs: spec.timeoutMs,
         surface: modern ? CURRENT_SURFACE : surface, requestId }, extra);
       const wakeCmd = buildWakeCmd(owner, result.taskKey, { surface, extra });
       return {

@@ -13,6 +13,7 @@ import { ownerIdForSource } from '../src/calling-context.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { RosterStore, activeManagedRequestId, submissionRef } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
+import { currentContractHeaders } from '../src/tool-contract.mjs';
 import { git, gitRoot, registered } from '../src/worktree-guard.mjs';
 
 const rawExec = promisify(execFile);
@@ -320,8 +321,20 @@ test('X04 role presets select exact reviewer tiers and the declared default life
   const record = f.store.named(ownerId, 'review1');
   assert.equal(record.role, undefined);
   assert.equal(record.lifetime, 'once');
-  assert.equal(record.turnTimeoutMs, 120 * 60_000);
+  assert.equal(record.turnTimeoutMs, undefined);
 });
+
+async function assertRunDiscovery(f, actor) {
+  for (const [headers, expected, absent] of [
+    [{}, 'futureaide_run', 'fac_run'],
+    [currentContractHeaders, 'fac_run', 'futureaide_run'],
+  ]) {
+    const { result } = await f.rpc('tools/list', {}, { actor, headers });
+    const names = result.tools.map(tool => tool.name);
+    assert.ok(names.includes(expected), JSON.stringify(names));
+    assert.ok(!names.includes(absent), JSON.stringify(names));
+  }
+}
 
 test('X04 explicit tiers persist and managed authorization preflights the effective whole batch', async t => {
   const f = await fixture(t);
@@ -339,8 +352,7 @@ test('X04 explicit tiers persist and managed authorization preflights the effect
   }
   assert.equal(f.store.changed(), before);
   for (const actor of [supervisor, other]) {
-    const tools = (await f.rpc('tools/list', {}, { actor })).result.tools;
-    assert.ok(tools.some(tool => tool.name === 'futureaide_run'));
+    await assertRunDiscovery(f, actor);
     const assigned = await f.call('run', { name: 'child-' + actor.name, message: 'begin' }, { actor });
     assert.ok(assigned.taskKey, JSON.stringify(assigned));
   }
@@ -353,11 +365,10 @@ test('X04 a downgraded lead stays base when a saved member is revived', async t 
   const revived = await f.call('team', { action: 'adopt', target: 'archived', message: 'start again' });
   assert.equal(revived.ok, true, JSON.stringify(revived));
   const record = f.store.named(ownerId, 'archived');
-  assert.equal(record.turnTimeoutMs, 0);
+  assert.equal(record.turnTimeoutMs, undefined);
   await f.service.poll(record.agentId);
   const actor = f.store.get(record.agentId);
-  const discovery = (await f.rpc('tools/list', {}, { actor })).result.tools;
-  assert.ok(discovery.some(tool => tool.name === 'futureaide_run'));
+  await assertRunDiscovery(f, actor);
 });
 
 test('X04 nested monorepo worktrees inherit the direct parent HEAD and merge into its real index', async t => {

@@ -3,7 +3,7 @@ import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
 import { extractBoardMentions, isDescendant } from './board-routing.mjs';
 import { UPWARD_BOARD_MENTION_ACTION } from './control-errors.mjs';
 import { realpathSync, statSync } from 'node:fs';
-import { CLI_TARGETS, LEGACY_TOOLS, MANAGED_TOOLS, PARENT_TOOLS, isBoardPost, isBoardRead,
+import { CLI_TARGETS, CURRENT_SURFACE, LEGACY_SURFACE, LEGACY_TOOLS, MANAGED_TOOLS, PARENT_TOOLS, V25_TOOLS, canonicalToolName, isBoardPost, isBoardRead,
   isWaitTool, waitNames } from './tool-contract.mjs';
 
 export const MANAGED_CLI_TARGETS = CLI_TARGETS;
@@ -72,8 +72,9 @@ export function managedBindingFromEnv(env = process.env, target) {
   };
 }
 
-export const discoverable = () => MANAGED_TOOLS;
-const callable = Object.freeze([...new Set([...MANAGED_TOOLS, ...LEGACY_TOOLS])]);
+const v25ManagedTools = Object.freeze([...PARENT_TOOLS, ...V25_TOOLS]);
+export const discoverable = surface => surface === CURRENT_SURFACE || surface === LEGACY_SURFACE ? v25ManagedTools : MANAGED_TOOLS;
+const callable = Object.freeze([...new Set([...MANAGED_TOOLS, ...V25_TOOLS, ...LEGACY_TOOLS])]);
 export const callableNames = () => callable;
 
 export function memberAncestry(store, record, archived = false) {
@@ -104,7 +105,8 @@ export function verifyManagedCaller(store, binding = {}, { allowFinal = false } 
         || store.submissions(agentId, taskId).some(report => report.kind === 'report' && report.final)))) {
     throw denied('This caller has no active managed dispatch.');
   }
-  const ancestry = memberAncestry(store, record);
+  // The caller body proves the dispatch. Its ancestors only supply names and ownership.
+  const ancestry = record.parentAgentId ? memberAncestry({ get: identityLookup(store) }, record) : [record];
   const root = ancestry.at(-1);
   if (!root) throw denied('The caller team could not be verified.');
   return {
@@ -115,8 +117,27 @@ export function verifyManagedCaller(store, binding = {}, { allowFinal = false } 
   };
 }
 
-function teamMembers(store, caller) {
-  return store.list().filter(record => !record.closed && memberAncestry(store, record).at(-1)?.ownerId === caller.rootOwnerId);
+function identityLookup(store) {
+  const query = store.db?.prepare(`SELECT id AS agentId,owner AS ownerId,name,json_extract(body,'$.closed') AS closed,
+    json_extract(body,'$.parentAgentId') AS parentAgentId FROM agents WHERE id=?`);
+  return query ? id => query.get(id) : id => store.get(id);
+}
+
+export function memberIndex(store, { openOnly = false } = {}) {
+  const members = store.listMemberIdentities({ openOnly });
+  const byId = new Map(members.map(member => [member.agentId, member]));
+  const missing = openOnly && identityLookup(store);
+  const get = id => {
+    // An active member can still have a closed parent. Keep it in the path,
+    // without admitting it to the live selection or reading its stored body.
+    if (id && missing && !byId.has(id)) byId.set(id, missing(id));
+    return byId.get(id);
+  };
+  return { members, get, agentStub: id => store.agentStub?.(id) };
+}
+
+function teamMembers(store, caller, recoverKick = false) {
+  return store.members.filter(record => (!record.closed || recoverKick && record.cleanupSingleOnly) && memberAncestry(store, record).at(-1)?.ownerId === caller.rootOwnerId);
 }
 
 function memberPath(store, record) {
@@ -238,26 +259,28 @@ export function upwardBoardError(store, actor, member) {
 
 export function managedBoardRoutes(store, caller, args) {
   const mentions = parseManagedBoardMentions(args.message, args.mentions);
-  const active = store.list().filter(record => !record.closed);
-  const members = active.filter(record => memberAncestry(store, record).at(-1)?.ownerId === caller.rootOwnerId);
+  if (!mentions.length) return { mentions, routed: [] };
+  const index = memberIndex(store, { openOnly: true });
+  const active = index.members.filter(record => !record.closed);
+  const members = active.filter(record => memberAncestry(index, record).at(-1)?.ownerId === caller.rootOwnerId);
   const stubs = (store.listAgentStubs?.(caller.rootOwnerId, { readOnly: true }) ?? [])
     .filter(stub => !members.some(member => member.agentId === stub.agentId));
   const outside = active.filter(record => !members.includes(record));
   const explicit = new Set(extractBoardMentions(undefined, args.mentions));
   const seen = new Set();
   const canRoute = record => args.urgent === true
-    ? canManageMember(store, caller, record)
-    : (canManageMember(store, caller, record) || isActiveSameParentSibling(store, caller, record));
+    ? canManageMember(index, caller, record)
+    : (canManageMember(index, caller, record) || isActiveSameParentSibling(index, caller, record));
   const routed = mentions.flatMap(mention => {
     if (args.urgent !== true && mention === caller.callerName) return [];
-    const record = findMember(store, [...members, ...stubs], mention);
+    const record = findMember(index, [...members, ...stubs], mention);
     if ((record || args.urgent === true) && !canRoute(record)) {
-      throw upwardBoardError(store, store.get(caller.callerAgentId), record)
+      throw upwardBoardError(index, index.get(caller.callerAgentId), record)
         ?? denied('The mention is outside your subtree or active sibling group.');
     }
     if (!record && (explicit.has(mention)
         || outside.some(member => member.agentId === mention || member.name === mention
-          || (mention.includes('/') && memberPath(store, member) === mention)))) {
+          || (mention.includes('/') && memberPath(index, member) === mention)))) {
       throw denied('The mention is outside your subtree. Use a descendant name or path.');
     }
     if (!record) return { mention, action: 'not-found' };
@@ -266,7 +289,7 @@ export function managedBoardRoutes(store, caller, args) {
     return {
       mention, name: record.name, targetAgentId: record.agentId,
       targetTaskId: record.task?.taskId ?? null, taskId: record.task?.taskId ?? null,
-      agentPath: memberPath(store, record),
+      agentPath: memberPath(index, record),
       action: 'deferred', urgent: args.urgent === true,
     };
   });
@@ -274,21 +297,18 @@ export function managedBoardRoutes(store, caller, args) {
 }
 
 export function mergeRunTaskDefaults(defaults, item) {
-  const { tasks, name, message, worktree, workspaceMode, workspace_mode, timeout, timeout_minutes, timeoutMinutes, ...shared } = defaults;
+  const { tasks, name, message, worktree, workspaceMode, workspace_mode, ...shared } = defaults;
   const merged = { ...shared, ...Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined)) };
   const workspaceFor = spec => spec.workspaceMode ?? spec.workspace_mode
     ?? (spec.worktree === true ? 'worktree' : spec.worktree === false ? 'inherit' : undefined);
   const selectedWorkspace = workspaceFor(item) ?? workspaceFor(defaults);
-  const itemMinutes = item.timeoutMinutes ?? item.timeout_minutes;
-  const selectedTimeout = item.timeout ?? (itemMinutes === undefined ? timeout : undefined);
-  const selectedMinutes = selectedTimeout === undefined ? itemMinutes ?? timeoutMinutes ?? timeout_minutes : undefined;
   delete merged.worktree;
   delete merged.workspace_mode;
+  delete merged.timeout;
   delete merged.timeout_minutes;
   delete merged.timeoutMinutes;
+  delete merged.timeoutMs;
   if (selectedWorkspace !== undefined) merged.workspaceMode = selectedWorkspace;
-  if (selectedTimeout !== undefined) merged.timeout = selectedTimeout;
-  if (selectedMinutes !== undefined) merged.timeoutMinutes = selectedMinutes;
   return merged;
 }
 
@@ -304,6 +324,7 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
     throw denied('The caller’s team binding changed. Reopen the active dispatch.');
   }
   if (!callable.includes(tool)) throw denied('This tool is unavailable to managed callers. List the available tools.');
+  tool = canonicalToolName(tool);
   if (isBoardPost(tool, args)) {
     store.assertIntakeOpen?.();
     managedBoardRoutes(store, verified, args);
@@ -315,12 +336,17 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
     throw denied('This operation requires the team owner. Ask your parent.');
   }
 
-  const members = teamMembers(store, verified);
-  const access = record => canManageMember(store, verified, record);
+  if ((tool === 'futureaide_list' || tool === 'futureaide_list_agents')
+      && ![args.name, args.agent, args.target, args.task_key, args.taskKey].some(value => value !== undefined)) return verified;
+  if (isWaitTool(tool) && !waitNames(args)?.length && !args.taskKeys?.length) return verified;
+  const recoverKick = tool === 'futureaide_team' && args.action === 'kick';
+  const index = memberIndex(store, { openOnly: !recoverKick });
+  const members = teamMembers(index, verified, recoverKick);
+  const access = record => canManageMember(index, verified, record);
   const outside = () => denied('The member is outside your subtree. Use a descendant name or path.');
   const archive = (_address, mapping) => archivedMemberCandidates(store, verified.rootOwnerId, mapping);
   const select = (selectors, options = {}) => {
-    try { return resolveMemberSelector(store, selectors, { members, access, ...options }); }
+    try { return resolveMemberSelector(store, selectors, { members, access, pathFor: record => memberPath(index, record), ...options }); }
     catch (error) {
       if (['agent-not-found', 'invalid-task-key'].includes(error.code)) throw outside();
       throw error;
@@ -329,7 +355,7 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
   if (['futureaide_run', 'futureaide_run_agent', 'futureaide_create_agent'].includes(tool)) {
     const batch = Array.isArray(args.tasks) ? args.tasks.map(item => mergeRunTaskDefaults(args, item)) : [args];
     const callerRecord = store.get(verified.callerAgentId);
-    const isCallerLead = callerRecord?.role === 'lead' || callerRecord?.role === '团队长' || callerRecord?.roleTier === 'lead';
+    const isCallerLead = callerRecord?.role === 'lead' || callerRecord?.role === String.fromCodePoint(0x56e2, 0x961f, 0x957f) || callerRecord?.roleTier === 'lead';
     for (const item of batch) {
       if (!isCallerLead && typeof item.role_tier === 'string' && item.role_tier.trim().toLowerCase() === 'lead') {
         throw denied('Only a lead member may request role_tier "lead".');
@@ -389,20 +415,22 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
 
 export function restrictManagedRoster(store, caller, result) {
   if (!Array.isArray(result?.items) || result.scope !== 'team') return result;
-  const allowed = new Set(teamMembers(store, caller).filter(record => canManageMember(store, caller, record))
-    .map(record => memberPath(store, record)));
+  const index = memberIndex(store, { openOnly: true });
+  const allowed = new Set(teamMembers(index, caller).filter(record => canManageMember(index, caller, record))
+    .map(record => memberPath(index, record)));
   const items = result.items.filter(item => allowed.has(item.agentPath ?? item.name));
   return { ...result, hasHierarchy: items.some(item => item.depth > 0), items, total: items.length };
 }
 
 export function restrictManagedBoard(store, caller, result) {
   if (!Array.isArray(result?.messages)) return result;
-  const callerRecord = caller?.callerAgentId && store.get(caller.callerAgentId);
+  const index = memberIndex(store, { openOnly: true });
+  const callerRecord = caller?.callerAgentId && index.get(caller.callerAgentId);
   const visible = id => {
     if (!caller?.callerAgentId || !id) return false;
     if (id === caller.callerAgentId) return true;
-    const target = store.get(id) ?? store.agentStub?.(id);
-    return canManageMember(store, caller, target) || isActiveSameParentSibling(store, caller, target);
+    const target = index.get(id) ?? index.agentStub(id);
+    return canManageMember(index, caller, target) || isActiveSameParentSibling(index, caller, target);
   };
   const messages = result.messages.flatMap(message => {
     if (visible(message.authorAgentId)) return [message];

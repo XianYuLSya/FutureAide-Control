@@ -359,7 +359,7 @@ test('a forwarded stop with an old task key leaves the new round running', async
   }));
   for (const definition of [v260Team, snakeOnlyTeam]) {
     for (const keyField of ['task_key', 'taskKey']) {
-      const call = forwardCall('futureaide_team', { action: 'stop', name: 'worker', [keyField]: oldKey }, [board, definition]);
+      const call = forwardCall('fac_team', { action: 'stop', name: 'worker', [keyField]: oldKey }, [board, definition]);
       assert.equal(call.arguments.taskKey ?? call.arguments.task_key, oldKey);
       assert.equal(payload(await client.callTool(call)).error.code, 'round-finished');
       assert.equal(store.get(binding.agentId).state, 'running');
@@ -368,10 +368,10 @@ test('a forwarded stop with an old task key leaves the new round running', async
   }
   const legacy = [board, publicTool('futureaide_team', 'Team', teamSchema)];
   const args = { action: 'stop', name: 'worker', task_key: oldKey };
-  assert.throws(() => forwardCall('futureaide_team', args, legacy), { code: 'surface-upgrade-required' });
-  assert.throws(() => forwardCall('futureaide_team', args, new Set(['futureaide_cancel_agent'])),
+  assert.throws(() => forwardCall('fac_team', args, legacy), { code: 'surface-upgrade-required' });
+  assert.throws(() => forwardCall('fac_team', args, new Set(['futureaide_cancel_agent'])),
     { code: 'surface-upgrade-required' });
-  assert.deepEqual(forwardCall('futureaide_team', { action: 'stop', name: 'worker' }, legacy),
+  assert.deepEqual(forwardCall('fac_team', { action: 'stop', name: 'worker' }, legacy),
     { name: 'futureaide_team', arguments: { action: 'stop', target: 'worker' } });
 });
 
@@ -391,36 +391,36 @@ test('consolidated and legacy routes emit the canonical v2.6 answer and list par
   const split = new Set(['futureaide_answer_agent', 'futureaide_list_agents']);
   const answer = { agent: 'worker', questionId: 'q-1', message: 'yes' };
   const list = { scope: 'agent', agent: 'worker' };
-  assert.equal(requiresContractDiscovery('futureaide_answer', answer), true);
-  assert.equal(requiresContractDiscovery('futureaide_list', list), true);
+  assert.equal(requiresContractDiscovery('fac_answer', answer), true);
+  assert.equal(requiresContractDiscovery('fac_list', list), true);
   for (const peer of [v260, pre26, split]) {
-    const response = forwardCall('futureaide_answer', answer, peer);
+    const response = forwardCall('fac_answer', answer, peer);
     assert.equal(response.name, peer === split ? 'futureaide_answer_agent' : 'futureaide_answer');
     assert.deepEqual(v260Answer.parse(response.arguments), { name: 'worker', question_id: 'q-1', message: 'yes' });
-    const listing = forwardCall('futureaide_list', list, peer);
+    const listing = forwardCall('fac_list', list, peer);
     assert.equal(listing.name, peer === split ? 'futureaide_list_agents' : 'futureaide_list');
     assert.deepEqual(v260List.parse(listing.arguments), { scope: 'agent', name: 'worker' });
   }
-  const keyed = forwardCall('futureaide_answer', { ...answer, task_key: 'round-receipt' }, v260);
+  const keyed = forwardCall('fac_answer', { ...answer, task_key: 'round-receipt' }, v260);
   assert.deepEqual(v260Answer.parse(keyed.arguments),
     { name: 'worker', question_id: 'q-1', message: 'yes', task_key: 'round-receipt' });
   for (const peer of [pre26, split]) {
-    assert.throws(() => forwardCall('futureaide_answer', { ...answer, task_key: 'round-receipt' }, peer),
+    assert.throws(() => forwardCall('fac_answer', { ...answer, task_key: 'round-receipt' }, peer),
       { code: 'surface-upgrade-required' });
   }
-  assert.throws(() => forwardCall('futureaide_inspect', { name: 'worker', taskKey: 'round-receipt' }, pre26),
+  assert.throws(() => forwardCall('fac_inspect', { name: 'worker', taskKey: 'round-receipt' }, pre26),
     { code: 'surface-upgrade-required' });
 });
 
-test('current tools/list hides role while futureaide_list tolerates the old filter', async t => {
+test('current tools/list hides role while fac_list tolerates the old filter', async t => {
   const client = await connect(t, { list: (_extra, args) => {
     assert.equal(Object.hasOwn(args, 'role'), false);
     return { scope: 'team', items: [{ name: 'worker', state: 'running' }] };
   } });
   const { tools } = await client.listTools();
-  const { inputSchema } = tools.find(tool => tool.name === 'futureaide_list');
+  const { inputSchema } = tools.find(tool => tool.name === 'fac_list');
   assert.equal(Object.hasOwn(inputSchema.properties, 'role'), false);
-  const result = await client.callTool({ name: 'futureaide_list', arguments: { role: 'review' } });
+  const result = await client.callTool({ name: 'fac_list', arguments: { role: 'review' } });
   assert.equal(result.isError, undefined);
   assert.deepEqual(payload(result).items.map(item => item.name), ['worker']);
 });

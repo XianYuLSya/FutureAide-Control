@@ -343,7 +343,7 @@ test('C2 current long report pointer and a legacy pointer read the same exact pa
   try {
     const raw = await scoped.wait({ taskKeys: [key], timeoutSeconds: 0, followChain: true }, f.extra, 'preview-only');
     const pointer = raw.events.find(event => event.type === 'final').body;
-    assert.deepEqual(pointer, { taskKey: key, submissionId: id, tool: 'futureaide_inspect', view: 'report', characters: body.length, pages: 3 });
+    assert.deepEqual(pointer, { taskKey: key, submissionId: id, tool: 'fac_inspect', view: 'report', characters: body.length, pages: 3 });
     const compact = compactCurrentWait(raw).events.find(event => event.type === 'final');
     assert.equal(compact.submission_ref, submissionRef(id));
     assert.equal(compact.submissionRef, undefined);

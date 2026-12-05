@@ -3,7 +3,9 @@
 //
 // Contract (one instance per recorded name; every method async; failures throw an
 // Error with a `code`, they never return a stand-in value):
-//   probe()            {identity, methods, treeProtocol, reportProtocol}
+//   probe()            {identity, methods, treeProtocol, reportProtocol, authReady?}
+//                      Headless adapters may report current native sign-in evidence
+//                      as a boolean on either the probe result or its Error.
 //   create()           {sessionId, modelRequestsStarted: 0, model?} — reserve a
 //                      logical session with zero model turns; a native session may
 //                      be established by the first deliver and mapped internally.
@@ -152,10 +154,14 @@ export async function readStatusModels(readCatalog) {
 export async function diagnoseTarget(target, { adapters = {}, record = {}, requestDirectory = () => '', deps = {}, adapterLoader = adapterFactory,
   config, probeOptions } = {}) {
   const wanted = normalizeTarget(target);
+  const headless = ['claude-cli', 'codex-cli', 'agy-cli'].includes(wanted);
+  const authStatus = evidence => headless
+    ? { authReady: typeof evidence?.authReady === 'boolean' ? evidence.authReady : null }
+    : {};
   const modelConfig = () => config ?? deps.config;
   const unavailable = async status => {
     const models = await readStatusModels(visibleModelReader(wanted, modelConfig, async () => undefined));
-    return models.configuredModels || models.modelError ? { ...status, ...models } : status;
+    return { ...status, ...authStatus(), ...(models.configuredModels || models.modelError ? models : {}) };
   };
   if (isTargetDisabled(wanted, config ?? deps?.config)) {
     return unavailable({ ready: false, present: true, disabled: true, reason: reason(targetDisabled(wanted)) });
@@ -175,13 +181,12 @@ export async function diagnoseTarget(target, { adapters = {}, record = {}, reque
   catch (error) {
     // CLI catalogs are available locally before login or proxy startup. Preserve both
     // the IDs, any resolved route summary, and the actual reason a turn cannot start.
-    return { ready: false, present: true, reason: reason(error),
+    return { ready: false, present: true, reason: reason(error), ...authStatus(error),
       ...(error?.route ? { route: error.route } : {}),
-      ...(['claude-cli', 'codex-cli', 'agy-cli'].includes(wanted)
-        ? await readStatusModels(() => readCatalog.call(backend)) : {}) };
+      ...(headless ? await readStatusModels(() => readCatalog.call(backend)) : {}) };
   }
   const capabilities = { methods: probe?.methods ?? [], treeProtocol: probe?.treeProtocol ?? null,
-    reportProtocol: probe?.reportProtocol ?? null,
+    reportProtocol: probe?.reportProtocol ?? null, ...authStatus(probe),
     ...(probe?.route ? { route: probe.route } : {}),
     ...await readStatusModels(() => readCatalog.call(backend)) };
   if (capabilities.treeProtocol !== 1) return { ready: false, present: true, ...capabilities,

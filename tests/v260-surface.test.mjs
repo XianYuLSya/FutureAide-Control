@@ -22,7 +22,9 @@ import { CLI_CALLBACK_PATH, startHttpService } from '../src/claude-report-server
 import { registerScopedTools, scopedManagement } from '../src/mcp-server.mjs';
 import { reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
-import { CURRENT_SURFACE, SURFACE_HEADER, forwardCall, inspectSchema, publicTool } from '../src/tool-contract.mjs';
+import {
+  CURRENT_SURFACE, SURFACE_HEADER, currentContractHeaders, forwardCall, inspectSchema, publicTool, v25ContractHeaders,
+} from '../src/tool-contract.mjs';
 
 async function connect(t, service, options = {}) {
   const server = new McpServer({ name: 'surface-fixture', version: '1.0.0' });
@@ -41,7 +43,6 @@ async function call(client, name, args) {
 }
 
 const longBody = '中文🧭"\n'.repeat(5000);
-const currentContractHeaders = { [SURFACE_HEADER]: CURRENT_SURFACE, 'x-futureaide-contract': '2.6' };
 
 test('v2.6 MCP wait keeps two full reports, cursor and parent answers in both views', async t => {
   const parentAnswers = [{ answerId: 'parent-answer', message: 'Parent answer:\n继续。' }];
@@ -55,7 +56,7 @@ test('v2.6 MCP wait keeps two full reports, cursor and parent answers in both vi
     },
   });
   for (const detail of [false, true]) {
-    const result = await call(client, 'futureaide_wait', { detail });
+    const result = await call(client, 'fac_wait', { detail });
     assert.deepEqual(result.data.events.map(event => event.message), [longBody, longBody]);
     assert.deepEqual(result.data.parentAnswers, [{ message: parentAnswers[0].message }]);
     assert.equal(result.data.nextCursor, 'continue');
@@ -80,8 +81,8 @@ test('v2.6 inspect forwards selectors, publishes full report and returns failed 
     },
   };
   const client = await connect(t, service);
-  assert.equal((await call(client, 'futureaide_inspect', { view: 'report', name: '甲' })).data.text, longBody);
-  const summary = await call(client, 'futureaide_inspect', { target: '甲', task_key: 'original' });
+  assert.equal((await call(client, 'fac_inspect', { view: 'report', name: '甲' })).data.text, longBody);
+  const summary = await call(client, 'fac_inspect', { target: '甲', task_key: 'original' });
   assert.equal(summary.isError, undefined);
   assert.deepEqual(summary.data.error, error);
   assert.deepEqual(summary.data.reports.items, [{ submission_ref: 'report', final: true, characters: 25000 }]);
@@ -93,36 +94,36 @@ test('v2.6 inspect forwards selectors, publishes full report and returns failed 
 test('v2.7 short receipts keep named dispatch keys and one wake command', async t => {
   const received = [];
   const item = (name, taskKey) => ({ name, taskKey, spec: 'codex-cli model (high)', timeoutMinutes: 120,
-    wakeCmd: 'futureaide-wait', worktreePath: 'worktree', delivery: 'local-pending' });
+    wakeCmd: 'fac-wait', worktreePath: 'worktree', delivery: 'local-pending' });
   const client = await connect(t, {
     run(args, extra) {
       assert.equal(extra.contract, '2.6');
       received.push(args);
       return args.tasks
-        ? { batch: true, items: args.tasks.map(({ name }, index) => item(name, 'key-' + index)), wakeCmd: 'futureaide-wait' }
+        ? { batch: true, items: args.tasks.map(({ name }, index) => item(name, 'key-' + index)), wakeCmd: 'fac-wait' }
         : item(args.name, 'original');
     },
   });
-  const run = await call(client, 'futureaide_run', { name: 'member', message: 'work', timeout: 'medium' });
-  assert.deepEqual(run.data, { name: 'member', wakeCmd: 'futureaide-wait', taskKey: 'original' });
+  const run = await call(client, 'fac_run', { name: 'member', message: 'work', timeout: 'medium' });
+  assert.deepEqual(run.data, { name: 'member', wakeCmd: 'fac-wait', taskKey: 'original' });
   const tasks = [{ name: 'first', message: 'one' }, { name: 'second', message: 'two', timeout: 'max' }];
-  const batch = await call(client, 'futureaide_run', { tasks, timeout: 'medium' });
+  const batch = await call(client, 'fac_run', { tasks, timeout: 'medium' });
   assert.deepEqual(batch.data, { items: [{ name: 'first', taskKey: 'key-0' }, { name: 'second', taskKey: 'key-1' }],
-    wakeCmd: 'futureaide-wait' });
+    wakeCmd: 'fac-wait' });
   for (const args of [{ name: 'missing-message' }, { message: 'missing name' },
     { tasks: [{ name: 'valid', message: 'yes' }, { name: 'empty-message', message: ' ' }] }]) {
-    assert.equal((await call(client, 'futureaide_run', args)).data.error.code, 'invalid-arguments');
+    assert.equal((await call(client, 'fac_run', args)).data.error.code, 'invalid-arguments');
   }
   assert.equal(received.length, 2);
-  assert.equal(received[0].timeout, 'medium');
-  assert.deepEqual(received[1].tasks, tasks);
+  assert.equal(received[0].timeout, undefined);
+  assert.deepEqual(received[1].tasks, tasks.map(({ timeout, ...task }) => task));
 });
 
 test('forwarder uses the advertised older schema for lossless aliases and rejects latest-report requests', () => {
   const directory = [{ name: 'futureaide_board' }, publicTool('futureaide_inspect', 'inspect', inspectSchema)];
-  assert.deepEqual(forwardCall('futureaide_inspect', { target: '甲' }, directory),
+  assert.deepEqual(forwardCall('fac_inspect', { target: '甲' }, directory),
     { name: 'futureaide_inspect', arguments: { name: '甲' } });
-  assert.throws(() => forwardCall('futureaide_inspect', { view: 'report', name: '甲' }, directory),
+  assert.throws(() => forwardCall('fac_inspect', { view: 'report', name: '甲' }, directory),
     { code: 'surface-upgrade-required' });
 });
 
@@ -144,16 +145,21 @@ test('HTTP selects schemas per authenticated request and progress skips the onli
     onCliSubmission: ({ kind, final }) => notified.push({ kind, final }),
   });
   t.after(server.close);
-  for (const modern of [false, true]) {
+  const surfaces = [
+    { headers: { [SURFACE_HEADER]: CURRENT_SURFACE }, prefix: 'futureaide', contract: undefined },
+    { headers: v25ContractHeaders, prefix: 'futureaide', contract: '2.6' },
+    { headers: currentContractHeaders, prefix: 'fac', contract: '2.6' },
+  ];
+  for (const { headers, prefix, contract } of surfaces) {
     const remote = new Client({ name: 'surface-http-test', version: '1.0.0' });
-    const headers = modern ? currentContractHeaders : { [SURFACE_HEADER]: CURRENT_SURFACE };
     await remote.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }));
     try {
-      const result = await call(remote, 'futureaide_inspect', { view: 'report', name: '甲' });
-      if (modern) assert.equal(result.data.text, longBody);
+      const result = await call(remote, `${prefix}_inspect`, { view: 'report', name: '甲' });
+      if (contract) assert.equal(result.data.text, longBody);
       else assert.equal(result.data.error.code, 'invalid-arguments');
-      const wait = (await remote.listTools()).tools.find(tool => tool.name === 'futureaide_wait');
-      assert.equal(wait._meta?.['futureaide/contract'], modern ? '2.6' : undefined);
+      const wait = (await remote.listTools()).tools.find(tool => tool.name === `${prefix}_wait`);
+      assert.ok(wait, `Expected ${prefix}_wait for ${JSON.stringify(headers)}`);
+      assert.equal(wait._meta?.['futureaide/contract'], contract);
     } finally { await remote.close(); }
   }
   const callback = new URL(CLI_CALLBACK_PATH, server.url);
@@ -276,7 +282,7 @@ test('P0-R2 managed bridge releases terminal and cancelled waits and offline SQL
   const endpoint = http.createServer(async (req, res) => {
     if (req.url === healthPath) {
       health++;
-      res.end(JSON.stringify({ ok: true, roster: store.identity(), surface: CURRENT_SURFACE, management: !offline }));
+      res.end(JSON.stringify({ ok: true, roster: store.identity(), surface: 'fac-v3', management: !offline }));
       return;
     }
     let raw = '';
@@ -287,7 +293,7 @@ test('P0-R2 managed bridge releases terminal and cancelled waits and offline SQL
       return;
     }
     const { params } = JSON.parse(raw);
-    if (params.name !== 'futureaide_wait') {
+    if (params.name !== 'fac_wait') {
       res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: '{}' }] } }));
       return;
     }
@@ -337,7 +343,7 @@ test('P0-R2 managed bridge releases terminal and cancelled waits and offline SQL
     const deadline = Date.now() + 500;
     while ((waits.size !== expected || sockets.size !== expected) && Date.now() < deadline) await pause(5);
   };
-  const doWait = (key, signal, extra = {}) => bridge.callTool('futureaide_wait', { taskKeys: [key] }, { signal, ...extra });
+  const doWait = (key, signal, extra = {}) => bridge.callTool('fac_wait', { taskKeys: [key] }, { signal, ...extra });
   const ready = waitForHeld();
   let heldSettled = false;
   let progress = 0;
@@ -365,7 +371,7 @@ test('P0-R2 managed bridge releases terminal and cancelled waits and offline SQL
   samples.push(snapshot('cancelled'));
 
   offline = true;
-  const board = await bridge.callTool('futureaide_board', {});
+  const board = await bridge.callTool('fac_board', {});
   const report = await bridge.callTool('report_parent', { message: 'offline progress' });
   await settleNetwork(0);
   samples.push(snapshot('offline'));
@@ -379,7 +385,7 @@ test('P0-R2 managed bridge releases terminal and cancelled waits and offline SQL
   controllers[1].abort();
   await closing;
   samples.push(snapshot('closed'));
-  const afterClose = await bridge.callTool('futureaide_board', {});
+  const afterClose = await bridge.callTool('fac_board', {});
   samples.push(snapshot('after-close'));
   t.diagnostic(JSON.stringify({ receipts, progress, stayedPending, closedWait, openedStores, samples }));
   assert.equal(receipts, 24, 'terminal SSE results must release the connection without waiting for EOF');
@@ -472,7 +478,7 @@ test('v2.6 Antigravity settles complete matching SSE frames on open connections'
     let progress = 0;
     let reply;
     const completion = postLoopbackJsonRpc({ port: server.address().port, token: 'fixture', conversationId: 'surface-sse',
-      body: { jsonrpc: '2.0', id: 45, method: 'tools/call', params: { name: 'futureaide_wait', arguments: {} } },
+      body: { jsonrpc: '2.0', id: 45, method: 'tools/call', params: { name: 'fac_wait', arguments: {} } },
       timeoutMs: 0, signal: controller.signal, ...(observeProgress ? { onProgress: () => { progress++; } } : {}),
     }).then(rpc => { reply = rpc; }, () => {});
     const { res, id } = await response.promise;
@@ -562,7 +568,7 @@ test('v2.6 installed and managed stdio release input backing buffers after compl
     try {
       await client.connect(transport);
       const message = '\u4e2d'.repeat(managed ? 25000 : 4000);
-      const rpc = await client.callTool({ name: managed ? 'report_parent' : 'futureaide_board', arguments: { message },
+      const rpc = await client.callTool({ name: managed ? 'report_parent' : 'fac_board', arguments: { message },
         _meta: { threadId: surfaceThread } });
       const receipt = JSON.parse(rpc.content[0].text);
       assert.equal(managed ? receipt.accepted : receipt.posted, true, JSON.stringify(receipt));

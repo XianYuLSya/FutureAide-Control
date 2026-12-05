@@ -179,7 +179,7 @@ function modelDefaultEffort(model) {
 }
 
 /**
- * Compact catalog view shared with `futureaide_status`.
+ * Compact catalog view shared with `fac_status`.
  * Models are listed in catalog order (provider groups, then each group's models),
  * without duplicates; `defaultModel` is the full default ID or null.
  * @param {object} catalog Raw target catalog.

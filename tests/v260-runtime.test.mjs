@@ -12,10 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { BACKEND_METHODS } from '../src/agent-backend.mjs';
 import { defaultMaxGlobalRunning } from '../src/config.mjs';
 import { ownerIdForSource, TRUSTED_CALLER } from '../src/calling-context.mjs';
-import { applyCodexLine, buildCodexCliArgs, createCodexTurnState, codexTurnOutcome, readCodexTurn,
+import { applyCodexLine, buildCodexCliArgs, cancelCodexTurn, createCodexTurnState, codexTurnOutcome, readCodexTurn,
   startCodexTurn } from '../src/codex-cli-runner.mjs';
-import { readClaudeTurn, startClaudeTurn } from '../src/claude-cli-runner.mjs';
-import { readAgyTurn, startAgyTurn } from '../src/agy-cli-runner.mjs';
+import { cancelClaudeTurn, readClaudeTurn, startClaudeTurn } from '../src/claude-cli-runner.mjs';
+import { cancelAgyTurn, readAgyTurn, startAgyTurn } from '../src/agy-cli-runner.mjs';
 import { createCodexCliBackend } from '../src/codex-cli-backend.mjs';
 import { createClaudeCliBackend } from '../src/claude-cli-backend.mjs';
 import { createAgyCliBackend } from '../src/agy-cli-backend.mjs';
@@ -98,8 +98,8 @@ test('A3 wake command uses the shortest unique Claude session prefix and preserv
   const other = { source: 'claude-desktop', ownerId: 'owner-other', nativeSessionId: '12345678b-claude' };
   const { buildWakeCmd } = createScopedInput({ store: { listOwners: () => [claude, other] } });
   const key = 'deadbeef-1234';
-  assert.equal(buildWakeCmd(claude, key, { extra: current }), 'futureaide-wait -c 12345678a');
-  assert.equal(buildWakeCmd({ source: 'managed-cli' }, key, { extra: current }), 'futureaide-wait');
+  assert.equal(buildWakeCmd(claude, key, { extra: current }), 'fac-wait -c 12345678a');
+  assert.equal(buildWakeCmd({ source: 'managed-cli' }, key, { extra: current }), 'fac-wait');
   assert.match(buildWakeCmd(claude, key, { surface: 'v2.5' }), /--conv "owner-claude" --task-keys "deadbeef-1234"/);
 });
 
@@ -149,7 +149,7 @@ async function runtimeService(t, config = {}) {
   return { service, store, extra, ownerId, workspace, calls };
 }
 
-test('B7 current run freezes named timeout tiers and batch overrides', { timeout: 12000 }, async t => {
+test('B7 current run ignores legacy named tiers and batch overrides', { timeout: 12000 }, async t => {
   const { service, store, extra, ownerId, calls } = await runtimeService(t, { timeoutTiers: { low: 13, medium: 72, max: null } });
   const choices = [
     { name: 'runtime-lead1', message: 'uses the default timeout', tier: 'low', minutes: 13 },
@@ -158,29 +158,28 @@ test('B7 current run freezes named timeout tiers and batch overrides', { timeout
   ];
   const result = await service.run({ target: 'codex-cli', surface: 'v2.5',
     tasks: choices.map(({ tier, minutes, ...input }) => input) }, extra);
-  assert.deepEqual(result.items.map(item => item.timeoutMinutes), choices.map(choice => choice.minutes));
-  assert.equal(result.wakeCmd, 'futureaide-wait');
-  for (const { name, tier, minutes } of choices) {
+  assert.deepEqual(result.items.map(item => item.timeoutMinutes), choices.map(() => undefined));
+  assert.equal(result.wakeCmd, 'fac-wait');
+  for (const { name } of choices) {
     const item = result.items.find(item => item.name === name);
     assert.ok(item.taskKey);
     const record = store.named(ownerId, name);
-    const elapsed = minutes * 60_000;
-    assert.deepEqual([record.timeout, record.turnTimeoutMs], [tier, elapsed]);
-    assert.deepEqual([record.task.timeout, record.task.turnTimeoutMs], [tier, elapsed]);
+    assert.deepEqual([record.timeout, record.turnTimeoutMs], [undefined, undefined]);
+    assert.deepEqual([record.task.timeout, record.task.turnTimeoutMs], [undefined, undefined]);
     await service.poll(record.agentId);
-    assert.equal(calls.at(-1).timeoutMs, elapsed);
+    assert.equal(calls.at(-1).timeoutMs, undefined);
   }
   const continued = await service.run({ name: 'runtime-member1', surface: 'v2.5', message: 'same member' }, extra);
   assert.equal(continued.reused, true);
-  assert.equal(continued.timeoutMinutes, 0);
-  assert.equal(store.supplement(continued.requestId).timeoutMs, 0);
+  assert.equal(continued.timeoutMinutes, undefined);
+  assert.equal(store.supplement(continued.requestId).timeoutMs, undefined);
 
   const overridden = await service.run({ target: 'codex-cli', surface: 'v2.5', timeout: 'medium', tasks: [
     { name: 'runtime-batch', message: 'inherits batch tier' },
     { name: 'runtime-item', timeout_minutes: 3, message: 'accepts the older per-item alias' },
     { name: 'runtime-long', timeout: 360, message: 'accepts custom timeouts over four hours' },
   ] }, extra);
-  assert.deepEqual(overridden.items.map(item => item.timeoutMinutes), [72, 3, 360]);
+  assert.deepEqual(overridden.items.map(item => item.timeoutMinutes), [undefined, undefined, undefined]);
 });
 
 test('B6 batch rejects malformed base before writing, then retains a single Git failure and runs the queue tail', { timeout: 60000 }, async t => {
@@ -228,17 +227,18 @@ const workers = {
 };
 
 for (const [host, [readTurn, createBackend, frames]] of Object.entries(workers)) {
-  test(`B7 ${host} worker timeout survives backend restart with the last action`, { timeout: 18000 }, async t => {
+  test(`B7 ${host} worker crosses the old deadline and preserves native exit after backend restart`, { timeout: 18000 }, async t => {
     const root = await mkdtemp(path.join(tmpdir(), 'v260-timeout-'));
     const requestId = 'current-request';
     const turn = path.join(root, host + '-cli', 'turns', requestId);
     await mkdir(turn, { recursive: true });
     const mockCli = path.join(root, 'fixture.mjs');
-    await writeFile(mockCli, `process.stdout.write(${JSON.stringify(frames.map(frame => JSON.stringify(frame)).join('\n') + '\n')});\nsetInterval(() => {}, 1000);\n`);
+    await writeFile(mockCli, `process.stdout.write(${JSON.stringify(frames.map(frame => JSON.stringify(frame)).join('\n') + '\n')});\nsetTimeout(() => process.exit(17), 3200);\n`);
     await writeFile(path.join(turn, 'prompt.txt'), 'Offline runtime fixture');
     await writeFile(path.join(turn, 'turn.json'), JSON.stringify({
       requestId, sessionId: 'fixture', workspace: root, command: process.execPath, args: [mockCli],
       timeoutMs: 2500, mcpServer: 'mock_mcp', prompt: 'Offline runtime fixture',
+      routeConfig: { cliRoutes: { [`${host}-cli`]: 'direct' } },
     }));
     const worker = spawn(process.execPath, [
       fileURLToPath(new URL(`../src/${host}-cli-worker.mjs`, import.meta.url)), '--turn', turn,
@@ -247,10 +247,19 @@ for (const [host, [readTurn, createBackend, frames]] of Object.entries(workers))
     t.after(async () => {
       if (worker.exitCode === null && worker.signalCode === null) worker.kill();
       await exited;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
     });
+    const running = await eventually(async () => {
+      const value = await readFixture(path.join(turn, 'state.json'));
+      return value?.phase === 'running' ? value : undefined;
+    }, host + ' native process started');
+    await delay(2700);
+    assert.ok(isProcessAlive(running.pid), host + ' remains live past the old deadline');
     await exited;
     const state = JSON.parse(await readFile(path.join(turn, 'state.json'), 'utf8'));
-    assert.equal(state.error.code, 'turn-timeout');
+    assert.equal(state.exitCode, 17);
+    const failure = state.error.code;
+    assert.ok(failure && failure !== 'turn-timeout');
     const activity = (await readTurn(turn)).lastActivity;
     assert.equal(activity, host === 'codex' ? 'shell: git status' : '输出回复中');
     let backendState = { active: requestId, requests: { [requestId]: { taskId: 'this-task', status: 'accepted' } } };
@@ -260,7 +269,7 @@ for (const [host, [readTurn, createBackend, frames]] of Object.entries(workers))
     const first = await createBackend(record, deps).observe();
     const second = await createBackend(record, deps).observe();
     for (const view of [first, second]) {
-      assert.equal(view.turnFailure?.code, 'turn-timeout');
+      assert.equal(view.turnFailure?.code, failure);
       assert.equal(view.turnFailure?.lastActivity, activity);
       assert.equal(view.turnFailure?.requestId, requestId);
     }
@@ -397,7 +406,7 @@ test('managed Codex preserves external MCP settings and suppresses FutureAide al
     'args = [',
     '  "futureaide-control/src/mcp-server.mjs",',
     ']',
-    '[mcp_servers.faswitch-work-browser]',
+    '[mcp_servers.fixture-work-browser]',
     'enabled = false',
     '[mcp_servers.futureaide]',
   ].join('\n');
@@ -593,14 +602,16 @@ test('worker hard limits defer each managed runner before spawn and recover the 
     const provisioned = new Set();
     t.after(() => { for (const pid of provisioned) if (isProcessAlive(pid)) process.kill(pid); });
     const config = { maxGlobalRunning: 1 };
-    const runners = { agy: startAgyTurn, claude: startClaudeTurn, codex: startCodexTurn };
-    for (const [host, start] of Object.entries(runners)) {
+    const runners = { agy: [startAgyTurn, cancelAgyTurn], claude: [startClaudeTurn, cancelClaudeTurn],
+      codex: [startCodexTurn, cancelCodexTurn] };
+    for (const [host, [start, cancel]] of Object.entries(runners)) {
       const [readTurn, , frames] = workers[host];
       const cli = path.join(root, host + '.mjs');
       await writeFile(cli, `process.stdout.write(${JSON.stringify(frames.map(frame => JSON.stringify(frame)).join('\\n') + '\\n')});\nsetInterval(() => {}, 1000);\n`);
       const directory = path.join(root, host);
-      const input = { directory, config, cli: { command: process.execPath, prefixArgs: [cli] }, message: 'Offline',
-        workspace: root, route: { mode: 'direct' }, requestId: host, sessionId: randomUUID(),
+      const input = { directory, config: { ...config, cliRoutes: { [host + '-cli']: 'direct' } },
+        cli: { command: process.execPath, prefixArgs: [cli] }, message: 'Offline',
+        workspace: root, requestId: host, sessionId: randomUUID(),
         timeoutMs: 1500, managedResources: true };
       let available = 8 * 1024 ** 3, reads = 0;
       const workerAdmission = { root: slotRoot, freeMemory: () => ++reads === 2 ? 2048 * mib - 1 : available };
@@ -618,11 +629,16 @@ test('worker hard limits defer each managed runner before spawn and recover the 
       const limits = await waitForWorkerLimits(directory, host);
       assert.ok(['aggregate', 'split', 'single-tree', 'unsupported'].includes(limits.mode));
       await assert.rejects(checkWorkerCapacity(config, { root: slotRoot, freeMemory: () => available }), { code: 'worker-capacity' });
-      const terminal = await eventually(async () => {
-        const state = await readTurn(directory);
-        return state.state === 'running' ? undefined : state;
-      }, host + ' completion');
-      assert.equal(terminal.error?.code, 'turn-timeout');
+      const running = await eventually(async () => {
+        const state = await readFixture(path.join(directory, 'state.json'));
+        return state?.phase === 'running' ? state : undefined;
+      }, host + ' execution');
+      await delay(1700);
+      assert.ok(isProcessAlive(running.pid));
+      const stopped = await cancel(directory, { expectedRequestId: host });
+      assert.equal(stopped.stopped, true, JSON.stringify(stopped));
+      const terminal = await readTurn(directory);
+      assert.equal(terminal.state, 'cancelled');
       await eventually(() => !isProcessAlive(worker.workerPid), host + ' worker exited');
       provisioned.delete(worker.workerPid);
     }

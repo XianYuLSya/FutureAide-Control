@@ -252,6 +252,8 @@ test('T1/N1 CLI help retains the wait deadline and drops the team task deadline'
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   const usage = result.stdout.split(/\r?\n/);
+  assert.match(result.stdout, /--config PATH\s+可选的本地配置文件/);
+  assert.match(result.stdout, /写入结果不明确时，命令不会自动重试/);
   const wait = usage.find(line => /^\s+wait\s/.test(line));
   assert.match(wait, /--timeout(?:-seconds)? SECONDS/);
   const team = usage.slice(1, usage.indexOf(wait)).join('\n');

@@ -239,12 +239,12 @@ test('release metadata is aligned at 3.0.0 and public files respect standalone o
   }
 
   assert.equal(changelog.match(/^## (\S+)/m)?.[1], pkg.version);
-  assert.match(reference, /^# FutureAide Control reference$/m);
+  assert.match(reference, /^# FutureAide Control 参考$/m);
   assert.match(reference, /codex-cli.*claude-cli.*agy-cli/);
-  assert.match(reference, /old `timeout` or `timeout_minutes` fields, which are ignored/);
-  assert.match(reference, /merge.*original.*taskKey/);
+  assert.match(reference, /旧字段 `timeout` 或 `timeout_minutes`，这两个字段会被忽略/);
+  assert.match(reference, /merge.*原派发的 `taskKey`/);
 
-  assert.match(skill, /explicit.*name.*nonempty.*message/i);
+  assert.match(skill, /每项任务都要显式指定 name 和非空 message/);
 
   // Standalone open-source hygiene: public docs & manifests must not leak external private canvas or workflow names
   const privateCanvasPattern = /\u0070\u0072\u006f\u006a\u0065\u0063\u0074-\u006d\u0061\u0070|\u81ea\u7531\u753b\u5e03|\u753b\u5e03\s*Team|\u0034\u0037\u0033\u0033\u0030|\u0077\u006f\u0072\u006b-\u0077\u006f\u0072\u006b\u0066\u006c\u006f\u0077|\u56e2\u961f\u914d\u7f6e\.md/i;

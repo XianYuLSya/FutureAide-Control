@@ -16,10 +16,12 @@ test('the default skill is self-contained and gives only common dispatch and cal
   for (const tool of ['run', 'answer', 'list', 'wait', 'board', 'team', 'inspect', 'status']) {
     assert.match(guidance, new RegExp('\\bfac_' + tool + '\\b'));
   }
-  assert.match(skill, /explicit.*name.*nonempty.*message/i);
-  assert.match(guidance, /same name[\s\S]*distinct names/i);
-  assert.match(guidance, /action: "merge".*name|`merge`.*`name`/);
+  assert.match(skill, /每项任务都要显式指定 name 和非空 message/);
+  assert.match(guidance, /沿用同一 name 可保留绑定，并行任务使用不同的 name/);
+  assert.match(guidance, /先审查隔离改动，再按成员 `name` 调用 `action: "merge"` 合并/);
   assert.match(skill, /report_parent\b/);
+  assert.match(skill, /每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`/);
+  assert.match(skill, /后续派发超出等待范围时，改用一条覆盖全部在途任务的等待命令/);
   assert.match(guidance, /report_parent.*final: true/);
   assert.doesNotMatch(skill, /\b(?:role|DSH|role_tier|timeout_minutes)\b|codex_thread_id/i);
 });
@@ -37,14 +39,15 @@ test('the skill and README explain dispatch, waiting, and recovery', async () =>
   assert.match(readme, /report_parent.*final: false.*report_parent.*final: true/);
   assert.match(readme, /board mentions.*active siblings with the same parent/);
   assert.match(readme, /\(REFERENCE\.md\)/);
-  const references = ['../REFERENCE.md'];
-  if ((await readdir(skillDir)).includes('REFERENCE.md')) references.push('../skills/futureaide-control/REFERENCE.md');
+  const references = ['../REFERENCE.md', '../skills/futureaide-control/REFERENCE.md'];
+  const [rootReference, skillReference] = await Promise.all(references.map(location => readFile(new URL(location, import.meta.url))));
+  assert.deepEqual(rootReference, skillReference);
   for (const location of references) {
     const reference = await read(location);
-    assert.match(reference, /queue.*adds work after current inputs/);
-    assert.match(reference, /urgent.*prioritizes/);
-    assert.match(reference, /backend may refuse when it cannot verify/i);
-    assert.match(reference, /write-outcome-unknown.*original operation/);
+    assert.match(reference, /queue.*新任务排在当前输入之后/);
+    assert.match(reference, /urgent.*优先投递/);
+    assert.match(reference, /后端无法确认当前轮次能否安全停止时，可以拒绝请求/);
+    assert.match(reference, /write-outcome-unknown.*核实原操作，再决定是否重试/);
   }
 
   const impactScript = fileURLToPath(new URL('../scripts/test-impact-map.mjs', import.meta.url));

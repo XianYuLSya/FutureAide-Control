@@ -168,7 +168,7 @@ test('public report task selects the corresponding authorised round and keeps ca
   assert.equal(taskSchema.minimum, 0);
   const selectHistory = { name: record.name, task: taskSchema.minimum + 1 };
   assert.equal((await inspect(selectHistory)).text, 'A\u{1F642}OLD');
-  assert.match(taskSchema.description, /report/);
+  assert.match(taskSchema.description, /report 视图中，0 表示最新任务，1 表示上一项/);
   assert.equal((await inspect({ name: record.name, task: 2 })).taskKey, oldest.key);
   assert.equal((await inspect({ name: record.name, task: 2 })).text, 'FIRST');
   assert.equal((await inspect({ name: record.name, task: 0 })).text, 'NEW');
@@ -337,14 +337,15 @@ test('the eight public tools expose constrained fields and the runtime accepts c
   const schemas = Object.fromEntries(tools.map(tool => [tool.name.slice('fac_'.length), tool.inputSchema]));
   for (const tool of tools) {
     assert.ok(tool.description.length < 45, tool.name);
-    for (const field of Object.values(tool.inputSchema.properties)) assert.ok(field.description, tool.name);
+    assert.match(tool.description, /\p{Script=Han}/u, tool.name);
+    for (const field of Object.values(tool.inputSchema.properties)) assert.match(field.description, /\p{Script=Han}/u, tool.name);
     for (const hidden of ['detail', 'role', 'role_tier', 'client', 'taskKey', 'task_key', 'timeout_minutes', 'names', 'taskKeys', 'proxy', 'mode']) {
       assert.equal(Object.hasOwn(tool.inputSchema.properties, hidden), false, `${tool.name} ${hidden}`);
     }
   }
   assert.deepEqual(schemas.run.properties.target.enum, executionTargets);
   assert.deepEqual(schemas.run.properties.tasks.items.required, ['name', 'message']);
-  for (const field of Object.values(schemas.run.properties.tasks.items.properties)) assert.ok(field.description);
+  for (const field of Object.values(schemas.run.properties.tasks.items.properties)) assert.match(field.description, /\p{Script=Han}/u);
   assert.deepEqual(schemas.team.properties.action.enum, ['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']);
   for (const fields of [schemas.team.properties, schemas.run.properties, schemas.run.properties.tasks.items.properties]) {
     assert.ok(!Object.hasOwn(fields, 'timeout'));

@@ -76,11 +76,11 @@ test('the trusted caller carries only what the connection proved', () => {
 
 test('the service instructions stay short and name no session argument', () => {
   assert.equal(INSTRUCTIONS, SERVER_INSTRUCTIONS);
-  assert.doesNotMatch(INSTRUCTIONS, /session id|chat id/);
+  assert.doesNotMatch(INSTRUCTIONS, /session id|chat id|会话 ID|聊天 ID/i);
   assert.match(INSTRUCTIONS, /^ask_parent\(\{ message \}\)/m);
   assert.match(INSTRUCTIONS, /^report_parent\(\{ message, final\?: boolean \}\)/m);
   assert.match(INSTRUCTIONS, /wakeCmd/);
-  assert.match(INSTRUCTIONS, /nextCursor as after/);
+  assert.match(INSTRUCTIONS, /继续等待时将 nextCursor 传给 after/);
 });
 
 test('current and cached status calls expose configured models while their backend is unavailable', async () => {

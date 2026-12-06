@@ -529,11 +529,10 @@ export async function probeAgyCli({
 export function agyCallbackPrompt({ name, message, isResume = false } = {}) {
   if (isResume) return String(message ?? '');
   const header = [
-    `[FutureAide Managed Antigravity CLI Helper${name ? ` — ${name}` : ''}]`,
-    'Another agent assigned this task and is waiting for your explicit MCP callback.',
-    '- If you need a decision from your parent, call ask_parent and stop.',
-    '- When you finish, deliver your final result by calling report_parent(message, final=true).',
-    '- Ordinary text replies do not complete the parent task; only ask_parent and report_parent do.',
+    `你正在执行上级派发的任务${name ? `，成员名为 ${name}` : ''}。`,
+    '需要上级决定时，调用 ask_parent 提问并停步。',
+    '完成任务时，调用 report_parent(message, final=true) 提交结果。',
+    '普通回复无法结束任务，通过 ask_parent 提问，通过 report_parent 汇报。',
   ].join('\n');
   return `${header}\n\n${String(message ?? '')}`;
 }

@@ -22,7 +22,7 @@ import { authorizeManagedTool, managedBoardRoutes, managedTokenFile, MANAGED_CLI
   verifyManagedCaller, managedBindingFromEnv, restrictManagedBoard } from './managed-cli-policy.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import { CURRENT_CONTRACT, FAC_SURFACE, LEGACY_SURFACE, SERVER_VERSION, currentContractHeaders, v25ContractHeaders, isPublicTool, needsV25Directory,
-  MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS, MCP_WAIT_TRANSPORT_MS, askParentSchema, reportParentSchema, managedFeedbackSchema,
+  MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS, MANAGED_CALLBACK_INSTRUCTIONS, MCP_WAIT_TRANSPORT_MS, askParentSchema, reportParentSchema, managedFeedbackSchema,
   canonicalToolName, publicToolName, isBatchKick, isBoardPost, isBoardRead, isWaitTool, forwardCall, normalizeForwardedAliases, parseInput, requiresContractDiscovery,
   readOnlyCall, validateManagedToolArgs } from './tool-contract.mjs';
 import { compactBoardPost, compactBoardRead, compactCurrentList, compactCurrentTeam } from './tool-view.mjs';
@@ -602,7 +602,7 @@ export function createCliCallbackServer({
 
   const server = new Server(
     { name: 'futureaide', version: SERVER_VERSION },
-    { capabilities: { tools: {} }, instructions: 'Use ask_parent for questions and report_parent with final: true for the completed task.' },
+    { capabilities: { tools: {} }, instructions: MANAGED_CALLBACK_INSTRUCTIONS },
   );
 
   const managedEnabled = env?.FUTUREAIDE_MANAGED_CLI === '1';

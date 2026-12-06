@@ -232,8 +232,9 @@ test('the system prompt names both parent callbacks and the final report flag', 
   assert.match(prompt, /mcp__futureaide__ask_parent/);
   assert.match(prompt, /mcp__futureaide__report_parent\(message, final=true\)/);
   assert.match(prompt, /Terra/);
-  // The only extra policy is about the two callbacks; no subagent or directory rules.
-  assert.doesNotMatch(prompt, /subagent|working directory/i);
+  assert.match(prompt, /插件故障或使用问题用 mcp__futureaide__feedback 记录，该工具不会通知上级/);
+  assert.match(prompt, /普通回复不会送达上级/);
+  assert.doesNotMatch(prompt, /subagent|working directory|子代理|工作目录|工作区|工作树/i);
 });
 
 // ---------------------------------------------------------------------------

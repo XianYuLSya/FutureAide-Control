@@ -35,7 +35,7 @@ import { createCliCallbackServer, createSseRpcReader, exitRequestFor, inspectLos
   ReleasingStdioServerTransport, rosterIdentityFromPath } from './cli-callback-bridge.mjs';
 import { currentContractHeaders, v25ContractHeaders, isPublicTool, projectPublicTools, needsV25Directory, forwardCall, isForwardedFeedback,
   isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs, PARENT_TOOL_DEFINITIONS,
-  SERVER_INSTRUCTIONS, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
+  SERVER_INSTRUCTIONS, MANAGED_CALLBACK_INSTRUCTIONS, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
 import { reportPort, rosterIdentity } from './report-endpoint.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import { discoveryBudget, discoveryUnavailable, idleCleanupEnabled, observeDiscovery, pollDiscovery,
@@ -531,7 +531,7 @@ export async function startAntigravityCallerBridge({
     const binding = resolveManagedCliBinding(env);
     if (!binding) throw new Error('Missing managed Antigravity CLI dispatch.');
     const server = new Server({ name: 'futureaide', version: SERVER_VERSION },
-      { capabilities: { tools: {} }, instructions: 'Use ask_parent for questions and report_parent with final: true for the completed task.' });
+      { capabilities: { tools: {} }, instructions: MANAGED_CALLBACK_INSTRUCTIONS });
     const lifetime = new AbortController();
     const signal = AbortSignal.any([lifetime.signal, inputSignal].filter(Boolean));
     let config;

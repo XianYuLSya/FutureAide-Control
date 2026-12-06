@@ -415,8 +415,8 @@ const usage = `fac <team|board|wait|proxy|auth|models|profiles|profile-create|co
   wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout SECONDS] [--raw] [--after CURSOR]
   proxy status [codex-cli|claude-cli|agy-cli|all]
   proxy bind <codex-cli|claude-cli|agy-cli|all> <port|url|direct>
-  auth login <claude-cli|codex-cli|agy-cli> [--codex-home PATH|LABEL] [-- CLI_ARGS]  (aliases: claude, codex, agy)
-    Agy sign-in is available in Antigravity.
+  auth login <claude-cli|codex-cli|agy-cli> [--codex-home PATH|LABEL] [-- CLI_ARGS]  （别名：claude、codex、agy）
+    agy 可在 Antigravity 中登录。
   models
   models set <codex-cli|claude-cli|agy-cli> m1,m2
   models reset [codex-cli|claude-cli|agy-cli]
@@ -427,8 +427,8 @@ const usage = `fac <team|board|wait|proxy|auth|models|profiles|profile-create|co
   feedback-pending
   feedback-organize --id ID --through N --todo KEY --message-file FILE
   feedback-todos
-  --config PATH             Optional local configuration
-Writes are never automatically retried after an uncertain response.`;
+  --config PATH             可选的本地配置文件
+写入结果不明确时，命令不会自动重试。`;
 
 if (import.meta.main && (values.help || !positionals.length)) {
   console.log(usage);

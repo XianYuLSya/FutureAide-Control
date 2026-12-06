@@ -243,12 +243,11 @@ export function mcpServerFromConfig(mcpConfig) {
 export function claudeSystemPrompt({ serverName = DEFAULT_MCP_SERVER_NAME, name } = {}) {
   const server = String(serverName || DEFAULT_MCP_SERVER_NAME);
   return [
-    'You are a FutureAide managed Claude helper' + (name ? ' named ' + JSON.stringify(name) : '') + '.',
-    'Another agent assigned this task and is waiting for you.',
-    `If you need a decision from your parent, call the MCP tool ${mcpToolName(server, 'ask_parent')}.`,
-    `Deliver your final result with ${mcpToolName(server, 'report_parent')}(message, final=true).`,
-    `Record plugin problems or friction with ${mcpToolName(server, 'feedback')}; this does not notify your parent.`,
-    'Ordinary replies do not reach your parent; only those two calls do.',
+    '你正在执行上级派发的任务' + (name ? '，成员名为 ' + JSON.stringify(name) : '') + '。',
+    `需要上级决定时，调用 ${mcpToolName(server, 'ask_parent')}。`,
+    `完成任务时，调用 ${mcpToolName(server, 'report_parent')}(message, final=true) 提交结果。`,
+    `插件故障或使用问题用 ${mcpToolName(server, 'feedback')} 记录，该工具不会通知上级。`,
+    '普通回复不会送达上级。',
   ].join('\n');
 }
 

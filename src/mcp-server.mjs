@@ -371,25 +371,25 @@ export function registerScopedTools(server, options = {}) {
   // own annotations, or a host might auto-approve a write as a read.
   const registerView = (tool, description, inputSchema, action, view) =>
     register(tool, description, inputSchema, action, true, false, view);
-  register('futureaide_feedback', 'Record a plugin bug ("problem") or usability issue ("friction") in the local feedback inbox.', legacyFeedbackSchema, (s, a, e) => s.submitCallerFeedback(a, e, recentError(e, a.name), e.feedbackDeadline));
-  registerView('futureaide_status', 'Check caller verification, backend readiness, active proxy routes, and available model IDs.',
+  register('futureaide_feedback', '在本地记录插件故障或使用问题。', legacyFeedbackSchema, (s, a, e) => s.submitCallerFeedback(a, e, recentError(e, a.name), e.feedbackDeadline));
+  registerView('futureaide_status', '查看调用方验证状态、后端就绪状态、代理路由和可用模型 ID。',
     statusSchema, (s, _a, e) => s.status(e),
     current ? (result, args) => compactStatus(result, { authSummary: args.detail !== true }) : compactStatus);
-  register('futureaide_cli_proxy', 'Inspect ("status") or bind ("bind") proxy routes for headless codex-cli / claude-cli / agy-cli backends.', proxySchema, (s, a, e) => s.manageCliProxy({
+  register('futureaide_cli_proxy', '查看或绑定无头 codex-cli、claude-cli 和 agy-cli 的代理路由。', proxySchema, (s, a, e) => s.manageCliProxy({
     action: a.action ?? 'status',
     target: a.target ?? 'all',
     ...(a.proxy !== undefined ? { proxy: a.proxy } : {}),
   }, e));
-  register('futureaide_run_agent', 'Dispatch work to named agents.', legacyRunSchema,
+  register('futureaide_run_agent', '向指定子代理派发任务。', legacyRunSchema,
     (s, a, e) => runSingleOrBatch(s, a, e, LEGACY_SURFACE), false, false, compactRun);
-  register('futureaide_run', 'Dispatch subagents.', options.managed ? managedRunSchema : runSchema,
+  register('futureaide_run', '向子代理派发任务。', options.managed ? managedRunSchema : runSchema,
     (s, a, e) => runSingleOrBatch(s, a, e, CURRENT_SURFACE),
     false, false, result => compactRun(result, { current }));
-  register('futureaide_create_agent', 'Reserve a named subagent.', createSchema, (s, a, e) => {
+  register('futureaide_create_agent', '预留指定名称的子代理。', createSchema, (s, a, e) => {
     if (!a.name?.trim() && !a.role?.trim()) throw Object.assign(new Error('Provide a member name.'), { code: 'invalid-arguments' });
     return s.create(forwardCreationArgs(a), e);
   }, false, false, compactCreate);
-  register('futureaide_send_agent', 'Send a task or supplement to an existing subagent by name or team path.', sendSchema, (s, a, e) => s.send({ name: a.name, message: a.message, ...(a.model !== undefined ? { model: a.model } : {}), ...(a.effort !== undefined ? { effort: a.effort } : {}), ...(a.mode !== undefined ? { mode: a.mode } : {}) }, e, { surface: LEGACY_SURFACE }), false, false, compactSend);
+  register('futureaide_send_agent', '向现有子代理发送任务或补充信息。', sendSchema, (s, a, e) => s.send({ name: a.name, message: a.message, ...(a.model !== undefined ? { model: a.model } : {}), ...(a.effort !== undefined ? { effort: a.effort } : {}), ...(a.mode !== undefined ? { mode: a.mode } : {}) }, e, { surface: LEGACY_SURFACE }), false, false, compactSend);
   const answer = (s, args, e) => {
     const a = normalizeForwardedAliases('futureaide_answer', args);
     const questionIds = normalizeQuestionIds({ questionId: a.question_id, questionIds: a.questionIds });
@@ -397,7 +397,7 @@ export function registerScopedTools(server, options = {}) {
   };
   for (const tool of ['futureaide_answer_agent', 'futureaide_answer']) {
     const modern = current && tool === 'futureaide_answer';
-    register(tool, 'Answer a pending question by member name. Omit the question selector to answer the earliest pending question.',
+    register(tool, '回答指定成员的待答问题。',
       modern ? currentAnswerSchema : answerSchema, answer, false, false, result => compactAnswer(result, { current: modern }));
   }
   const list = (s, a, e, selectedSurface) => {
@@ -409,23 +409,22 @@ export function registerScopedTools(server, options = {}) {
       ...(a.state !== undefined ? { state: a.state } : {}),
     });
   };
-  registerView('futureaide_list_agents', 'List subagents in the current team, by member, or grouped by caller.', listSchema, list, compactList);
-  registerView('futureaide_list', 'List team members and activity. Choose scope "agent" for one member or "all" for all accessible teams.', listSchema,
+  registerView('futureaide_list_agents', '按团队、成员或调用方列出子代理。', listSchema, list, compactList);
+  registerView('futureaide_list', '列出团队成员及其活动。', listSchema,
     (s, a, e) => list(s, a, e, CURRENT_SURFACE), compactCurrentList);
   const wait = (service, args, extra, selectedSurface) => waitForAgents(service, args, options.inputSignal ? {
     ...extra, signal: AbortSignal.any([extra.signal, options.inputSignal].filter(Boolean)),
   } : extra, selectedSurface);
-  registerView('futureaide_wait_agents', 'Wait for questions, reports or completion using task keys or names.', legacyWaitSchema, wait, compactWait);
-  registerView('futureaide_wait', current ? 'Wait for current questions, reports or completion. Omit selectors to wait for the current team, or select names or task keys.' :
-    'Wait for questions, reports or completion. Names follow the task chain; set followChain to bind a chain by its original key.', waitSchema,
+  registerView('futureaide_wait_agents', '等待指定任务或成员提问、汇报或结束任务。', legacyWaitSchema, wait, compactWait);
+  registerView('futureaide_wait', '等待成员提问、汇报或结束任务。', waitSchema,
     (s, a, e) => wait(s, a, { ...e, mcpWait: true }, CURRENT_SURFACE), compactCurrentWait);
   const post = (s, { message, mentions, urgent }, e) => s.postBoard({ message, mentions, urgent }, e);
   const read = (s, a, e) => s.readBoard({ limit: a.limit, afterSeq: a.after_seq }, e);
   const board = (s, a, e) => Object.hasOwn(a, 'message') ? post(s, a, e) : read(s, a, e);
   const boardView = (result, args) => Object.hasOwn(args, 'message') ? compactBoardPost(result) : compactBoardRead(result);
-  register('futureaide_board_post', 'Post to the team board. An authorized @mention can wake a member.', legacyBoardPostSchema, post, false, false, compactBoardPost);
-  registerView('futureaide_board_read', 'Read recent messages from the team board.', legacyBoardReadSchema, read, compactBoardRead);
-  register('futureaide_board', 'Read the team board or post by supplying message. Use @mentions to wake members and urgent to prioritize authorized targets.', boardSchema, board, false, false, boardView);
+  register('futureaide_board_post', '在团队公告板发帖。', legacyBoardPostSchema, post, false, false, compactBoardPost);
+  registerView('futureaide_board_read', '读取团队公告板的近期消息。', legacyBoardReadSchema, read, compactBoardRead);
+  register('futureaide_board', '读写团队公告板。', boardSchema, board, false, false, boardView);
   const govern = (s, a, e) => s.manageTeam({
     action: a.action,
     target: a.target,
@@ -450,15 +449,15 @@ export function registerScopedTools(server, options = {}) {
     return govern(s, a, e);
   };
   const teamView = (result, args) => ['proxy', 'feedback'].includes(args.action) ? result : compactCurrentTeam(result, args);
-  register('futureaide_team', surface === LEGACY_SURFACE ? 'Govern team membership and recovery.'
-    : 'Stop, merge, or govern team members. Merge uses the original taskKey. This tool also binds proxy routes and saves feedback.',
+  register('futureaide_team', surface === LEGACY_SURFACE ? '管理团队成员和恢复任务。'
+    : '管理团队成员、合并改动、绑定代理路由或保存反馈。',
   surface === LEGACY_SURFACE ? legacyTeamSchema : current ? currentTeamSchema : teamSchema, surface === LEGACY_SURFACE ? govern : team,
   false, false, surface === LEGACY_SURFACE ? compactTeamManage : teamView);
   const report = (s, a, e) => s.readReport({ taskKey: a.task_key, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit }, e);
-  registerView('futureaide_read_report', 'Read paginated report text by task_key and submission_ref. Offsets are UTF-16 code units.', reportSchema, report, compactInspectReport);
-  registerView('futureaide_agent_changes', 'List observed file changes across a subagent’s tree (task=0 for latest, 1+ for earlier tasks).', changesSchema,
+  registerView('futureaide_read_report', '分页读取指定任务的汇报正文。', reportSchema, report, compactInspectReport);
+  registerView('futureaide_agent_changes', '列出子代理及其后代成员的文件改动。', changesSchema,
     (s, a, e) => s.changes(a, e), compactChanges);
-  registerView('futureaide_inspect_agent', 'Inspect conversation messages, input receipts and task history for a member or tree node.', legacyInspectSchema, (s, a, e) => s.inspect({ name: a.name, maxMessages: a.max_messages ?? 20 }, e), compactInspect);
+  registerView('futureaide_inspect_agent', '查看成员或团队节点的对话消息、输入回执和任务历史。', legacyInspectSchema, (s, a, e) => s.inspect({ name: a.name, maxMessages: a.max_messages ?? 20 }, e), compactInspect);
   const inspect = (s, a, e) => {
     const selection = memberSelection(a);
     if (a.view === 'changes') return s.changes({ ...selection, task: a.task }, e);
@@ -478,9 +477,9 @@ export function registerScopedTools(server, options = {}) {
       ? (current ? compactCurrentInspectMessages(result, args) : compactInspect(result, args)) : compactInspectSummary(result, { ...args, current });
   inspectView.detail = (result, args) => args.view === 'messages' ? compactInspect.detail(result, args)
     : !args.view || args.view === 'summary' ? compactInspectSummary(result, { ...args, current }) : result;
-  registerView('futureaide_inspect', 'Inspect a member summary, conversation messages, task changes, or a saved report by member or reference.', current ? currentInspectSchema : inspectSchema, inspect, inspectView);
-  register('futureaide_cancel_agent', 'Cancel the active task and descendants of a named or path-addressed subagent while preserving session context.', stopSchema, (s, a, e) => s.cancel(a, e), false, true);
-  register('futureaide_delete_agent', 'Close and remove a named or path-addressed subagent and its owned descendants while keeping project files.', deleteSchema,
+  registerView('futureaide_inspect', '查看成员摘要、对话消息、任务改动或已保存的汇报。', current ? currentInspectSchema : inspectSchema, inspect, inspectView);
+  register('futureaide_cancel_agent', '停止指定子代理及其后代成员的当前任务，保留会话上下文。', stopSchema, (s, a, e) => s.cancel(a, e), false, true);
+  register('futureaide_delete_agent', '关闭并移除指定子代理及其所属后代成员，保留项目文件。', deleteSchema,
   (s, a, e) => s.delete({ name: a.name, ...(a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}) }, e), false, true);
   return server;
 }

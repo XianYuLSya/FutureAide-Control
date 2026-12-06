@@ -2070,8 +2070,8 @@ export function codexCallbackPrompt({ serverName = DEFAULT_CODEX_CALLBACK_SERVER
   if (isResume) return String(message ?? '');
   const server = String(serverName || DEFAULT_CODEX_CALLBACK_SERVER);
   return [
-    name ? 'Managed task for ' + name + '.' : 'Managed task.',
-    'Use ' + server + ' ask_parent for decisions and report_parent with final=true when done.',
+    name ? '受管任务（' + name + '）。' : '受管任务。',
+    '需要上级决定时，调用 ' + server + ' 的 ask_parent。完成任务时调用该服务的 report_parent，并设 final=true。',
     '',
     String(message ?? ''),
   ].join('\n');

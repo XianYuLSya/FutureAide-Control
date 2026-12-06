@@ -51,15 +51,17 @@ test('the three normal surfaces initialize with the same instructions', async t 
 test('the Skill is self-contained and matches the MCP tool signatures', async () => {
   const skill = await readFile(new URL('../skills/futureaide-control/SKILL.md', import.meta.url), 'utf8');
   assert.ok(skill.trimEnd().split(/\r?\n/).length <= 20);
-  assert.match(skill, /Call tools directly without reading `REFERENCE\.md` or individual tool schema JSON files/);
-  assert.match(skill, /Read \[REFERENCE\.md\]\(REFERENCE\.md\) only when editing runtime configuration/);
-  assert.match(SERVER_INSTRUCTIONS, /Call tools directly without reading individual tool schema JSON files/);
-  const signatureLines = SERVER_INSTRUCTIONS.split('\n').filter(line => /^\w+\(\{/.test(line));
+  assert.match(skill, /直接调用工具，无需读取 `REFERENCE\.md` 或单个工具的 JSON schema/);
+  assert.match(skill, /仅修改运行时配置时阅读 \[REFERENCE\.md\]\(REFERENCE\.md\)/);
+  assert.match(SERVER_INSTRUCTIONS, /直接调用工具，无需读取单个工具的 JSON schema/);
+  const instructionLines = SERVER_INSTRUCTIONS.split('\n');
+  assert.equal(instructionLines.length, 12);
+  const signatureLines = instructionLines.filter(line => /^\w+\(\{/.test(line));
   assert.deepEqual(signatureLines.map(line => line.slice(0, line.indexOf('('))), guidedTools);
   const skillLines = [...skill.matchAll(/^- `\w+\(\{.*$/gm)].map(([line]) => line.slice(2).replaceAll('`', ''));
   assert.deepEqual(skillLines, signatureLines);
   for (const guidance of [skill.replaceAll('`', ''), SERVER_INSTRUCTIONS]) {
-    assert.match(guidance, /wakeCmd once in the background with the host timeout disabled/);
-    assert.match(guidance, /nextCursor as after/);
+    assert.match(guidance, /关闭宿主超时，在后台运行返回的 wakeCmd 一次/);
+    assert.match(guidance, /继续等待时将 nextCursor 传给 after/);
   }
 });

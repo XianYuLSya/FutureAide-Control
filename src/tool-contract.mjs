@@ -48,18 +48,20 @@ export const RETIRED_TOOLS = Object.freeze(['register_peer', 'list_peers', 'inbo
 export const PARENT_TOOLS = Object.freeze(['ask_parent', 'report_parent', 'feedback']);
 export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...PUBLIC_TOOLS]);
 
-export const SERVER_INSTRUCTIONS = `Call tools directly without reading individual tool schema JSON files.
-After dispatch, run the returned wakeCmd once in the background with the host timeout disabled.
-fac_run({ name, message, ...options } | { tasks: [{ name, message, ...options }], ...options }) Use an explicit name and a nonempty message per task. Reuse the same name to keep its binding. Give parallel tasks distinct names. Options are target?, model?, effort?, lifetime?, priority?, worktree?, workdir?, and baseSha? (requires a worktree). Managed CLI runs also accept mode (queue, urgent, or steer).
-fac_wait({ name?: string | string[], after?, barrier?: "any" | "all", timeout_seconds? }) Use timeout_seconds from 0 to 45. Pass nextCursor as after to continue.
-fac_answer({ name, message, question_id? }) Without question_id, answer the oldest pending question.
+export const SERVER_INSTRUCTIONS = `直接调用工具，无需读取单个工具的 JSON schema。
+派发后关闭宿主超时，在后台运行返回的 wakeCmd 一次。
+fac_run({ name, message, ...options } | { tasks: [{ name, message, ...options }], ...options }) 每项任务都要显式指定 name 和非空 message。沿用同一 name 可保留绑定，并行任务使用不同的 name。可选项有 target?、model?、effort?、lifetime?、priority?、worktree?、workdir? 和 baseSha?（需启用工作树）。受管 CLI 还可指定 mode（queue、urgent 或 steer）。
+fac_wait({ name?: string | string[], after?, barrier?: "any" | "all", timeout_seconds? }) timeout_seconds 取 0 至 45。继续等待时将 nextCursor 传给 after。
+fac_answer({ name, message, question_id? }) 省略 question_id 时，回答最早待答的问题。
 fac_list({ name?, state? })
 fac_board({ limit?, after_seq? } | { message, mentions?, urgent? })
-fac_team({ action: "kick", name: string | string[], keep_children?, discard_worktree? } | { name, ...actionArgs }) Other actionArgs are { action: "stop" | "merge" }, { action: "reparent", parent }, { action: "resume", message?, model?, effort? }, { action: "adopt", parent?, message? }, or { action: "priority", priority, subtree? }.
+fac_team({ action: "kick", name: string | string[], keep_children?, discard_worktree? } | { name, ...actionArgs }) 其余 actionArgs 可取 { action: "stop" | "merge" }、{ action: "reparent", parent }、{ action: "resume", message?, model?, effort? }、{ action: "adopt", parent?, message? } 或 { action: "priority", priority, subtree? }。
 fac_status({})
-fac_inspect({ name, view?, max_messages?, task?, offset?, limit? }) Use view summary, messages (max_messages?), changes (task?), or report (task?, offset?, limit?).
-ask_parent({ message }) Ask your parent when blocked.
-report_parent({ message, final?: boolean }) Use report_parent({ message, final: true }) to finish an assigned task. Omit final or pass false for progress.`;
+fac_inspect({ name, view?, max_messages?, task?, offset?, limit? }) view 可取 summary、messages (max_messages?)、changes (task?) 或 report (task?, offset?, limit?)。
+ask_parent({ message }) 遇阻需要上级决定时提问。
+report_parent({ message, final?: boolean }) 完成任务时调用 report_parent({ message, final: true })。汇报进度时省略 final 或传 false。`;
+
+export const MANAGED_CALLBACK_INSTRUCTIONS = '遇阻需要上级决定时调用 ask_parent。完成任务时调用 report_parent，并设 final: true。';
 
 export const V25_SERVER_INSTRUCTIONS = SERVER_INSTRUCTIONS.replace(/\bfac_\w+/g, canonicalToolName);
 
@@ -100,19 +102,19 @@ const legacyRunShape = {
   ...runItem.shape, message: text().optional(), tasks: z.array(runItem).min(1).max(20).optional(), detail,
 };
 export const legacyRunSchema = z.strictObject(legacyRunShape);
-const selector = memberPath.describe('Member name or full team path, 1–160 characters.');
-const dispatchName = selector.describe('Member name or full team path, 1–160 characters. Required with message for a single task and in each batch item.');
-const dispatchMessage = text().describe('Nonblank task, 1–100000 characters. Pair with name, or supply tasks instead.');
+const selector = memberPath.describe('成员名或完整团队路径，1 至 160 字符。');
+const dispatchName = selector.describe('成员名或完整团队路径，1 至 160 字符。单项任务和每个批量条目均须与 message 一同提供。');
+const dispatchMessage = text().describe('非空白任务，1 至 100000 字符。单项任务与 name 一同提供，批量任务填入 tasks 的各条目。');
 const dispatchFields = {
-  target: currentTarget.describe('CLI backend. Omit to use a preset or existing binding.'),
-  model: model.describe('Model ID for the selected CLI.'),
-  effort: effort.describe('Effort supported by the selected model.'),
-  lifetime: lifetime.optional().describe('once or persistent.'),
-  mode: mode.describe('queue for ordered delivery. urgent or steer for immediate delivery where supported.'),
-  priority: priority.describe('high, normal, or low.'),
-  worktree: worktree.describe('True for a separate Git worktree.'),
-  workdir: workdir.describe('Directory within the caller workspace.'),
-  baseSha: baseSha.describe('40- or 64-character Git commit SHA. Requires an effective worktree, including one selected by preset.'),
+  target: currentTarget.describe('CLI 后端。省略时使用预设或现有绑定。'),
+  model: model.describe('所选 CLI 的模型 ID。'),
+  effort: effort.describe('所选模型支持的推理强度。'),
+  lifetime: lifetime.optional().describe('一次性用 once，常驻用 persistent。'),
+  mode: mode.describe('按序投递用 queue。后端支持立即投递时可用 urgent 或 steer。'),
+  priority: priority.describe('优先级从高到低为 high、normal、low。'),
+  worktree: worktree.describe('传 true 使用独立的 Git 工作树。'),
+  workdir: workdir.describe('调用方工作区内的目录。'),
+  baseSha: baseSha.describe('40 位或 64 位的 Git 提交 SHA。须启用工作树，可由预设启用。'),
 };
 
 function dispatchSchema(fields, taskName, extraFields = {}) {
@@ -120,7 +122,7 @@ function dispatchSchema(fields, taskName, extraFields = {}) {
   return z.strictObject({
     name: dispatchName.optional(), message: dispatchMessage.optional(), ...fields, ...extraFields,
     tasks: z.array(item).min(1).max(20).optional().describe(
-      '1–20 tasks. Omit top-level name and message. Each item inherits top-level options and can override them.',
+      '包含 1 至 20 项任务，省略顶层 name 和 message。各项继承顶层选项，可单独覆盖。',
     ),
   }).superRefine((args, ctx) => {
     if (args.tasks) checkFields(args, ctx, ['tasks', ...Object.keys(fields), ...Object.keys(extraFields)]);
@@ -158,8 +160,8 @@ export const createSchema = z.strictObject({ ...runOptions, name: name.optional(
 export const sendSchema = z.strictObject({ name: memberPath, message: text(), model, effort, mode, detail });
 const answerFields = {
   name: selector,
-  message: text().describe('Nonblank answer, 1–100000 characters.'),
-  question_id: taskKey.optional().describe('Question reference. Omit for the oldest pending question.'),
+  message: text().describe('非空白答复，1 至 100000 字符。'),
+  question_id: taskKey.optional().describe('问题引用，省略时指向最早待答的问题。'),
 };
 export const publicAnswerSchema = z.strictObject(answerFields);
 export const answerSchema = z.strictObject({
@@ -169,12 +171,13 @@ export const answerSchema = z.strictObject({
   if (!args.name?.trim() && !args.agent?.trim()) issue(ctx, 'Provide name.', ['name']);
 });
 export const listSchema = z.strictObject({
-  scope: z.enum(['team', 'agent', 'all']).optional(), name: memberPath.optional(), agent: memberPath.optional(), detail,
+  scope: z.enum(['team', 'agent', 'all']).optional().describe('team 为当前团队，agent 为单个成员，all 为所有可访问的团队。'),
+  name: memberPath.optional(), agent: memberPath.optional(), detail,
   state: z.string().min(1).max(64).optional(),
 });
 const waitShape = {
-  names: z.array(memberPath).min(1).max(50).optional(),
-  taskKeys: z.array(taskKey).min(1).max(50).optional(),
+  names: z.array(memberPath).min(1).max(50).optional().describe('按成员名等待任务链。省略所有选择条件时等待当前团队。'),
+  taskKeys: z.array(taskKey).min(1).max(50).optional().describe('按任务键等待指定轮次。'),
   after: z.string().min(1).optional(),
   barrier: z.enum(['any', 'all']).optional(),
   timeout_seconds: z.number().int().min(0).max(MCP_WAIT_SECONDS).optional(),
@@ -182,7 +185,9 @@ const waitShape = {
 };
 export const legacyWaitSchema = z.strictObject(waitShape);
 const waitName = z.union([memberPath, z.array(memberPath).min(1).max(50)]).optional();
-export const waitSchema = z.strictObject({ ...waitShape, name: waitName, followChain: z.boolean().optional() }).superRefine((args, ctx) => {
+export const waitSchema = z.strictObject({ ...waitShape,
+  name: waitName.describe('按成员名或路径等待任务链。'),
+  followChain: z.boolean().optional().describe('与原始 taskKeys 一同传入 true，等待相应的任务链。'), }).superRefine((args, ctx) => {
   if ([args.name, args.names, args.taskKeys].filter(value => value !== undefined).length > 1
       || (args.followChain !== undefined && !args.taskKeys)) {
     issue(ctx, 'Use one wait selector. followChain applies to task keys.');
@@ -194,7 +199,7 @@ export const waitSchema = z.strictObject({ ...waitShape, name: waitName, followC
 
 export const waitNames = args => typeof args.name === 'string' ? [args.name] : args.name ?? args.names;
 export const proxySchema = z.strictObject({
-  action: z.enum(['status', 'bind']).optional(),
+  action: z.enum(['status', 'bind']).optional().describe('status 查看路由，bind 绑定路由，默认 status。'),
   target: proxyTarget.optional(),
   proxy: proxy.optional(),
 }).superRefine((args, ctx) => {
@@ -218,12 +223,16 @@ const boardReadShape = {
   limit: z.number().int().min(1).max(100).optional(),
   after_seq: z.number().int().min(0).optional(),
 };
-const boardPostShape = { message: text(4000), urgent: z.boolean().optional(), detail };
+const boardPostShape = {
+  message: text(4000).describe('发帖正文，可用经授权的 @提及唤醒成员。'),
+  urgent: z.boolean().optional().describe('传 true 可优先投递给有权通知的成员。'),
+  detail,
+};
 export const legacyBoardPostSchema = z.strictObject(boardPostShape);
 export const legacyBoardReadSchema = z.strictObject(boardReadShape);
 export const boardSchema = z.strictObject({
   ...boardPostShape, ...boardReadShape,
-  message: boardPostShape.message.optional(),
+  message: boardPostShape.message.optional().describe('发帖时填非空白正文，可用经授权的 @提及唤醒成员。省略时读取公告板。'),
   mentions: z.array(memberPath).max(100).optional(),
 }).superRefine((args, ctx) => {
   const fields = Object.hasOwn(args, 'message')
@@ -235,13 +244,15 @@ export const boardSchema = z.strictObject({
 export const reportSchema = z.strictObject({
   task_key: taskKey,
   submission_ref: taskKey,
-  offset: z.number().int().min(0).optional(),
-  limit: z.number().int().min(1).max(20000).optional(),
+  offset: z.number().int().min(0).optional().describe('非负偏移量，按 UTF-16 码元计。'),
+  limit: z.number().int().min(1).max(20000).optional().describe('最多读取的 UTF-16 码元数，取 1 至 20000。'),
 });
 export const legacyInspectSchema = z.strictObject({
   name: memberPath, node: z.string().min(1).max(200).optional(), max_messages: z.number().int().min(1).max(100).optional(), detail,
 });
-export const changesSchema = z.strictObject({ name: memberPath, task: z.number().int().min(0).optional(), detail });
+export const changesSchema = z.strictObject({
+  name: memberPath, task: z.number().int().min(0).optional().describe('0 表示最新任务，1 表示上一项，依此类推。'), detail,
+});
 export const legacyFeedbackSchema = z.strictObject({ ...feedbackShape, name: name.optional() });
 export const stopSchema = z.strictObject({ name: memberPath });
 export const deleteSchema = z.strictObject({ name: memberPath, discard_worktree: z.boolean().optional() });
@@ -290,7 +301,7 @@ export const teamSchema = z.strictObject({
   severity: feedbackShape.severity,
   name: name.optional(),
   proxy: proxy.optional(),
-  taskKey: taskKey.optional(),
+  taskKey: taskKey.optional().describe('merge 使用原派发的任务键。'),
   action: z.enum([...Object.keys(governance), 'stop', 'proxy', 'feedback']),
 }).superRefine((args, ctx) => {
   const { action } = args;
@@ -330,7 +341,8 @@ export const currentInspectSchema = z.strictObject({ ...inspectSchema.shape, ...
   checkFields(args, ctx, ['view', 'detail', ...selectorFields, ...fields]);
 });
 export const currentTeamSchema = z.strictObject({
-  ...teamSchema.shape, ...memberSelectors, name: teamName.optional(), priority, subtree: z.boolean().optional(),
+  ...teamSchema.shape, ...memberSelectors, name: teamName.optional(), taskKey: teamSchema.shape.taskKey,
+  priority, subtree: z.boolean().optional(),
   action: z.enum([...teamSchema.shape.action.options, 'priority']),
 }).superRefine((args, ctx) => {
   const { action } = args;
@@ -459,45 +471,45 @@ export function publicTool(name, description, schema, { readOnly = false, destru
 }
 
 const publicSchemas = {
-  run: ['Dispatch subagents.', publicRunSchema],
-  wait: ['Wait for subagent activity.', z.strictObject({
-    name: waitName.describe('One member name or path, or 1–50 unique names or paths.'),
-    after: waitShape.after.describe('Cursor from an earlier wait.'),
-    barrier: waitShape.barrier.describe('any or all (default).'),
-    timeout_seconds: waitShape.timeout_seconds.describe(`0–${MCP_WAIT_SECONDS} seconds (default ${MCP_WAIT_SECONDS}).`),
+  run: ['向子代理派发任务。', publicRunSchema],
+  wait: ['等待子代理提问、汇报或结束任务。', z.strictObject({
+    name: waitName.describe('一个成员名或路径，或由 1 至 50 个不重复的名称或路径组成的数组。'),
+    after: waitShape.after.describe('上一次等待返回的游标。'),
+    barrier: waitShape.barrier.describe('可用 any 或 all，默认 all。'),
+    timeout_seconds: waitShape.timeout_seconds.describe(`0 至 ${MCP_WAIT_SECONDS} 秒，默认 ${MCP_WAIT_SECONDS} 秒。`),
   }), true],
-  answer: ['Answer a subagent question.', publicAnswerSchema],
-  list: ['List team members.', z.strictObject({
+  answer: ['回答子代理的问题。', publicAnswerSchema],
+  list: ['列出团队成员。', z.strictObject({
     name: selector.optional(),
-    state: listSchema.shape.state.describe('Exact lifecycle state, 1–64 characters.'),
+    state: listSchema.shape.state.describe('要精确匹配的成员状态，1 至 64 字符。'),
   }), true],
-  board: ['Read or post team messages.', z.strictObject({
-    message: boardSchema.shape.message.describe('Post: nonblank message, 1–4000 characters.'),
-    mentions: boardSchema.shape.mentions.describe('Post: up to 100 member names or paths.'),
-    urgent: boardSchema.shape.urgent.describe('Post: true to prioritize delivery.'),
-    limit: boardSchema.shape.limit.describe('Read: 1–100 messages.'),
-    after_seq: boardSchema.shape.after_seq.describe('Read: nonnegative message sequence.'),
+  board: ['读写团队公告板。', z.strictObject({
+    message: boardSchema.shape.message.describe('发帖时填非空白消息，1 至 4000 字符。'),
+    mentions: boardSchema.shape.mentions.describe('发帖时最多填 100 个成员名或路径。'),
+    urgent: boardSchema.shape.urgent.describe('发帖时传 true 可优先投递。'),
+    limit: boardSchema.shape.limit.describe('读取 1 至 100 条消息。'),
+    after_seq: boardSchema.shape.after_seq.describe('读取起点的消息序号，取非负整数。'),
   })],
-  team: ['Manage team members.', z.strictObject({
-    action: z.enum(['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']).describe('stop, kick, merge, reparent, resume, adopt, or priority.'),
-    name: teamName.describe('Member name or path. For kick, a nonempty array is also allowed. Use auto to adopt a same-project team.'),
-    parent: teamShape.parent.describe('For reparent and adopt, a member name or path, or null for the root.'),
-    keep_children: teamShape.keep_children.describe('kick: true to keep descendants.'),
-    discard_worktree: teamShape.discard_worktree.describe('kick: true to discard the worktree.'),
-    message: teamShape.message.describe('For resume and member adopt, a nonblank task of 1–20000 characters.'),
-    model: model.describe('resume: model ID for the member CLI.'),
-    effort: effort.describe('resume: effort supported by the selected model.'),
-    priority: priority.describe('priority: high, normal, or low.'),
-    subtree: z.boolean().optional().describe('priority: true to include descendants.'),
+  team: ['管理团队成员。', z.strictObject({
+    action: z.enum(['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']).describe('可用 stop、kick、merge、reparent、resume、adopt 或 priority。'),
+    name: teamName.describe('成员名或路径。kick 也可用非空数组。adopt 可用 auto 接管同项目的团队。'),
+    parent: teamShape.parent.describe('reparent 或 adopt 时填成员名或路径，null 表示团队根节点。'),
+    keep_children: teamShape.keep_children.describe('kick 时传 true 可保留后代成员。'),
+    discard_worktree: teamShape.discard_worktree.describe('kick 时传 true 可丢弃工作树。'),
+    message: teamShape.message.describe('resume 或 adopt 指定成员时，可填非空白任务，1 至 20000 字符。'),
+    model: model.describe('resume 时可填成员 CLI 的模型 ID。'),
+    effort: effort.describe('resume 时可填所选模型支持的推理强度。'),
+    priority: priority.describe('priority 操作可用 high、normal 或 low。'),
+    subtree: z.boolean().optional().describe('priority 操作传 true 时也调整后代成员。'),
   })],
-  status: ['Check readiness and capacity.', z.strictObject({}), true],
-  inspect: ['Inspect a subagent.', z.strictObject({
+  status: ['查看服务就绪状态和容量。', z.strictObject({}), true],
+  inspect: ['查看子代理详情。', z.strictObject({
     name: selector,
-    view: inspectSchema.shape.view.describe('summary (default), messages, changes, or report.'),
-    max_messages: inspectSchema.shape.max_messages.describe('messages: 1–100 messages per node.'),
-    task: inspectSchema.shape.task.describe('changes and report: 0 for the latest task, 1 for the previous task, and so on.'),
-    offset: reportSchema.shape.offset.describe('report: nonnegative UTF-16 offset.'),
-    limit: reportSchema.shape.limit.describe('report: 1–20000 UTF-16 code units.'),
+    view: inspectSchema.shape.view.describe('可用 summary、messages、changes 或 report，默认 summary。'),
+    max_messages: inspectSchema.shape.max_messages.describe('messages 视图中每个节点读取 1 至 100 条消息。'),
+    task: inspectSchema.shape.task.describe('changes 和 report 视图中，0 表示最新任务，1 表示上一项，依此类推。'),
+    offset: reportSchema.shape.offset.describe('report 视图的非负偏移量，按 UTF-16 码元计。'),
+    limit: reportSchema.shape.limit.describe('report 视图最多读取的 UTF-16 码元数，取 1 至 20000。'),
   }), true],
 };
 
@@ -509,7 +521,7 @@ export const PUBLIC_TOOL_DEFINITIONS = Object.freeze(PUBLIC_TOOLS.map(name =>
   currentTool(name, publicSchemas[name.slice('fac_'.length)])));
 
 const v25Timeout = z.union([z.enum(['low', 'medium', 'max']), z.number().int().positive()]).optional()
-  .describe('low, medium, max, or positive integer minutes.');
+  .describe('可用 low、medium、max，或填正整数表示分钟数。');
 const v25RunFields = { ...publicDispatchFields, timeout: v25Timeout };
 const v25Run = dispatchSchema(v25RunFields, dispatchName);
 const v25ManagedRun = dispatchSchema({ ...managedDispatchFields, timeout: v25Timeout }, dispatchName);
@@ -522,20 +534,20 @@ export function v25ToolDefinition(tool, managed) {
   return { ...tool, name };
 }
 
-const parentMessage = text().describe('Nonblank message, 1–100000 characters.');
+const parentMessage = text().describe('非空白消息，1 至 100000 字符。');
 export const askParentSchema = z.strictObject({ message: parentMessage });
 export const reportParentSchema = z.strictObject({ message: parentMessage,
-  final: z.boolean().optional().describe('True for the final report, false or omitted for progress.'),
+  final: z.boolean().optional().describe('最终结果传 true，汇报进度传 false 或省略。'),
 });
 export const managedFeedbackSchema = z.strictObject({
-  kind: feedbackShape.kind.describe('problem or friction.'),
-  message: feedbackShape.message.describe('Nonblank message, 1–1200 characters.'),
-  severity: feedbackShape.severity.describe('low, medium, or high.'),
+  kind: feedbackShape.kind.describe('故障用 problem，使用不便用 friction。'),
+  message: feedbackShape.message.describe('非空白消息，1 至 1200 字符。'),
+  severity: feedbackShape.severity.describe('严重程度从低到高为 low、medium、high。'),
 });
 export const PARENT_TOOL_DEFINITIONS = Object.freeze([
-  publicTool('ask_parent', 'Ask the parent a question.', askParentSchema),
-  publicTool('report_parent', 'Report to the parent.', reportParentSchema),
-  publicTool('feedback', 'Record plugin feedback.', managedFeedbackSchema),
+  publicTool('ask_parent', '向上级提问。', askParentSchema),
+  publicTool('report_parent', '向上级汇报。', reportParentSchema),
+  publicTool('feedback', '记录插件反馈。', managedFeedbackSchema),
 ]);
 const managedRunTool = currentTool('fac_run', [publicSchemas.run[0], managedRunSchema]);
 export const MANAGED_TOOL_DEFINITIONS = Object.freeze([

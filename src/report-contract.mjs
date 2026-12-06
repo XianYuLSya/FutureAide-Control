@@ -1,9 +1,7 @@
 export const CODEX_REPORT_SURFACE_ENV = 'FUTUREAIDE_CODEX_REPORT_SURFACE';
 export const PARENT_CALLBACKS = ['ask_parent', 'report_parent', 'feedback'];
 
-export const CODEX_ASK_PARENT_INSTRUCTION = 'No one monitors this managed Codex window. '
-  + 'Check available sources for facts. Use ask_parent when you need a parent decision. '
-  + 'Do not open a native request_user_input question card.';
+export const CODEX_ASK_PARENT_INSTRUCTION = '此受管 Codex 窗口无人值守。先从可用来源核实事实。需要上级决定时调用 ask_parent。不要打开原生 request_user_input 提问卡。';
 
 /** Match the question the parent has already been asked to answer by name. */
 export function presentedNativeQuestion(record) {
@@ -22,6 +20,4 @@ export function presentedNativeQuestion(record) {
  * never sees ordinary reply text, so the agent has to be told that the turn changed
  * nothing for it.
  */
-export const FINAL_REPORT_REMINDER = 'Your turn ended without a final report, so the controlling agent has not received your result. '
-  + 'If the task is done, submit it now with report_parent and final: true. If work remains, continue it. '
-  + 'If you need a decision, use ask_parent.';
+export const FINAL_REPORT_REMINDER = '本轮结束时未提交最终结果，上级尚未收到结果。若任务已完成，现在调用 report_parent(message, final=true) 提交。若还有工作，继续执行。需要上级决定时调用 ask_parent。';

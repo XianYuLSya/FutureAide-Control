@@ -43,7 +43,7 @@ const STATE_PUBLISH_RETRY_MS = 30000;
 function noteCodexFinalReceipt(event, receipt, reportServer) {
   if (!receipt || !reportServer) return;
   const item = event.item ?? event;
-  if (item.type !== 'mcp_tool_call' || item.server !== reportServer || item.tool !== 'report_parent') return;
+  if (item.type !== 'mcp_tool_call' || item.server !== reportServer || !['FAC_report', 'report_parent'].includes(item.tool)) return;
   if (event.type === 'item.started') receipt.startTool(item.id, item.arguments);
   if (event.type === 'item.completed') {
     const accepted = !item.error && (item.status === undefined || item.status === 'completed') && !item.result?.isError;

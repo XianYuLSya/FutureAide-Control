@@ -112,8 +112,8 @@ for (const [host, entry] of [['Codex'], ['Claude', 'claude-report-bootstrap'], [
           ANTIGRAVITY_CONVERSATION_ID: 'offline-fixture', ANTIGRAVITY_WORKSPACE: root },
       }), deadline);
       const { tools } = await client.listTools({}, deadline);
-      assert.deepEqual(tools.map(tool => tool.name).sort(), modern.map(name => 'fac_' + name));
-      assert.equal(tools.find(tool => tool.name === 'fac_run')._meta?.['futureaide/unlimited'], undefined);
+      assert.deepEqual(tools.map(tool => tool.name).sort(), ['FAC_answer', 'FAC_run', 'FAC_team']);
+      assert.equal(tools.find(tool => tool.name === 'FAC_run')._meta?.['futureaide/unlimited'], undefined);
       assert.deepEqual(lists.slice(0, 2), [['fac-v3', '2.6'], ['v2.5', '2.6']]);
     } else {
       const [left, right] = InMemoryTransport.createLinkedPair();

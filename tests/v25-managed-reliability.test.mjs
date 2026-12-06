@@ -326,8 +326,8 @@ test('X04 role presets select exact reviewer tiers and the declared default life
 
 async function assertRunDiscovery(f, actor) {
   for (const [headers, expected, absent] of [
-    [{}, 'futureaide_run', 'fac_run'],
-    [currentContractHeaders, 'fac_run', 'futureaide_run'],
+    [{}, 'futureaide_run', 'FAC_run'],
+    [currentContractHeaders, 'FAC_run', 'futureaide_run'],
   ]) {
     const { result } = await f.rpc('tools/list', {}, { actor, headers });
     const names = result.tools.map(tool => tool.name);

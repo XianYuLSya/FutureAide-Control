@@ -381,7 +381,7 @@ test('MCP server supports batch tasks, worktree boolean, slim views with detail:
   const { tools } = await mcp.client.listTools();
   for (const tool of tools) {
     const fields = Object.keys(tool.inputSchema.properties ?? {});
-    const callerFields = fields.filter(field => !(/^fac_answer(?:_agent)?$/.test(tool.name) && field === 'question_id'));
+    const callerFields = fields.filter(field => !(/^(?:FAC|fac)_answer(?:_agent)?$/.test(tool.name) && field === 'question_id'));
     assert.ok(!callerFields.some(f => /id$|workspace|profile|callback|address/.test(f)), `${tool.name} has forbidden schema field: ${callerFields}`);
     if (tool.name.startsWith('futureaide_')) {
       assert.doesNotMatch(tool.description, /\bDSH\b|\bdsh\b/, `${tool.name} description must not contain obsolete DSH prose`);

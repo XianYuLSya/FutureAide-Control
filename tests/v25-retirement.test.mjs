@@ -258,7 +258,7 @@ test('D02 legacy config values are inert in the three actual registrations and m
     if (script === 'antigravity-caller-bootstrap') args.push('--no-cold-start', '--token-file', f.desktopToken);
     const client = await stdio(f, process.execPath, args, { FUTUREAIDE_CONFIG: f.configFile, FUTUREAIDE_REPORT_PORT: String(listening.port),
       ANTIGRAVITY_CONVERSATION_ID: 'd1-config-owner', ANTIGRAVITY_WORKSPACE: f.workspace });
-    assert.ok((await tools(client)).some(name => name === 'fac_status'), script);
+    assert.ok((await tools(client)).some(name => name === 'FAC_team'), script);
   }
   assert.equal(await readFile(f.configFile, 'utf8'), raw);
   await updateCliRoutes(config, { targets: ['claude-cli'], value: 'direct' });
@@ -439,9 +439,9 @@ test('I01 three installers preserve disabled registrations and real cmd and POSI
   assert.deepEqual(installed.shims.files.map(file => path.basename(file)).sort(), launcherFiles);
   const claudePluginRoot = path.join(installed.claude.marketplaceRoot, 'plugins', 'futureaide-control');
   for (const [plugin, manifest, entry, script] of [
-    [installed.codex.cacheRoot, '.mcp.json', 'futureaide', 'mcp-server.mjs'],
-    [claudePluginRoot, '.mcp.json', 'futureaide-report', 'claude-report-bootstrap.mjs'],
-    [antigravityPluginDir, 'mcp_config.json', 'futureaide', 'antigravity-caller-bootstrap.mjs'],
+    [installed.codex.cacheRoot, '.mcp.json', 'fac', 'mcp-server.mjs'],
+    [claudePluginRoot, '.mcp.json', 'fac', 'claude-report-bootstrap.mjs'],
+    [antigravityPluginDir, 'mcp_config.json', 'fac', 'antigravity-caller-bootstrap.mjs'],
   ]) {
     const { mcpServers } = await json(path.join(plugin, manifest));
     const binding = mcpServers[entry];
@@ -894,7 +894,7 @@ test('I04 non-default and existing default config bindings keep config, roster a
       assert.equal(installed.configFile, configFile);
       assert.deepEqual(await digestFiles(), before);
       const mcp = await json(path.join(installed.codex.cacheRoot, '.mcp.json'));
-      assert.equal(mcp.mcpServers.futureaide.env.FUTUREAIDE_CONFIG, configFile);
+      assert.equal(mcp.mcpServers.fac.env.FUTUREAIDE_CONFIG, configFile);
     }
   }
 });

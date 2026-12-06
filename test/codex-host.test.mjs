@@ -533,11 +533,11 @@ test('native callback registration uses real stdio schemas without opening or in
   const result = await probeCodexReportRegistration({ home, workspace, configPath });
   assert.equal(result.ready, true, JSON.stringify(result));
   assert.equal(result.serverName, 'desktop-report');
-  assert.deepEqual(result.tools, ['ask_parent', 'report_parent', 'feedback']);
+  assert.deepEqual(result.tools, ['FAC_ask', 'FAC_report']);
   assert.equal(result.sessionVerified, false);
   await assert.rejects(stat(stateDirectory), { code: 'ENOENT' });
 
-  await writeFile(filename, registration + 'disabled_tools = ["report_parent"]\n');
+  await writeFile(filename, registration + 'disabled_tools = ["FAC_report"]\n');
   const disabled = await probeCodexReportRegistration({ home, workspace, configPath });
   assert.equal(disabled.reason.code, 'codex-report-tools-missing');
   await assert.rejects(stat(stateDirectory), { code: 'ENOENT' });

@@ -1,7 +1,7 @@
 import { activeManagedRequestId } from './roster-store.mjs';
 import { managedTokenFile, verifyManagedCaller, callableNames } from './managed-cli-policy.mjs';
 import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, FAC_SURFACE, LEGACY_SURFACE, SERVER_INSTRUCTIONS, SERVER_VERSION, SURFACE_HEADER,
-  isWaitTool, isWakeConversationId, V25_SERVER_INSTRUCTIONS } from './tool-contract.mjs';
+  canonicalToolName, isWaitTool, isWakeConversationId, V25_SERVER_INSTRUCTIONS } from './tool-contract.mjs';
 // Loopback management tool surface for Claude Desktop sessions.
 //
 // One narrow job: serve the shared name-addressed management tools (`fac_*`)
@@ -579,7 +579,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
     try { body = await readBody(req); }
     catch (error) { sendJson(res, 400, { error: { code: error.code ?? 'invalid-request', message: error.message } }); return; }
     if (isManagedCliRequest) {
-      const allowFinal = body?.method === 'tools/call' && body.params?.name === 'report_parent'
+      const allowFinal = body?.method === 'tools/call' && canonicalToolName(body.params?.name) === 'report_parent'
         && body.params.arguments?.final === true;
       try { caller = verifyManagedCaller(store, managedBinding, { allowFinal }); }
       catch (error) {

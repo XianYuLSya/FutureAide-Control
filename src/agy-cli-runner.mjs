@@ -529,10 +529,8 @@ export async function probeAgyCli({
 export function agyCallbackPrompt({ name, message, isResume = false } = {}) {
   if (isResume) return String(message ?? '');
   const header = [
-    `你正在执行上级派发的任务${name ? `，成员名为 ${name}` : ''}。`,
-    '需要上级决定时，调用 ask_parent 提问并停步。',
-    '完成任务时，调用 report_parent(message, final=true) 提交结果。',
-    '普通回复无法结束任务，通过 ask_parent 提问，通过 report_parent 汇报。',
+    `受管子代理${name ? `（${name}）` : ''}。普通回复上级收不到。`,
+    '遇阻停步调 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。',
   ].join('\n');
   return `${header}\n\n${String(message ?? '')}`;
 }
@@ -612,7 +610,7 @@ export function agyCallbackHandshakeError(stderr) {
   const failed = /\b(?:failed|failure|error|timed out|timeout|refused)\b/i;
   const handshake = /\b(?:handshake|initializ\w*|connect\w*|start\w*)\b/i;
   if (stderr.split(/\r?\n/).some(text => /\[futureaide-antigravity-bridge\] bootstrap failed:/i.test(text)
-    || (/\bMCP\b/i.test(text) && /(?:^|[^\w-])futureaide(?:[_-]report)?(?![\w-])/i.test(text)
+    || (/\bMCP\b/i.test(text) && /(?:^|[^\w-])(?:fac|futureaide(?:[_-]report)?)(?![\w-])/i.test(text)
       && handshake.test(text) && failed.test(text)))) return callbackHandshakeError();
 }
 
@@ -719,7 +717,7 @@ export function applyAgyLine(state, line) {
     const initObj = value.init && typeof value.init === 'object' ? value.init : value;
     const servers = initObj.mcp_servers ?? value.mcp_servers;
     if (Array.isArray(servers) && servers.some(server =>
-      /^(?:futureaide|futureaide[_-]report)$/i.test(server?.name)
+      /^(?:fac|futureaide|futureaide[_-]report)$/i.test(server?.name)
       && /^(?:failed|error|disconnected|timed[_ -]?out|rejected)$/i.test(server.status))) {
       state.callbackError = callbackHandshakeError();
     }

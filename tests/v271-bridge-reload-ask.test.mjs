@@ -130,7 +130,7 @@ test('management skips missing, foreign and unreachable preferred files', async 
   assert.deepEqual(foreign.events, ['health']);
   await writeJson(preferred, dead.entry);
   assert.equal(decode(await bridge.callTool('fac_run', runArgs)).endpoint, 'local');
-  assert.deepEqual(correct.events.filter(event => event === 'fac_run'), ['fac_run']);
+  assert.deepEqual(correct.events.filter(event => event === 'FAC_run'), ['FAC_run']);
 });
 
 test('the configured desktop file locates a new port while its sibling supplies the managed credential', async t => {
@@ -156,7 +156,7 @@ test('the configured desktop file locates a new port while its sibling supplies 
   assert.deepEqual(live.authorizations, ['Bearer managed', 'Bearer env-old', 'Bearer managed']);
 });
 
-for (const [tool, args, retryDiscovery] of [['fac_status', {}, false], ['fac_run', runArgs, true]]) {
+for (const [tool, args, retryDiscovery] of [['FAC_team', { action: 'status' }, false], ['FAC_run', runArgs, true]]) {
   test(`${tool} rotates through three credentials on the same port with legacy health`, async t => {
     const box = await fixture(t);
     const configFile = path.join(path.dirname(box.root), 'config.json');
@@ -166,7 +166,7 @@ for (const [tool, args, retryDiscovery] of [['fac_status', {}, false], ['fac_run
     let writes = 0;
     let discoveryInterrupted = false;
     const live = await box.endpoint('roster-current', { legacyHealth: true, beforeCall(req, _res, body) {
-      if (body.params?.name === 'fac_run') writes++;
+      if (body.params?.name === 'FAC_run') writes++;
       if (retryDiscovery && body.method === 'tools/list' && !discoveryInterrupted) {
         discoveryInterrupted = true;
         req.socket.destroy();
@@ -185,7 +185,7 @@ for (const [tool, args, retryDiscovery] of [['fac_status', {}, false], ['fac_run
     if (retryDiscovery) discoveryTokens.push('roster-current');
     assert.deepEqual(live.events.filter(event => event !== 'health'), [...discoveryTokens.map(() => 'tools/list'), tool]);
     assert.deepEqual(live.authorizations, [...discoveryTokens, 'roster-current'].map(token => `Bearer ${token}`));
-    assert.equal(writes, tool === 'fac_run' ? 1 : 0);
+    assert.equal(writes, tool === 'FAC_run' ? 1 : 0);
   });
 }
 
@@ -205,7 +205,7 @@ test('a persistent bridge rereads the new port and token for ask and management'
   const report = decode(await bridge.callTool('report_parent', { message: 'Connection restored.' }));
   assert.equal(ask.accepted, true);
   assert.equal(report.accepted, true);
-  assert.deepEqual(fresh.events, ['health', 'fac_run', 'health', 'ask', 'health', 'report']);
+  assert.deepEqual(fresh.events, ['health', 'FAC_run', 'health', 'ask', 'health', 'report']);
   assert.deepEqual(fresh.authorizations, Array(3).fill('Bearer fresh'));
   assert.deepEqual(box.store.submissions('fixture-lead', 'fixture-task').map(row => row.id).sort(),
     [ask.submissionId, report.submissionId].sort());
@@ -271,7 +271,7 @@ test('verified callbacks reconcile a truncated ask receipt and never replay an u
   t.diagnostic('interrupted receipts: ask recovered from 1 row, report uncertain with 1 row, POST per kind=1');
 });
 
-for (const [tool, args] of [['fac_run', runArgs], ['fac_wait', { timeout_seconds: 0 }]]) {
+for (const [tool, args] of [['FAC_run', runArgs], ['fac_wait', { timeout_seconds: 0 }]]) {
   test(`a disconnected ${tool} stays uncertain after a replacement endpoint publishes files`, async t => {
     const box = await fixture(t);
     const tokenFile = path.join(box.root, MANAGED_TOKEN_FILENAME);
@@ -285,7 +285,7 @@ for (const [tool, args] of [['fac_run', runArgs], ['fac_wait', { timeout_seconds
     const bridge = box.bridge({ tokenFile });
     const { error } = decode(await bridge.callTool(tool, args));
     assert.equal(error.code, 'write-outcome-unknown');
-    assert.match(error.message, /fac_list/);
+    assert.match(error.message, /FAC_team/);
     assert.deepEqual(old.events, ['health', tool]);
     assert.deepEqual(fresh.events, []);
     assert.equal(decode(await bridge.callTool('fac_status')).endpoint, 'fresh');
@@ -305,8 +305,8 @@ test('a pre-dispatch credential refusal rechecks the replacement listener before
   await writeJson(tokenFile, old.entry);
   const bridge = box.bridge({ tokenFile });
   assert.equal(decode(await bridge.callTool('fac_run', runArgs)).endpoint, 'fresh');
-  assert.deepEqual(old.events, ['health', 'fac_run']);
-  assert.deepEqual(fresh.events, ['health', 'fac_run']);
+  assert.deepEqual(old.events, ['health', 'FAC_run']);
+  assert.deepEqual(fresh.events, ['health', 'FAC_run']);
 });
 
 test('loopback failures identify a closed listener, foreign roster, and denied credential', async t => {

@@ -20,11 +20,13 @@ import { forwardCall } from '../src/tool-contract.mjs';
 
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url));
 const operations = ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'];
+const publicOperations = ['answer', 'run', 'team'];
 const names = prefix => operations.map(operation => prefix + '_' + operation);
+const publicNames = () => publicOperations.map(operation => 'FAC_' + operation);
 const identity = '11111111-2222-4333-8444-555555555555';
 const contract = { 'x-futureaide-contract': '2.6' };
 const timeout = { timeout: 5000 };
-const tool = (tools, operation) => tools.find(item => new RegExp('^(?:fac|futureaide)_' + operation + '$').test(item.name));
+const tool = (tools, operation) => tools.find(item => new RegExp('^(?:FAC|fac|futureaide)_' + operation + '$').test(item.name));
 
 function runInstalledShim({ root, env }, binDir, name, args) {
   const options = { env, cwd: root, encoding: 'utf8', timeout: 5000, windowsHide: true };
@@ -109,7 +111,7 @@ async function call(client, name, args = {}) {
   return JSON.parse(result.content[0].text);
 }
 
-test('N1 Codex, Claude and Antigravity SDK list and call the same eight public operations',
+test('N1 Codex, Claude and Antigravity SDK list and call the same three public operations',
   { timeout: 15_000 }, async t => {
     const f = await fixture(t);
     const clients = [await f.codex(), await f.stdio('claude-report-bootstrap'),
@@ -117,13 +119,13 @@ test('N1 Codex, Claude and Antigravity SDK list and call the same eight public o
     const directories = [];
     for (const client of clients) {
       const { tools } = await client.listTools({}, timeout);
-      const status = tool(tools, 'status');
-      assert.ok(status, 'the advertised status tool must be callable');
-      assert.equal((await call(client, status.name)).ready, true);
+      const team = tool(tools, 'team');
+      assert.ok(team, 'the advertised team tool must be callable');
+      assert.equal((await call(client, team.name, { action: 'status' })).ready, true);
       directories.push(tools.map(item => item.name).sort());
     }
     assert.equal(f.seen.status, 3);
-    assert.deepEqual(directories, clients.map(() => names('fac')));
+    assert.deepEqual(directories, clients.map(() => publicNames()));
   });
 
 function taskTimeoutFields(schema) {
@@ -132,16 +134,14 @@ function taskTimeoutFields(schema) {
   return [...own, ...Object.values(schema).flatMap(taskTimeoutFields)];
 }
 
-test('N1/T1 live run and team schemas drop task time limits while wait retains 0–45 seconds',
+test('N1/T1 live run and team schemas drop task time limits while legacy wait retains 0–45 seconds',
   { timeout: 8000 }, async t => {
     const f = await fixture(t, { listener: false });
     const client = await f.codex();
     const { tools } = await client.listTools({}, timeout);
-    const wait = tool(tools, 'wait');
-    assert.equal(wait.inputSchema.properties.timeout_seconds.minimum, 0);
-    assert.equal(wait.inputSchema.properties.timeout_seconds.maximum, 45);
-    await call(client, wait.name, { timeout_seconds: 0 });
-    await call(client, wait.name);
+    assert.equal(tool(tools, 'wait'), undefined);
+    await call(client, 'fac_wait', { timeout_seconds: 0 });
+    await call(client, 'fac_wait');
     assert.deepEqual(f.seen.wait.map(options => options.timeoutSeconds), [0, 45]);
     assert.deepEqual(Object.fromEntries(['run', 'team'].map(operation =>
       [operation, [...new Set(taskTimeoutFields(tool(tools, operation)?.inputSchema))].sort()])), { run: [], team: [] });
@@ -169,10 +169,10 @@ test('N2 unmarked SDK and fac-v3 header list and call the new worker surface', {
   for (const surface of [undefined, 'fac-v3']) {
     const client = await f.http(surface);
     const { tools } = await client.listTools({}, timeout);
-    assert.equal((await call(client, tool(tools, 'status').name)).ready, true);
+    assert.equal((await call(client, tool(tools, 'team').name, { action: 'status' })).ready, true);
     actual.push(tools.map(item => item.name).sort());
   }
-  assert.deepEqual(actual, [names('fac'), names('fac')]);
+  assert.deepEqual(actual, [publicNames(), publicNames()]);
 });
 
 test('B6-01 forwarding requires a boolean unlimited marker on the selected launch tool', () => {

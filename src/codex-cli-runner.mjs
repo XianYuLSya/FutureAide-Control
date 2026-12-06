@@ -86,7 +86,7 @@ const execFileAsync = promisify(execFile);
 export const CODEX_CLI_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const DEFAULT_CODEX_SERVICE_TIER = null;
 export const CODEX_SERVICE_TIER_ENV = 'FUTUREAIDE_CODEX_SERVICE_TIER';
-export const DEFAULT_CODEX_CALLBACK_SERVER = 'futureaide_report';
+export const DEFAULT_CODEX_CALLBACK_SERVER = 'fac';
 export const MAX_MESSAGE_TEXT = 8000;
 export const MAX_LAST_STEP_CHARS = 50;
 const MAX_SHELL_TOOL_COMMAND_CHARS = 80;
@@ -2070,8 +2070,8 @@ export function codexCallbackPrompt({ serverName = DEFAULT_CODEX_CALLBACK_SERVER
   if (isResume) return String(message ?? '');
   const server = String(serverName || DEFAULT_CODEX_CALLBACK_SERVER);
   return [
-    name ? '受管任务（' + name + '）。' : '受管任务。',
-    '需要上级决定时，调用 ' + server + ' 的 ask_parent。完成任务时调用该服务的 report_parent，并设 final=true。',
+    name ? '受管子代理（' + name + '）。普通回复上级收不到。' : '受管子代理。普通回复上级收不到。',
+    '遇阻停步调 ' + server + ' 的 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。',
     '',
     String(message ?? ''),
   ].join('\n');

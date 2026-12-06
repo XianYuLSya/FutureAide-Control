@@ -603,7 +603,7 @@ test('managed bridge forwards the external role table and callbacks can resolve 
   const bridge = createCliCallbackServer({ ...b, roster: f.store.location, configFile: f.configFile,
     port: report.port, env: { FUTUREAIDE_MANAGED_CLI: '1' } });
   f.cleanups.push(() => bridge.close());
-  assert.ok((await bridge.listTools()).some(tool => tool.name === 'fac_run'));
+  assert.ok((await bridge.listTools()).some(tool => tool.name === 'FAC_run'));
   assert.equal((await bridge.callTool('futureaide_list_agents')).isError, undefined);
 });
 

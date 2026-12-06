@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "futureaide": {
+    "fac": {
       "command": "node",
       "args": ["src/mcp-server.mjs"],
       "startup_timeout_sec": 15,

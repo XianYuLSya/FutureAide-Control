@@ -72,7 +72,7 @@ test('a healthy service is bridged without starting anything', async () => {
   const { client, close } = await roundTrip(bridge.server);
   try {
     assert.deepEqual((await client.listTools()).tools.map(tool => tool.name),
-      ['fac_status', 'ask_parent']);
+      ['FAC_team', 'ask_parent']);
     assert.equal(bridge.ready, true);
     assert.equal(bridge.tools, 2);
     const result = await client.callTool({ name: 'ask_parent', arguments: { message: 'hi' } });
@@ -214,7 +214,7 @@ test('an unreachable service is an explicit error that a later attempt recovers 
 
     healthy = true;
     assert.deepEqual((await client.listTools()).tools.map(tool => tool.name),
-      ['fac_status', 'ask_parent']);
+      ['FAC_team', 'ask_parent']);
     assert.equal(events.filter(event => event === 'ensure').length >= 1, true);
   } finally { await close(); await bridge.close(); }
 });
@@ -264,7 +264,7 @@ test('a listing that fails rebuilds the client once before giving up', async () 
   const { client, close } = await roundTrip(bridge.server);
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name), ['fac_status', 'ask_parent']);
+    assert.deepEqual(tools.map(tool => tool.name), ['FAC_team', 'ask_parent']);
     assert.equal(bridge.ready, true);
     assert.equal(connects(), 2);
     assert.equal(fresh.lists.length, 1, 'served by the rebuilt client, never by the dead one');
@@ -275,9 +275,14 @@ test('a listing that fails rebuilds the client once before giving up', async () 
 test('only reads may be retried', () => {
   for (const name of READ_ONLY_TOOLS) assert.equal(mayRetry(name), true, name);
   for (const name of ['futureaide_send_agent', 'futureaide_answer_agent', 'futureaide_create_agent',
-    'futureaide_cancel_agent', 'futureaide_delete_agent', 'ask_parent', 'report_parent']) {
+    'futureaide_cancel_agent', 'futureaide_delete_agent', 'ask_parent', 'report_parent',
+    'FAC_run', 'FAC_answer', 'FAC_ask', 'FAC_report']) {
     assert.equal(mayRetry(name), false, name);
   }
+  assert.equal(mayRetry('FAC_team', {}), true);
+  assert.equal(mayRetry('FAC_team', { action: 'status' }), true);
+  assert.equal(mayRetry('FAC_team', { name: 'a', view: 'summary' }), true);
+  assert.equal(mayRetry('FAC_team', { action: 'stop', name: 'a' }), false);
   assert.equal(mayRetry('futureaide_send_agent', { request_id: 'r-1' }), false);
 });
 
@@ -299,7 +304,7 @@ test('a changed tool list is announced to a session that is already open', async
     await heard;
     assert.equal(announced, 1);
     const { tools } = await client.listTools();
-    assert.ok(tools.some(tool => tool.name === 'fac_run'), 'the new tool is listed without a new session');
+    assert.ok(tools.some(tool => tool.name === 'FAC_run'), 'the new tool is listed without a new session');
 
     // A comparison that fails is only a comparison that failed.
     changing.client.listTools = async () => { throw new Error('service down'); };

@@ -876,8 +876,8 @@ export async function createCodexBackend(record, deps = {}) {
             const first = await host.createFirstTurn({ workspace: load().workspace, title: load().name,
               ...(value.binding ? { nativeSessionId: value.binding.sessionId } : {}),
               ...(reportConfig ? { reportConfig } : {}),
-              requestId, message: `${taskMessage}\n\n你正在执行上级派发的任务，成员名为 ${JSON.stringify(load().name)}。`
-                + '完成任务时调用 report_parent(message, final=true) 提交结果。普通回复不会送达上级。\n\n'
+              requestId, message: `${taskMessage}\n\n受管子代理（${JSON.stringify(load().name)}）。普通回复上级收不到。`
+                + '完工调 FAC_report({ message, final: true })。\n\n'
                 + marker,
               // The thread/start inside this call takes time; the shared fence is asked
               // once more between creating the thread and starting its first turn.

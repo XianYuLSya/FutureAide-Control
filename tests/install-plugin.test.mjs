@@ -45,9 +45,9 @@ test('installation binds an absolute runtime and preserves unrelated Codex confi
   assert.equal(first.configFile, installed);
   assert.equal(first.codex.currentChatLoaded, false);
   const cacheMcp = JSON.parse(await readFile(path.join(first.codex.cacheRoot, '.mcp.json'), 'utf8'));
-  assert.equal(cacheMcp.mcpServers.futureaide.args[0], path.join(sourceRoot, 'src', 'mcp-server.mjs'));
-  assert.deepEqual(cacheMcp.mcpServers.futureaide.env, { FUTUREAIDE_CONFIG: first.configFile });
-  assert.equal(cacheMcp.mcpServers.futureaide.tool_timeout_sec, 300);
+  assert.equal(cacheMcp.mcpServers.fac.args[0], path.join(sourceRoot, 'src', 'mcp-server.mjs'));
+  assert.deepEqual(cacheMcp.mcpServers.fac.env, { FUTUREAIDE_CONFIG: first.configFile });
+  assert.equal(cacheMcp.mcpServers.fac.tool_timeout_sec, 300);
   const loaded = await loadConfig(first.configFile);
   for (const field of ['target', 'dataRoot', 'launchUrl', 'preferredInstanceFile']) assert.equal(loaded[field], undefined, field);
   const again = await installPlugin(options);
@@ -106,7 +106,7 @@ test('installation binds explicit runtime discovery and preserves the original d
   const first = await installPlugin(options);
   const binding = path.join(first.codex.cacheRoot, '.mcp.json');
   const installed = await readFile(binding, 'utf8');
-  assert.deepEqual(JSON.parse(installed).mcpServers.futureaide.env, { FUTUREAIDE_CONFIG: configFile });
+  assert.deepEqual(JSON.parse(installed).mcpServers.fac.env, { FUTUREAIDE_CONFIG: configFile });
   const [backup] = await readdir(path.join(pkg.sourceRoot, '.runtime', 'rollback'));
   assert.equal(await readFile(path.join(pkg.sourceRoot, '.runtime', 'rollback', backup, 'config.toml'), 'utf8'),
     '# untouched user preference\nmodel = "custom"\n');
@@ -167,7 +167,7 @@ test('installation registers a thin Claude plugin that points at the runtime', a
   assert.deepEqual(JSON.parse(await readFile(path.join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8')), pkg.manifest);
   assert.equal(result.configFile, path.join(pkg.sourceRoot, '.runtime', 'config.json'));
   assert.deepEqual(JSON.parse(await readFile(path.join(pluginRoot, '.mcp.json'), 'utf8')), { mcpServers: {
-    'futureaide-report': {
+    fac: {
       command: process.execPath,
       args: [path.join(pkg.sourceRoot, 'src', 'claude-report-bootstrap.mjs'), '--config', result.configFile],
       env: { FUTUREAIDE_CONFIG: result.configFile },

@@ -28,8 +28,8 @@ const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const builders = [createCodexCliBackend, createClaudeCliBackend, createAgyCliBackend];
 const readers = [readCodexTurn, readClaudeTurn, readAgyTurn];
 const cancellers = [cancelCodexTurn, cancelClaudeTurn, cancelAgyTurn];
-const managementTools = ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'].map(name => 'fac_' + name);
-const managedTools = [...managementTools, 'ask_parent', 'feedback', 'report_parent'].sort();
+const managementTools = ['FAC_answer', 'FAC_run', 'FAC_team'];
+const managedTools = [...managementTools, 'FAC_ask', 'FAC_report'].sort();
 const currentRequest = record => record.task.dispatches.at(-1).requestId;
 const binding = record => ({ agentId: record.agentId, taskId: record.task.taskId,
   requestId: currentRequest(record), target: record.target });
@@ -202,14 +202,14 @@ test('H05 matches a real roster listener and persists scoped offline posts throu
   report = await startReportService({ port: 0, store, antigravityCallerTokenFile: desktopFile,
     management: scopedManagement({ service }) });
   try {
-    assert.ok((await bridge.listTools()).some(tool => tool.name === 'fac_run'));
+    assert.ok((await bridge.listTools()).some(tool => tool.name === 'FAC_run'));
     assert.deepEqual(body(await bridge.callTool('futureaide_board_read')), { messages: [], latestSeq: urgent.seq });
     const tokenInfo = JSON.parse(await readFile(report.managedCliTokenFile, 'utf8'));
     await writeFile(report.managedCliTokenFile, JSON.stringify({ ...tokenInfo, token: 'expired-test-token' }));
     assert.deepEqual((await bridge.listTools()).map(tool => tool.name).sort(), managedTools);
     assert.equal(diagnostics.at(-1), 'managed-cli-token-rejected (HTTP 401)');
     await writeFile(report.managedCliTokenFile, JSON.stringify(tokenInfo));
-    assert.ok((await bridge.listTools()).some(tool => tool.name === 'fac_run'));
+    assert.ok((await bridge.listTools()).some(tool => tool.name === 'FAC_run'));
     assert.ok(!diagnostics.some(code => code.includes(root) || code.includes(tokenInfo.token)));
   } finally { await report.close(); }
 

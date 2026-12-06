@@ -330,7 +330,7 @@ export function createScopedInput({
       store.save(record);
       await ensureWorker(record, { wake: true });
       return { name: record.name, answered: false, state: record.state, answerId: answer.answerId,
-        error: { code: 'answer-not-delivered', message: `“${record.name}” had already submitted its final report, so this answer was not delivered. The final report is released to you now; if the work should continue, assign it again with fac_run.` } };
+        error: { code: 'answer-not-delivered', message: `“${record.name}” had already submitted its final report, so this answer was not delivered. The final report is released to you now; if the work should continue, assign it again with FAC_run.` } };
     }
     record.state = 'running'; record.task.state = 'running'; store.save(record);
     await ensureWorker(record, { wake: true });

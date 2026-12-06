@@ -1521,10 +1521,11 @@ test('forwardCall honors semver/contract metadata and rejects task keys unsuppor
   const answer = { agent: 'worker', task_key: 'k1', questionId: 'q1', message: 'yes' };
   const normalizedAnswer = { name: 'worker', task_key: 'k1', question_id: 'q1', message: 'yes' };
   const resume = { action: 'resume', name: 'worker', timeout: 'max' };
-  assert.deepEqual(forwardCall('fac_inspect', inspect, modernPeer), { name: 'fac_inspect', arguments: inspect });
-  assert.deepEqual(forwardCall('fac_answer', answer, modernPeer), { name: 'fac_answer', arguments: normalizedAnswer });
+  assert.deepEqual(forwardCall('fac_inspect', inspect, modernPeer),
+    { name: 'FAC_team', arguments: { action: 'inspect', ...inspect } });
+  assert.deepEqual(forwardCall('fac_answer', answer, modernPeer), { name: 'FAC_answer', arguments: normalizedAnswer });
   assert.deepEqual(forwardCall('fac_team', resume, modernPeer),
-    { name: 'fac_team', arguments: { action: 'resume', name: 'worker' } });
+    { name: 'FAC_team', arguments: { action: 'resume', name: 'worker' } });
 
   const v25Peer = [
     { ...publicTool('futureaide_inspect', 'inspect', inspectSchema), _meta: { 'futureaide/version': '2.7.1' } },

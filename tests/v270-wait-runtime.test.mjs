@@ -314,7 +314,7 @@ for (const target of ['codex-cli', 'claude-cli', 'agy-cli']) {
       assert.equal(failure.name, record.name);
       assert.equal(failure.taskKey, key);
       assert.equal(failure.error.code, 'headless-callback-missing');
-      assert.match(failure.error.action, /report_parent.*Resume/);
+      assert.match(failure.error.action, /FAC_report.*Resume/);
     }
     assert.equal(notices.length, 1);
     assert.equal(store.get(record.agentId).task.reports.filter(report => report.failure).length, 1);

@@ -134,7 +134,7 @@ export async function installClaudePlugin({
   const marketplaceRoot = path.join(sourceRoot, '.runtime', 'claude-marketplace');
   const pluginRoot = path.join(marketplaceRoot, 'plugins', PLUGIN);
   await copyTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
-  await writeJson(path.join(pluginRoot, '.mcp.json'), { mcpServers: { 'futureaide-report': {
+  await writeJson(path.join(pluginRoot, '.mcp.json'), { mcpServers: { fac: {
     command: process.execPath,
     args: [bootstrap, '--config', configFile],
     env: registrationEnvironment(configFile, legacyModelDefaults),
@@ -195,7 +195,7 @@ export async function installAntigravityPlugin({
   });
   await writeJson(path.join(pluginRoot, 'mcp_config.json'), {
     mcpServers: {
-      futureaide: {
+      fac: {
         command: process.execPath,
         args,
         env: registrationEnvironment(configFile, legacyModelDefaults),
@@ -378,7 +378,7 @@ export async function installPlugin({
   const initialConfig = useInstalledDefaults ? { modelsConfigPath: defaultModelsConfigPath() } : {};
   try { await writeFile(configFile, JSON.stringify(initialConfig, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
-  const mcp = { mcpServers: { futureaide: {
+  const mcp = { mcpServers: { fac: {
     command: process.execPath,
     args: [path.join(sourceRoot, 'src', 'mcp-server.mjs')],
     env: registrationEnvironment(configFile, legacyModelDefaults),
@@ -444,7 +444,7 @@ export async function installPlugin({
     installed: true, pluginId, packageRoot: sourceRoot, configFile,
     codex: { registered: true, cacheRoot, currentChatLoaded: false }, claude, antigravity, shims,
     ...(compactSwitch ? { compactSwitch } : {}),
-    next: 'Reload plugins or start a new Codex/Antigravity chat, then call fac_status or fac_list. Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
+    next: 'Reload plugins or start a new Codex/Antigravity chat, then call FAC_team({ action: "status" }) or FAC_team({}). Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
   };
 }
 

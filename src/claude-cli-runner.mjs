@@ -78,9 +78,9 @@ async function defaultFindClaudeCli(options) {
 /** Effort levels `--effort` accepts; anything else is refused before a process starts. */
 export const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 /** The MCP server whose two callback tools are the only ones pre-allowed. */
-export const DEFAULT_MCP_SERVER_NAME = 'futureaide';
+export const DEFAULT_MCP_SERVER_NAME = 'fac';
 /** Callback tools pre-allowed non-interactively; nothing else is widened. */
-export const REQUIRED_MCP_TOOLS = Object.freeze(['ask_parent', 'report_parent']);
+export const REQUIRED_MCP_TOOLS = Object.freeze(['FAC_ask', 'FAC_report']);
 /** Stored message text is bounded the same way the shared history view bounds it. */
 export const MAX_MESSAGE_TEXT = 8000;
 /** Concise live action label shown in observe() activity. */
@@ -243,11 +243,9 @@ export function mcpServerFromConfig(mcpConfig) {
 export function claudeSystemPrompt({ serverName = DEFAULT_MCP_SERVER_NAME, name } = {}) {
   const server = String(serverName || DEFAULT_MCP_SERVER_NAME);
   return [
-    '你正在执行上级派发的任务' + (name ? '，成员名为 ' + JSON.stringify(name) : '') + '。',
-    `需要上级决定时，调用 ${mcpToolName(server, 'ask_parent')}。`,
-    `完成任务时，调用 ${mcpToolName(server, 'report_parent')}(message, final=true) 提交结果。`,
-    `插件故障或使用问题用 ${mcpToolName(server, 'feedback')} 记录，该工具不会通知上级。`,
-    '普通回复不会送达上级。',
+    '受管子代理' + (name ? '（' + name + '）' : '') + '。普通回复上级收不到。',
+    `遇阻停步调 ${mcpToolName(server, 'FAC_ask')}({ message })。`,
+    `完工调 ${mcpToolName(server, 'FAC_report')}({ message, final: true })。`,
   ].join('\n');
 }
 
@@ -650,9 +648,9 @@ function applyMcpWarnings(state, servers, errors) {
   if (!required) return;
   const entry = servers.find(server => server.name === required);
   if (!entry) {
-    warn('claude-mcp-server-missing', `The required MCP server ${JSON.stringify(required)} is not in this CLI session, so ask_parent and report_parent cannot be called this turn.`);
+    warn('claude-mcp-server-missing', `The required MCP server ${JSON.stringify(required)} is not in this CLI session, so FAC_ask and FAC_report cannot be called this turn.`);
   } else if (entry.status !== 'connected') {
-    warn('claude-mcp-server-not-connected', `The required MCP server ${JSON.stringify(required)} reported status ${JSON.stringify(entry.status)}, so ask_parent and report_parent may be unavailable this turn.`);
+    warn('claude-mcp-server-not-connected', `The required MCP server ${JSON.stringify(required)} reported status ${JSON.stringify(entry.status)}, so FAC_ask and FAC_report may be unavailable this turn.`);
   }
 }
 
@@ -863,12 +861,12 @@ function mcpFailure(state) {
   const entry = (state.mcp.servers ?? []).find(server => server.name === required);
   if (!entry) {
     return { code: 'claude-mcp-server-missing',
-      message: `The required MCP server ${JSON.stringify(required)} was not in this Claude session, so ask_parent and report_parent could not be called and the parent would wait for a report that never comes. `
+      message: `The required MCP server ${JSON.stringify(required)} was not in this Claude session, so FAC_ask and FAC_report could not be called and the parent would wait for a report that never comes. `
         + detail };
   }
   if (entry.status !== 'connected') {
     return { code: 'claude-mcp-server-not-connected',
-      message: `The required MCP server ${JSON.stringify(required)} reported status ${JSON.stringify(entry.status)}, so ask_parent and report_parent could not be called and the parent would wait for a report that never comes. `
+      message: `The required MCP server ${JSON.stringify(required)} reported status ${JSON.stringify(entry.status)}, so FAC_ask and FAC_report could not be called and the parent would wait for a report that never comes. `
         + detail };
   }
   const rejected = (state.mcp.errors ?? []).find(error => error.name === required);

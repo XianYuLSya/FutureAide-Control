@@ -13,31 +13,32 @@ test('the default skill is self-contained and gives only common dispatch and cal
   const reference = skill.match(/\]\((?:\.\/)?(REFERENCE\.md)\)/)?.[1];
   assert.deepEqual(files, reference ? ['REFERENCE.md', 'SKILL.md'] : ['SKILL.md']);
   const guidance = reference ? skill + '\n' + await read('../skills/futureaide-control/REFERENCE.md') : skill;
-  for (const tool of ['run', 'answer', 'list', 'wait', 'board', 'team', 'inspect', 'status']) {
-    assert.match(guidance, new RegExp('\\bfac_' + tool + '\\b'));
+  for (const tool of ['FAC_run', 'FAC_answer', 'FAC_team', 'FAC_ask', 'FAC_report']) {
+    assert.match(guidance, new RegExp('\\b' + tool + '\\b'));
   }
-  assert.match(skill, /每项任务都要显式指定 name 和非空 message/);
-  assert.match(guidance, /沿用同一 name 可保留绑定，并行任务使用不同的 name/);
-  assert.match(guidance, /先审查隔离改动，再按成员 `name` 调用 `action: "merge"` 合并/);
-  assert.match(skill, /report_parent\b/);
-  assert.match(skill, /每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`/);
-  assert.match(skill, /后续派发超出等待范围时，改用一条覆盖全部在途任务的等待命令/);
-  assert.match(guidance, /report_parent.*final: true/);
+  assert.match(skill, /description:\s*调度子代理。/);
+  assert.match(skill, /FAC_run\(\{ name, message/);
+  assert.match(skill, /同 `name` 续用，并行换 `name`/);
+  assert.match(skill, /先 `inspect\(view="changes"\)` 审查隔离改动再 `merge`/);
+  assert.match(skill, /FAC_report\(\{ message, final: true \}\)/);
+  assert.match(skill, /多批在途时合并成一条覆盖全部的等待命令/);
+  assert.match(guidance, /每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`/);
   assert.doesNotMatch(skill, /\b(?:role|DSH|role_tier|timeout_minutes)\b|codex_thread_id/i);
 });
 
 test('the skill and README explain dispatch, waiting, and recovery', async () => {
   const skill = await read('../skills/futureaide-control/SKILL.md');
   assert.match(skill, /\bwakeCmd\b/);
-  assert.match(skill, /\bask_parent\b/);
+  assert.match(skill, /\bFAC_ask\b/);
   const readme = await read('../README.md');
   assert.match(readme, /^# FutureAide Control v3\.0\.0$/m);
-  assert.match(readme, /fac_run.*name.*message/);
+  assert.match(readme, /FAC_run/);
+  assert.match(readme, /FAC_team/);
+  assert.match(readme, /FAC_answer/);
+  assert.match(readme, /FAC_ask/);
+  assert.match(readme, /FAC_report/);
   assert.match(readme, /\.cmd.*Git Bash/);
-  assert.match(readme, /`wakeCmd` in the background.*final reports, questions, and failures/);
-  assert.match(readme, /45 seconds.*fac_wait\(\{\}\).*once.*still pending.*wakeCmd/);
-  assert.match(readme, /report_parent.*final: false.*report_parent.*final: true/);
-  assert.match(readme, /board mentions.*active siblings with the same parent/);
+  assert.match(readme, /wakeCmd/);
   assert.match(readme, /\(REFERENCE\.md\)/);
   const references = ['../REFERENCE.md', '../skills/futureaide-control/REFERENCE.md'];
   const [rootReference, skillReference] = await Promise.all(references.map(location => readFile(new URL(location, import.meta.url))));

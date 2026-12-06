@@ -50,7 +50,7 @@ export function boundedOutput(value, maximum = 40000) {
   return json.length <= maximum ? json : JSON.stringify({ truncated: true, totalCharacters: json.length, preview: json.slice(0, maximum), hint: 'Request fewer messages or a narrower session query.' }, null, 2);
 }
 
-export const UPWARD_BOARD_MENTION_ACTION = 'Use `report_parent({ message, final: false })` to update your parent.';
+export const UPWARD_BOARD_MENTION_ACTION = 'Use `FAC_report({ message, final: false })` to update your parent.';
 
 export function cliLoginGuidance(target) {
   return target === 'agy-cli'
@@ -66,7 +66,7 @@ export function codexResumeProviderFailure(cause) {
   return {
     code,
     message: 'The saved Codex thread’s model provider is unavailable in the current configuration.',
-    action: 'Check `codex login status` and the model provider configuration, or use `fac_run` with a new `name`.',
+    action: 'Check `codex login status` and the model provider configuration, or use `FAC_run` with a new `name`.',
   };
 }
 
@@ -88,7 +88,7 @@ export function taskFailureError(cause, lifetime) {
   const previousAction = code === 'turn-timeout' && cause?.action?.startsWith('Increase the timeout.')
     ? undefined : cause?.action;
   const action = previousAction ?? (cliAuth ? cliLoginGuidance(cliAuth[1])
-    : code === 'headless-callback-missing' ? 'Call report_parent with final=true or ask_parent before exiting. ' + retry
+    : code === 'headless-callback-missing' ? 'Call FAC_report with final=true or FAC_ask before exiting. ' + retry
       : code === 'cleanup-failed' || code.endsWith('-cage-unverified')
         ? 'Check the remaining processes and retry cleanup.'
         : retry);

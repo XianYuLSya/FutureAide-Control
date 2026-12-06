@@ -471,7 +471,10 @@ test('Antigravity caller works end-to-end against createScopedAgents status & li
   const metaReq = { params: { _meta: { 'antigravity.google/conversation_id': 'conv-live-001' } } };
   assert.equal((await bridge.listRemoteTools(metaReq)).ok, true);
   assert.equal(bridge.ready, true);
-  assert.equal(bridge.tools, 8);
+  assert.equal(bridge.tools, 3);
+  const currentStatusRes = await bridge.callTool('FAC_team', { action: 'status', detail: true }, metaReq, {});
+  const currentStatusBody = JSON.parse(currentStatusRes.content[0].text);
+  assert.deepEqual(Object.keys(currentStatusBody).sort(), ['backends', 'capacity', 'ready']);
   const statusRes = await bridge.callTool('fac_status', { detail: true }, metaReq, {});
   const statusBody = JSON.parse(statusRes.content[0].text);
   assert.deepEqual(Object.keys(statusBody).sort(), ['backends', 'capacity', 'ready']);
@@ -501,11 +504,11 @@ test('installAntigravityPlugin stages plugin.json, mcp_config.json, and skills w
   const manifest = JSON.parse(await readFile(path.join(pluginDir, 'plugin.json'), 'utf8'));
   assert.equal(manifest.name, 'futureaide-control');
   const mcp = JSON.parse(await readFile(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
-  assert.equal(mcp.mcpServers.futureaide.args[0], path.join(projectRoot, 'src', 'antigravity-caller-bootstrap.mjs'));
-  assert.equal(mcp.mcpServers.futureaide.env.FUTUREAIDE_CONFIG, cfgPath);
-  assert.deepEqual(mcp.mcpServers.futureaide.tools,
+  assert.equal(mcp.mcpServers.fac.args[0], path.join(projectRoot, 'src', 'antigravity-caller-bootstrap.mjs'));
+  assert.equal(mcp.mcpServers.fac.env.FUTUREAIDE_CONFIG, cfgPath);
+  assert.deepEqual(mcp.mcpServers.fac.tools,
     Object.fromEntries([...PUBLIC_TOOLS, ...PARENT_TOOLS].map(name => [name, { eager: true }])));
   const skill = await readFile(path.join(pluginDir, 'skills', 'futureaide-control', 'SKILL.md'), 'utf8');
-  assert.match(skill, /FutureAide Control/);
+  assert.match(skill, /调度子代理/);
 });
 

@@ -3,8 +3,8 @@ import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
 import { extractBoardMentions, isDescendant } from './board-routing.mjs';
 import { UPWARD_BOARD_MENTION_ACTION } from './control-errors.mjs';
 import { realpathSync, statSync } from 'node:fs';
-import { CLI_TARGETS, CURRENT_SURFACE, LEGACY_SURFACE, LEGACY_TOOLS, MANAGED_TOOLS, PARENT_TOOLS, V25_TOOLS, canonicalToolName, isBoardPost, isBoardRead,
-  isWaitTool, waitNames } from './tool-contract.mjs';
+import { CLI_TARGETS, CURRENT_SURFACE, LEGACY_FAC_TOOLS, LEGACY_PARENT_TOOLS, LEGACY_SURFACE, LEGACY_TOOLS, MANAGED_TOOLS, TEAM_READ_ACTIONS, V25_TOOLS,
+  canonicalToolName, isBoardPost, isBoardRead, isParentCallbackTool, isWaitTool, resolveTeamAction, waitNames } from './tool-contract.mjs';
 
 export const MANAGED_CLI_TARGETS = CLI_TARGETS;
 export const MANAGED_TOKEN_FILENAME = 'managed-cli-caller.json';
@@ -72,9 +72,9 @@ export function managedBindingFromEnv(env = process.env, target) {
   };
 }
 
-const v25ManagedTools = Object.freeze([...PARENT_TOOLS, ...V25_TOOLS]);
+const v25ManagedTools = Object.freeze([...LEGACY_PARENT_TOOLS, ...V25_TOOLS]);
 export const discoverable = surface => surface === CURRENT_SURFACE || surface === LEGACY_SURFACE ? v25ManagedTools : MANAGED_TOOLS;
-const callable = Object.freeze([...new Set([...MANAGED_TOOLS, ...V25_TOOLS, ...LEGACY_TOOLS])]);
+const callable = Object.freeze([...new Set([...MANAGED_TOOLS, ...LEGACY_PARENT_TOOLS, ...LEGACY_FAC_TOOLS, ...V25_TOOLS, ...LEGACY_TOOLS])]);
 export const callableNames = () => callable;
 
 export function memberAncestry(store, record, archived = false) {
@@ -316,30 +316,32 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
   if (!caller?.callerAgentId || (extra?.contract && (!caller.ownerId || !caller.workspace))) {
     throw denied('The managed caller binding is incomplete. Reopen the active dispatch.');
   }
+  const canonical = canonicalToolName(tool);
   const verified = verifyManagedCaller(store, {
     agentId: caller.callerAgentId, taskId: caller.callerTaskId, requestId: caller.callerRequestId,
     target: caller.target, ownerId: caller.ownerId, workspace: caller.workspace,
-  }, { allowFinal: tool === 'report_parent' && args.final === true });
+  }, { allowFinal: canonical === 'report_parent' && args.final === true });
   if (caller.rootOwnerId && caller.rootOwnerId !== verified.rootOwnerId) {
     throw denied('The caller’s team binding changed. Reopen the active dispatch.');
   }
   if (!callable.includes(tool)) throw denied('This tool is unavailable to managed callers. List the available tools.');
-  tool = canonicalToolName(tool);
+  tool = canonical;
+  const teamAction = tool === 'futureaide_team' ? resolveTeamAction(args) : undefined;
   if (isBoardPost(tool, args)) {
     store.assertIntakeOpen?.();
     managedBoardRoutes(store, verified, args);
     return verified;
   }
-  if (isBoardRead(tool, args) || PARENT_TOOLS.includes(tool) || tool === 'futureaide_status') return verified;
+  if (isBoardRead(tool, args) || isParentCallbackTool(tool) || tool === 'futureaide_status' || teamAction === 'status') return verified;
   if (args.scope === 'all' || ['futureaide_cli_proxy', 'futureaide_feedback'].includes(tool)
-      || (tool === 'futureaide_team' && ['strays', 'sweep', 'adopt', 'proxy', 'feedback'].includes(args.action))) {
+      || (tool === 'futureaide_team' && ['strays', 'sweep', 'adopt', 'proxy', 'feedback'].includes(teamAction))) {
     throw denied('This operation requires the team owner. Ask your parent.');
   }
 
-  if ((tool === 'futureaide_list' || tool === 'futureaide_list_agents')
+  if ((tool === 'futureaide_list' || tool === 'futureaide_list_agents' || teamAction === 'list')
       && ![args.name, args.agent, args.target, args.task_key, args.taskKey].some(value => value !== undefined)) return verified;
   if (isWaitTool(tool) && !waitNames(args)?.length && !args.taskKeys?.length) return verified;
-  const recoverKick = tool === 'futureaide_team' && args.action === 'kick';
+  const recoverKick = tool === 'futureaide_team' && teamAction === 'kick';
   const index = memberIndex(store, { openOnly: !recoverKick });
   const members = teamMembers(index, verified, recoverKick);
   const access = record => canManageMember(index, verified, record);
@@ -390,13 +392,13 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
     }
     return verified;
   }
-  if (tool === 'futureaide_team') {
-    const merge = args.action === 'merge';
+  if (tool === 'futureaide_team' && !TEAM_READ_ACTIONS.includes(teamAction)) {
+    const merge = teamAction === 'merge';
     const receipt = merge && [args.taskKey, args.task_key, args.target, args.name]
       .filter(Boolean).some(value => store.mergeReceipt?.(value));
     select(args, { collectLive: merge, write: !receipt,
       lookupArchives: (_address, mapping) => mapping?.baseline?.mergedOnce?.stub ? archive(undefined, mapping) : [] });
-    if (args.action === 'reparent' && args.parent == null) {
+    if (teamAction === 'reparent' && args.parent == null) {
       throw denied('Only the team owner can move a member to the root. Choose a descendant as parent.');
     }
     if (args.parent !== undefined) select({ name: args.parent }, { write: true });

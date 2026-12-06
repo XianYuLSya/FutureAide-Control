@@ -54,19 +54,19 @@ if (codex) {
   prompt = readFileSync(0, 'utf8');
   const setting = (server, key) => JSON.parse(args.find(value => value.startsWith('mcp_servers.' + server + '.' + key + '=')).split('=').slice(1).join('='));
   plugin = { command: setting('compact-switch', 'command'), args: setting('compact-switch', 'args') };
-  callback = { command: setting('futureaide_report', 'command'), args: setting('futureaide_report', 'args') };
+  callback = { command: setting('fac', 'command'), args: setting('fac', 'args') };
   emit({ type: 'thread.started', thread_id: session });
   assert.ok(!args.includes('resume'));
 } else if (claude) {
   const configuration = JSON.parse(readFileSync(flag('--mcp-config'), 'utf8'));
   plugin = configuration.mcpServers['compact-switch'];
-  callback = configuration.mcpServers.futureaide;
+  callback = configuration.mcpServers.fac;
   assert.deepEqual(flag('--allowedTools').split(',').filter(tool => tool.startsWith('mcp__compact-switch__')).sort(),
     ['mcp__compact-switch__compact_switch_compact', 'mcp__compact-switch__compact_switch_status']);
   assert.ok(!args.includes('--resume'));
   prompt = await readClaudePrompt();
   emit({ type: 'system', subtype: 'init', model, permissionMode: 'auto', session_id: session,
-    mcp_servers: ['futureaide', 'compact-switch'].map(name => ({ name, status: 'connected' })) });
+    mcp_servers: ['fac', 'compact-switch'].map(name => ({ name, status: 'connected' })) });
 } else {
   assert.equal(target, 'agy-cli');
   assert.ok(!args.includes('--conversation'));

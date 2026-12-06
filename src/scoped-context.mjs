@@ -175,7 +175,7 @@ export function createScopedContext({
           const envVars = buildCallerEnv(current, requestId);
           return {
             mcpServers: {
-              futureaide: {
+              fac: {
                 type: 'stdio',
                 command: process.execPath,
                 args: [bridgeScript, '--claude-cli-reports',
@@ -196,7 +196,7 @@ export function createScopedContext({
           const current = load();
           const envVars = buildCallerEnv(current, requestId);
           return {
-            serverName: 'futureaide_report',
+            serverName: 'fac',
             command: process.execPath,
             args: [bridgeScript, '--codex-cli-reports',
               store.location, record.agentId, current.task.taskId, requestId, config.configFile ?? '',
@@ -214,7 +214,7 @@ export function createScopedContext({
           const current = load();
           const envVars = buildCallerEnv(current, requestId);
           return {
-            serverName: 'futureaide_report',
+            serverName: 'fac',
             command: process.execPath,
             args: [bridgeScript, '--agy-cli-reports',
               store.location, record.agentId, current.task.taskId, requestId, config.configFile ?? '',

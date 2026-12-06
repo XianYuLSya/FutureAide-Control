@@ -530,7 +530,7 @@ export async function startAntigravityCallerBridge({
   if (env.FUTUREAIDE_MANAGED_CLI === '1') {
     const binding = resolveManagedCliBinding(env);
     if (!binding) throw new Error('Missing managed Antigravity CLI dispatch.');
-    const server = new Server({ name: 'futureaide', version: SERVER_VERSION },
+    const server = new Server({ name: 'fac', version: SERVER_VERSION },
       { capabilities: { tools: {} }, instructions: MANAGED_CALLBACK_INSTRUCTIONS });
     const lifetime = new AbortController();
     const signal = AbortSignal.any([lifetime.signal, inputSignal].filter(Boolean));

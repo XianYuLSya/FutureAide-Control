@@ -418,7 +418,7 @@ test('current tools/list hides role while fac_list tolerates the old filter', as
     return { scope: 'team', items: [{ name: 'worker', state: 'running' }] };
   } });
   const { tools } = await client.listTools();
-  const { inputSchema } = tools.find(tool => tool.name === 'fac_list');
+  const { inputSchema } = tools.find(tool => tool.name === 'FAC_team');
   assert.equal(Object.hasOwn(inputSchema.properties, 'role'), false);
   const result = await client.callTool({ name: 'fac_list', arguments: { role: 'review' } });
   assert.equal(result.isError, undefined);

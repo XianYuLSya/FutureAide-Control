@@ -20,17 +20,16 @@ import {
   permissionSupportFromHelp, probeClaudeCli, readClaudeTurn, startClaudeTurn, WORKER_HEARTBEAT_MS,
 } from '../src/claude-cli-runner.mjs';
 
-import { LEGACY_TOOLS, MANAGED_TOOLS, V25_TOOLS } from '../src/tool-contract.mjs';
+import { callableNames } from '../src/managed-cli-policy.mjs';
 
 const directConfig = { cliRoutes: { 'claude-cli': 'direct' } };
-const expectedManagedTools = [...new Set([...MANAGED_TOOLS, ...V25_TOOLS, ...LEGACY_TOOLS])]
-  .map(name => 'mcp__futureaide__' + name);
+const expectedManagedTools = callableNames().map(name => 'mcp__fac__' + name);
 const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixture = path.join(projectRoot, 'fixtures', 'claude-cli.mjs');
 const scratchRoot = path.join(projectRoot, 'clean', 'claude-cli-runner-tests',
   new Date().toISOString().replace(/[:.]/g, '-'));
 const SESSION = '11111111-2222-4333-8444-555555555555';
-const MCP_CONFIG = { mcpServers: { futureaide: { command: process.execPath, args: ['src/mcp-server.mjs'] } } };
+const MCP_CONFIG = { mcpServers: { fac: { command: process.execPath, args: ['src/mcp-server.mjs'] } } };
 const fixtureCli = { command: process.execPath, prefixArgs: [fixture] };
 
 let scratchCount = 0;
@@ -198,7 +197,7 @@ test('permissionSupportFromHelp reads the choices it actually prints', () => {
 
 test('claudeTurnArguments builds the print-mode argv and widens nothing', () => {
   const args = claudeTurnArguments({ sessionId: SESSION, systemPrompt: 'sys',
-    mcpFile: 'C:\\state\\mcp.json', allowedTools: allowedCallbackTools('futureaide') });
+    mcpFile: 'C:\\state\\mcp.json', allowedTools: allowedCallbackTools('fac') });
   assert.deepEqual(args.slice(0, 9), ['-p', '--output-format', 'stream-json', '--verbose',
     '--permission-mode', 'auto', '--permission-prompts', 'none', '--session-id']);
   assert.equal(args[9], SESSION);
@@ -220,21 +219,20 @@ test('claudeTurnArguments resumes the same id and passes an explicit model and e
 });
 
 test('an MCP config must declare exactly one server, and only its callbacks are allowed', () => {
-  assert.equal(mcpServerFromConfig(MCP_CONFIG), 'futureaide');
+  assert.equal(mcpServerFromConfig(MCP_CONFIG), 'fac');
   assert.throws(() => mcpServerFromConfig({ mcpServers: {} }), error => error.code === 'invalid-mcp-config');
   assert.throws(() => mcpServerFromConfig({ mcpServers: { a: {}, b: {} } }), error => error.code === 'invalid-mcp-config');
   assert.throws(() => mcpServerFromConfig({}), error => error.code === 'invalid-mcp-config');
-  assert.deepEqual(allowedCallbackTools('futureaide'), expectedManagedTools);
+  assert.deepEqual(allowedCallbackTools('fac'), expectedManagedTools);
 });
 
 test('the system prompt names both parent callbacks and the final report flag', () => {
-  const prompt = claudeSystemPrompt({ serverName: 'futureaide', name: 'Terra' });
-  assert.match(prompt, /mcp__futureaide__ask_parent/);
-  assert.match(prompt, /mcp__futureaide__report_parent\(message, final=true\)/);
+  const prompt = claudeSystemPrompt({ serverName: 'fac', name: 'Terra' });
+  assert.match(prompt, /mcp__fac__FAC_ask/);
+  assert.match(prompt, /mcp__fac__FAC_report\(\{ message, final: true \}\)/);
   assert.match(prompt, /Terra/);
-  assert.match(prompt, /插件故障或使用问题用 mcp__futureaide__feedback 记录，该工具不会通知上级/);
-  assert.match(prompt, /普通回复不会送达上级/);
-  assert.doesNotMatch(prompt, /subagent|working directory|子代理|工作目录|工作区|工作树/i);
+  assert.match(prompt, /^受管子代理（Terra）。/);
+  assert.doesNotMatch(prompt, /working directory|工作目录|工作区|工作树/i);
 });
 
 // ---------------------------------------------------------------------------
@@ -378,7 +376,7 @@ test('a full turn streams to ended with the real model and a connected MCP serve
   assert.equal(turn.sessionStarted, true);
   assert.equal(turn.cliSessionId, SESSION);
   assert.equal(turn.permissionMode, 'auto');
-  assert.equal(turn.mcp.servers[0].name, 'futureaide');
+  assert.equal(turn.mcp.servers[0].name, 'fac');
   assert.deepEqual(turn.warnings, []);
   assert.deepEqual(turn.messages.map(message => message.role), ['user', 'assistant', 'assistant', 'tool', 'assistant']);
   assert.equal(turn.messages[0].text, 'Do the task.');
@@ -491,13 +489,13 @@ test('the CLI receives exactly the documented argv, prompt and MCP config', { ti
   assert.equal(receipt.permissionMode, 'auto');
   assert.equal(receipt.permissionPrompts, 'none');
   assert.deepEqual(receipt.allowedTools.split(','), expectedManagedTools);
-  assert.deepEqual(receipt.mcpServerNames, ['futureaide']);
+  assert.deepEqual(receipt.mcpServerNames, ['fac']);
   assert.equal(receipt.prompt, 'Do the task.');
   assert.equal(receipt.model, 'claude-fixture-default', 'no --model was passed, so the CLI default is reported');
   assert.equal(receipt.effort, null);
   assert.ok(receipt.mcpFile.endsWith(CLAUDE_TURN_FILES.mcp));
-  assert.match(receipt.systemPrompt, /ask_parent/);
-  assert.match(receipt.systemPrompt, /report_parent/);
+  assert.match(receipt.systemPrompt, /FAC_ask/);
+  assert.match(receipt.systemPrompt, /FAC_report/);
   for (const forbidden of ['--bare', '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions']) {
     assert.equal(receipt.argv.includes(forbidden), false, forbidden);
   }

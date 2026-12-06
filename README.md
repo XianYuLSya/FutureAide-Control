@@ -11,19 +11,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ```js
-fac_run({ name: "parser", message: "Fix the parser and run its tests.", worktree: true })
+FAC_run({ name: "parser", message: "Fix the parser and run its tests.", worktree: true })
 ```
 
-Give each helper a name and reuse it to continue work. For parallel helpers, assign distinct names such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `fac_team({ action: "stop", name })` to stop a member.
+Give each helper a name and reuse it to continue work. For parallel helpers, assign distinct names such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member.
 
-Run the receipt’s `wakeCmd` in the background to collect final reports, questions, and failures. The installer writes `.cmd` and extensionless launchers for `fac` and `fac-wait` under `~/.local/bin` for Windows shells and Git Bash. Add that directory to your shell’s PATH. Existing scripts can keep using `futureaide` and `futureaide-wait` with the same arguments, output, and exit codes. For an MCP wait of up to 45 seconds, call `fac_wait({})` once. If it returns with work still pending, use the receipt’s `wakeCmd`.
+Run the receipt’s `wakeCmd` in the background to collect final reports, questions, and failures. The installer writes `.cmd` and extensionless launchers for `fac` and `fac-wait` under `~/.local/bin` for Windows shells and Git Bash. Add that directory to your shell’s PATH. Existing scripts can keep using `futureaide` and `futureaide-wait` with the same arguments, output, and exit codes.
 
-Answer a helper’s question with `fac_answer({ name, message })`. Managed helpers use `ask_parent` for decisions, `report_parent({ message, final: false })` for progress updates to their parent, and `report_parent({ message, final: true })` to finish. Use `fac_inspect` to read a helper’s progress reports.
+Answer a helper’s question with `FAC_answer({ name, message })`. Managed helpers use `FAC_ask` for decisions, `FAC_report({ message, final: false })` for progress updates to their parent, and `FAC_report({ message, final: true })` to finish. Use `FAC_team({ action: "inspect", name })` to read a helper’s progress reports.
 
 After review, merge an isolated worktree.
 
 ```js
-fac_team({ action: "merge", name: "parser" })
+FAC_team({ action: "merge", name: "parser" })
 ```
 
 Use the original dispatch `taskKey` to select the reviewed round if that member has several eligible worktrees. Check the receipt for applied files and any retained tree or recovery path.
@@ -61,16 +61,13 @@ A finished worker's bound v1 request can schedule up to five fresh native sessio
 
 | Tool | Use |
 | --- | --- |
-| `fac_run` | Dispatch or continue work by name, or submit 1–20 named tasks. |
-| `fac_wait` | Receive questions, final reports, and failures. |
-| `fac_answer` | Reply to a member’s question. |
-| `fac_list` | See the team, one member, or the teams visible to the owner. |
-| `fac_board` | Read recent messages or post with an authorized `@mention`. |
-| `fac_team` | Stop, merge, or manage members in your team. |
-| `fac_status` | Check readiness, active backends, and capacity. |
-| `fac_inspect` | Get a summary, messages, changes, or an exact report page. |
+| `FAC_run` | Dispatch or continue work by name, or submit 1–20 named tasks. |
+| `FAC_answer` | Reply to a member’s question. |
+| `FAC_team` | Query (`list`, `status`, `inspect`) and manage (`stop`, `kick`, `merge`, `reparent`, `resume`, `adopt`, `priority`) team members. |
+| `FAC_ask` | (Managed helpers) Ask the direct parent when blocked. |
+| `FAC_report` | (Managed helpers) Send progress (`final: false`) or final result (`final: true`) to the parent. |
 
-Managed helpers can use ordinary board mentions for descendants and active siblings with the same parent. Urgent board mentions target descendants.
+Legacy tool names (`fac_*`, `ask_parent`, `report_parent`, `feedback`, and `futureaide_*`) remain silently callable for backward compatibility.
 
 See the [reference](REFERENCE.md) for configuration, arguments, and compatibility. Release history is in the [change log](CHANGELOG.md).
 

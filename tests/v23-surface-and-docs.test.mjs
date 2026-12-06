@@ -69,15 +69,14 @@ test('MCP v2.7 advertises unlimited named dispatch and preserves hidden proxy an
   assert.equal(mcp.client.getServerVersion().version, '3.0.0');
 
   const { tools } = await mcp.client.listTools();
-  assert.deepEqual(tools.map(tool => tool.name).sort(),
-    ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'].map(name => 'fac_' + name));
-  const run = tools.find(tool => tool.name === 'fac_run').inputSchema;
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['FAC_answer', 'FAC_run', 'FAC_team']);
+  const run = tools.find(tool => tool.name === 'FAC_run').inputSchema;
   assert.ok(run.properties.name && run.properties.message);
   for (const field of ['role', 'role_tier', 'timeout', 'timeout_minutes', 'proxy', 'detail']) {
     assert.ok(!Object.hasOwn(run.properties, field), field + ' is hidden from discovery');
     assert.ok(!Object.hasOwn(run.properties.tasks.items.properties, field), field + ' is hidden from batch discovery');
   }
-  const team = tools.find(tool => tool.name === 'fac_team').inputSchema;
+  const team = tools.find(tool => tool.name === 'FAC_team').inputSchema;
   assert.ok(team.properties.name);
   for (const field of ['target', 'task_key', 'taskKey', 'detail', 'timeout', 'timeout_minutes']) {
     assert.ok(!Object.hasOwn(team.properties, field), field + ' is hidden from discovery');
@@ -229,9 +228,9 @@ test('release metadata is aligned at 3.0.0 and public files respect standalone o
     'Git',
     'worktree',
     'wakeCmd',
-    'fac_board',
-    'fac_team',
-    'fac_status',
+    'FAC_run',
+    'FAC_answer',
+    'FAC_team',
     'merge',
     'Git Bash',
   ]) {
@@ -241,10 +240,12 @@ test('release metadata is aligned at 3.0.0 and public files respect standalone o
   assert.equal(changelog.match(/^## (\S+)/m)?.[1], pkg.version);
   assert.match(reference, /^# FutureAide Control 参考$/m);
   assert.match(reference, /codex-cli.*claude-cli.*agy-cli/);
-  assert.match(reference, /旧字段 `timeout` 或 `timeout_minutes`，这两个字段会被忽略/);
-  assert.match(reference, /merge.*原派发的 `taskKey`/);
+  assert.match(reference, /timeout.*timeout_minutes.*静默忽略/);
+  assert.match(reference, /merge.*`taskKey`/);
 
-  assert.match(skill, /每项任务都要显式指定 name 和非空 message/);
+  assert.match(skill, /^调度子代理。/m);
+  assert.match(skill, /FAC_run/);
+  assert.match(skill, /FAC_team/);
 
   // Standalone open-source hygiene: public docs & manifests must not leak external private canvas or workflow names
   const privateCanvasPattern = /\u0070\u0072\u006f\u006a\u0065\u0063\u0074-\u006d\u0061\u0070|\u81ea\u7531\u753b\u5e03|\u753b\u5e03\s*Team|\u0034\u0037\u0033\u0033\u0030|\u0077\u006f\u0072\u006b-\u0077\u006f\u0072\u006b\u0066\u006c\u006f\u0077|\u56e2\u961f\u914d\u7f6e\.md/i;

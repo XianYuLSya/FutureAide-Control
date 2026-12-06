@@ -204,7 +204,7 @@ test('MCP dispatch and views use the public fields and accept cached operation a
   t.after(() => mcp.close());
 
   const directory = (await mcp.client.listTools()).tools;
-  assert.equal(directory.length, 8);
+  assert.equal(directory.length, 3);
   assert.equal(directory.some(({ name }) => ['futureaide_create_agent', 'futureaide_cli_proxy'].includes(name)), false);
 
   const badCreate = await mcp.client.callTool({
@@ -380,8 +380,7 @@ test('FUTUREAIDE_MANAGED_CLI=1 requires a dispatch and exposes the same tools fo
         try {
           const { tools } = await mcp.client.listTools();
           const names = tools.map(item => item.name);
-          assert.deepEqual(names, ['ask_parent', 'report_parent', 'feedback', 'fac_run', 'fac_wait',
-            'fac_answer', 'fac_list', 'fac_board', 'fac_team', 'fac_status', 'fac_inspect']);
+          assert.deepEqual(names, ['FAC_ask', 'FAC_report', 'FAC_run', 'FAC_answer', 'FAC_team']);
           const denied = await mcp.client.callTool({ name: 'fac_team', arguments: { action: 'strays' } });
           assert.equal(JSON.parse(denied.content[0].text).error.code, 'permission-denied');
           const ran = await mcp.client.callTool({
@@ -462,12 +461,12 @@ test('antigravity-caller-bootstrap dynamically refreshes tools/list and falls ba
     antigravityCallerTokenFile: tokenFile,
     resolveCaller: async () => { throw Object.assign(new Error('not claude'), { code: 'caller-unresolved' }); },
     management: ({ server }) => {
-      server.registerTool('fac_status', { description: 'Status v1', inputSchema: {} }, async () => ({
+      server.registerTool('FAC_team', { description: '查管成员。', inputSchema: {} }, async () => ({
         content: [{ type: 'text', text: '{"ok":true}' }],
       }));
       if (exposeNewTools) {
-        server.registerTool('fac_board', { description: 'Post to team board', inputSchema: {} }, async () => ({
-          content: [{ type: 'text', text: '{"posted":true}' }],
+        server.registerTool('FAC_run', { description: '派子代理。', inputSchema: {} }, async () => ({
+          content: [{ type: 'text', text: '{"accepted":true}' }],
         }));
       }
     },
@@ -496,16 +495,16 @@ test('antigravity-caller-bootstrap dynamically refreshes tools/list and falls ba
 
   // 初始只有 1 个工具
   const firstList = await client.listTools();
-  assert.deepEqual(firstList.tools.map(x => x.name), ['fac_status']);
+  assert.deepEqual(firstList.tools.map(x => x.name), ['FAC_team']);
 
   // 远端升级暴露新工具后，无需重启 bridge，再次 listTools 动态拿到新 schema
   exposeNewTools = true;
   const secondList = await client.listTools();
-  assert.deepEqual(secondList.tools.map(x => x.name), ['fac_status', 'fac_board']);
+  assert.deepEqual(secondList.tools.map(x => x.name), ['FAC_run', 'FAC_team']);
 
   // 远端瞬时不可达时，回退上次成功缓存的 2 个工具而非空列表
   forceOffline = true;
   const fallbackList = await client.listTools();
-  assert.deepEqual(fallbackList.tools.map(x => x.name), ['fac_status', 'fac_board']);
+  assert.deepEqual(fallbackList.tools.map(x => x.name), ['FAC_run', 'FAC_team']);
 });
 

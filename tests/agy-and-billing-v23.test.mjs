@@ -356,7 +356,7 @@ const bridge = await startAntigravityCallerBridge({
 try {
   const tools = await bridge.fetchTools({}, {});
   const names = tools.map(item => item.name);
-  if (!names.includes('ask_parent') || !names.includes('report_parent')) {
+  if (!names.includes('FAC_ask') || !names.includes('FAC_report')) {
     throw new Error('Managed parent tools missing from antigravity-caller-bootstrap');
   }
   if (prompt.includes('MANUAL_OFFLINE_CALLBACK')) {
@@ -555,7 +555,7 @@ process.stdout.write(JSON.stringify({
   });
   try {
     const offlineTools = await offlineBridge.fetchTools({}, {});
-    assert.ok(offlineTools.some(item => item.name === 'report_parent'), 'The offline MCP bridge exposes the parent callback');
+    assert.ok(offlineTools.some(item => item.name === 'FAC_report'), 'The offline MCP bridge exposes the parent callback');
     const cbRes = await offlineBridge.callTool('report_parent', {
       message: 'Delivered via SQLite fallback while HTTP offline',
       final: true,
@@ -684,7 +684,7 @@ let srvArgs = [];
 if (mIdx >= 0 && args[mIdx + 1]) {
   try {
     const mcpCfg = JSON.parse(readFileSync(args[mIdx + 1], 'utf8'));
-    const srv = mcpCfg?.mcpServers?.futureaide;
+    const srv = mcpCfg?.mcpServers?.fac ?? mcpCfg?.mcpServers?.futureaide;
     if (srv?.env) cbEnv = { ...cbEnv, ...srv.env };
     if (Array.isArray(srv?.args)) srvArgs = srv.args;
   } catch {}
@@ -737,7 +737,7 @@ if (prompt.includes('HANG_FOREVER:')) {
     session_id: sid,
     model: 'claude-sonnet-4-6',
     permissionMode: 'auto',
-    mcp_servers: [{ name: 'futureaide', status: 'connected' }],
+    mcp_servers: [{ name: 'fac', status: 'connected' }],
   }) + '\\n');
   setInterval(() => {}, 1000);
   await new Promise(() => {});
@@ -748,7 +748,7 @@ if (prompt.includes('HANG_FOREVER:')) {
     session_id: sid,
     model: 'claude-sonnet-4-6',
     permissionMode: 'auto',
-    mcp_servers: [{ name: 'futureaide', status: 'connected' }],
+    mcp_servers: [{ name: 'fac', status: 'connected' }],
   }) + '\\n');
   await submitCliCallback({
     roster: cbEnv.FUTUREAIDE_ROSTER_PATH || srvArgs[2],

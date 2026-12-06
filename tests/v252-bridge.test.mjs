@@ -14,10 +14,10 @@ import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { ensureReportService, readReportStatus, reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
-import { FAC_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, legacyTeamSchema, publicTool } from '../src/tool-contract.mjs';
+import { FAC_SURFACE, LEGACY_SURFACE, MANAGED_TOOLS, PARENT_TOOLS, legacyTeamSchema, publicTool } from '../src/tool-contract.mjs';
 
-const localCallbacks = ['ask_parent', 'feedback', 'report_parent'];
-const managedDirectory = [...localCallbacks, ...PUBLIC_TOOLS].sort();
+const localCallbacks = [...PARENT_TOOLS];
+const managedDirectory = [...MANAGED_TOOLS].sort();
 const healthPath = new URL('healthz', reportUrl(0)).pathname;
 const health = (res, roster, surface = FAC_SURFACE) => {
   reply(res, { ok: true, roster, management: true, surface });
@@ -277,7 +277,7 @@ test('v2.5.2 H2 preserves the verified directory and prevents writes from replay
 
   await t.test('a narrower remote directory and changed role do not change the local directory', async sub => {
     const expected = await onlineDirectory(box.store, lead);
-    const team = expected.find(tool => tool.name === 'fac_team');
+    const team = expected.find(tool => tool.name === 'FAC_team');
     for (const remote of [[], [team, advertised('fac_status'), advertised('unrelated')]]) {
       box.prepare({ list: res => rpc(res, { tools: remote }) });
       const result = await bridge.listTools();

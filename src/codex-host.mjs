@@ -91,10 +91,13 @@ export async function probeCodexReportRegistration({ workspace, configPath, serv
       const catalog = await client.listTools();
       const tools = catalog.tools.filter(tool => (!registration.enabled_tools || registration.enabled_tools.includes(tool.name))
         && !registration.disabled_tools?.includes(tool.name));
-      if (!['ask_parent', 'report_parent'].every(name => tools.some(tool => tool.name === name
-        && tool.inputSchema?.properties?.message?.type === 'string'))
-        || tools.find(tool => tool.name === 'report_parent')?.inputSchema?.properties?.final?.type !== 'boolean') {
-        throw fail('codex-report-tools-missing', 'The configured MCP server must expose the actual ask_parent and report_parent schemas.');
+      const askTool = tools.find(tool => ['FAC_ask', 'ask_parent'].includes(tool.name));
+      const reportTool = tools.find(tool => ['FAC_report', 'report_parent'].includes(tool.name));
+      if (!askTool || !reportTool
+        || askTool.inputSchema?.properties?.message?.type !== 'string'
+        || reportTool.inputSchema?.properties?.message?.type !== 'string'
+        || reportTool.inputSchema?.properties?.final?.type !== 'boolean') {
+        throw fail('codex-report-tools-missing', 'The configured MCP server must expose the actual FAC_ask and FAC_report schemas.');
       }
       return { ready: true, registered: true, configured: true, sessionVerified: false,
         tools: tools.map(tool => tool.name), source: registration.source, serverName: registration.serverName,

@@ -34,9 +34,10 @@ const sessionId = '853adcf6-0864-4cad-a235-54fbd71341b1';
 const conversationId = 'v25-offline-owner';
 const targets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const operations = ['run', 'wait', 'answer', 'list', 'board', 'team', 'status', 'inspect'];
-const publicNames = operations.map(name => 'fac_' + name);
+const publicNames = ['FAC_run', 'FAC_answer', 'FAC_team'];
 const v25Names = operations.map(name => 'futureaide_' + name);
 const callbacks = ['ask_parent', 'report_parent', 'feedback'];
+const currentCallbacks = ['FAC_ask', 'FAC_report'];
 const frozenBase = [...callbacks, 'futureaide_board_post', 'futureaide_board_read'];
 const frozenReview = [...frozenBase, ...['run_agent', 'answer_agent', 'list_agents', 'wait_agents', 'read_report', 'cancel_agent'].map(name => 'futureaide_' + name)];
 const frozenLead = [...frozenBase, ...['run_agent', 'create_agent', 'send_agent', 'answer_agent', 'list_agents', 'wait_agents',
@@ -44,7 +45,7 @@ const frozenLead = [...frozenBase, ...['run_agent', 'create_agent', 'send_agent'
 const frozenOwner = ['feedback', 'status', 'cli_proxy', 'run_agent', 'create_agent', 'send_agent', 'answer_agent',
   'list_agents', 'wait_agents', 'board_post', 'board_read', 'team', 'read_report', 'agent_changes', 'inspect_agent',
   'cancel_agent', 'delete_agent'].map(name => 'futureaide_' + name);
-const managedNames = [...callbacks, ...publicNames];
+const managedNames = [...currentCallbacks, ...publicNames];
 
 const isolatedEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
   !/^(?:FUTUREAIDE_|DSH_|WORK_WORKFLOW_|ANTIGRAVITY_|AGY_|CLAUDE_|CODEX_|GIT_|OPENAI_|ANTHROPIC_|GOOGLE_|GEMINI_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_OPTIONS)/i.test(name)));
@@ -280,7 +281,7 @@ test('T01 installed stdio and verified desktop transports expose eight strict to
   const older = await frozenPackage();
   box.store.saveOwner({ ownerId: ownerIdFor(sessionId), source: 'codex-desktop', threadId: sessionId, workspace: box.workspace });
   const manifest = JSON.parse(await readFile(path.join(root, '.mcp.json'), 'utf8'));
-  const { client } = await stdio(box, 'mcp-server', { entry: manifest.mcpServers.futureaide });
+  const { client } = await stdio(box, 'mcp-server', { entry: manifest.mcpServers.fac });
   assert.deepEqual(await list(client), publicNames);
   const legacy = await client.callTool({ name: 'futureaide_board_read', arguments: {}, _meta: { threadId: sessionId } });
   assert.equal(unwrap(legacy).latestSeq, 0);
@@ -313,7 +314,7 @@ test('T01 installed stdio and verified desktop transports expose eight strict to
   // Keep the managed stdio child from spawning a detached monitor for this fixture.
   assert.equal(box.store.claimLease(MONITOR_LEASE, 'monitor-00000000-0000-4000-8000-000000000001', 60_000), true);
   const privateStdio = await stdio(box, 'mcp-server', { env: { FUTUREAIDE_CODEX_REPORT_SURFACE: 'managed' } });
-  assert.deepEqual(await list(privateStdio.client), [...publicNames, ...callbacks]);
+  assert.deepEqual(await list(privateStdio.client), [...publicNames, ...currentCallbacks]);
   const report = (threadId, message) => privateStdio.client.callTool({
     name: 'report_parent', arguments: { message }, _meta: { threadId },
   }).then(unwrap);
@@ -967,7 +968,7 @@ test('A07 a replacement loopback listener uses the same scoped bearer tokens and
     const response = await rpc(box, replacement, 'tools/list', {}, { record, surface: record ? 'v2.5' : 'fac-v3',
       headers: { authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200);
-    assert.ok((await response.json()).result.tools.some(tool => tool.name === (record ? 'futureaide_run' : 'fac_run')));
+    assert.ok((await response.json()).result.tools.some(tool => tool.name === (record ? 'futureaide_run' : 'FAC_run')));
   }
   const bytes = await Promise.all([readFile(box.desktop), readFile(box.managed)]);
   await assert.rejects(startHttpService({ ...options, rosterId: 'foreign-roster' }), { code: 'handover-caller-tokens-unverified' });

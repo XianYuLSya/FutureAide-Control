@@ -220,8 +220,8 @@ test('the first message puts the boss task first, the reminder next and the mark
   await f.adapter.deliver({ requestId: 'r1', message: 'boss task text' });
   const message = f.inputs[0].message;
   assert.ok(message.startsWith('boss task text'), 'the original task is the first line');
-  assert.ok(message.indexOf('ask_parent') > message.indexOf('boss task text'));
-  assert.ok(message.indexOf('report_parent(message, final=true)') > message.indexOf('ask_parent'));
+  assert.ok(message.indexOf('FAC_ask') > message.indexOf('boss task text'));
+  assert.ok(message.indexOf('FAC_report(message, final=true)') > message.indexOf('FAC_ask'));
   assert.match(message, /\[FutureAide dispatch .*\]$/m, 'the dispatch marker is the final line');
   const marker = message.match(/\[FutureAide dispatch .*\]$/m)[0];
   const projected = projectCodexTurns(emptyProjection(), [{ id: 'turn-1', status: 'inProgress', items: [

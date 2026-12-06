@@ -24,7 +24,7 @@ import { reportUrl } from '../src/report-endpoint.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { ensureSharedMonitor, MONITOR_LEASE } from '../src/shared-monitor.mjs';
 
-const advertised = { name: 'fac_status', inputSchema: { type: 'object', properties: {} }, description: 'Fixture status' };
+const advertised = { name: 'FAC_team', inputSchema: { type: 'object', properties: {} }, description: '查管成员。' };
 const healthPath = new URL('healthz', reportUrl(0)).pathname;
 
 async function fixture(t, { start = startAntigravityCallerBridge, coldStart = true, waitMs,
@@ -200,7 +200,7 @@ test('D1-01 managed Antigravity connects over stdio before config or discovery a
     t.diagnostic(JSON.stringify({ loadsBeforeFirstList: loads, diagnosticsBeforeFirstList: diagnostics, toolsBeforeFirstList: bridge.tools }));
     assert.deepEqual({ loads, diagnostics, tools: bridge.tools }, { loads: 0, diagnostics: 0, tools: 0 });
     const allowed = await client.listTools();
-    assert.ok(allowed.tools.some(tool => tool.name === 'report_parent'));
+    assert.ok(allowed.tools.some(tool => tool.name === 'FAC_report'));
     assert.equal(loads, 1);
     const stale = { ...record, task: { ...record.task, dispatches: [{ requestId: 'replacement-request' }] } };
     assert.equal(store.db.prepare('UPDATE agents SET body=? WHERE id=?').run(JSON.stringify(stale), binding.agentId).changes, 1);

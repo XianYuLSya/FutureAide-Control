@@ -31,7 +31,7 @@ test('the reminder body carries only the assistant name, the short session id, a
   assert.match(body, /ab12cd34/);
   assert.equal(body.includes('1111-4111'), false, 'the session is named by its short id only');
   assert.equal(body.includes('\n\n'), false, 'the summary is folded to one bounded block');
-  assert.match(body, /fac_inspect\(view="messages"\)/);
+  assert.match(body, /FAC_team\(\{ action: "inspect", name, view: "messages" \}\)/);
   assert.doesNotMatch(body, /futureaide_inspect_agent/);
   assert.ok(body.length <= REMINDER_BODY_LIMIT, `a balloon holds 255: ${body.length}`);
   assert.equal(body.includes('x'.repeat(300)), false, 'the summary is bounded');
@@ -40,8 +40,8 @@ test('the reminder body carries only the assistant name, the short session id, a
   const longest = absentClaudeReportReminder({ name: '名'.repeat(100), sessionId: 'f'.repeat(80),
     summary: '报'.repeat(5000) });
   assert.ok(longest.body.length <= REMINDER_BODY_LIMIT, `a long report still fits: ${longest.body.length}`);
-  assert.equal(longest.body.endsWith('打开原会话读全文。'), true, 'the way to the full text is never clipped away');
-  assert.match(longest.body, /fac_inspect\(view="messages"\)/);
+  assert.equal(longest.body.endsWith('读全文。'), true, 'the way to the full text is never clipped away');
+  assert.match(longest.body, /FAC_team\(\{ action: "inspect", name, view: "messages" \}\)/);
   assert.equal(absentClaudeReportReminder().body.includes('助手'), true, 'a missing name still yields a body');
 });
 

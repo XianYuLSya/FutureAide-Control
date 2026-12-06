@@ -20,12 +20,38 @@ export const isWakeConversationId = value => typeof value === 'string'
 const symbol = name => 'futureaide_' + name;
 const operations = ['run', 'wait', 'answer', 'list', 'board', 'team', 'status', 'inspect'];
 export const V25_TOOLS = Object.freeze(operations.map(symbol));
-export const PUBLIC_TOOLS = Object.freeze(operations.map(operation => 'fac_' + operation));
-const canonicalNames = new Map(PUBLIC_TOOLS.map((name, index) => [name, V25_TOOLS[index]]));
-const publicNames = new Map(V25_TOOLS.map((name, index) => [name, PUBLIC_TOOLS[index]]));
+export const LEGACY_FAC_TOOLS = Object.freeze(operations.map(operation => 'fac_' + operation));
+export const LEGACY_PARENT_TOOLS = Object.freeze(['ask_parent', 'report_parent', 'feedback']);
+export const PUBLIC_TOOLS = Object.freeze(['FAC_run', 'FAC_answer', 'FAC_team']);
+export const PARENT_TOOLS = Object.freeze(['FAC_ask', 'FAC_report']);
+export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...PUBLIC_TOOLS]);
+const canonicalNames = new Map([
+  ...LEGACY_FAC_TOOLS.map((name, index) => [name, V25_TOOLS[index]]),
+  ['FAC_run', symbol('run')],
+  ['FAC_answer', symbol('answer')],
+  ['FAC_team', symbol('team')],
+  ['FAC_ask', 'ask_parent'],
+  ['FAC_report', 'report_parent'],
+]);
+const publicNames = new Map([
+  [symbol('run'), 'FAC_run'],
+  [symbol('answer'), 'FAC_answer'],
+  [symbol('team'), 'FAC_team'],
+  ['ask_parent', 'FAC_ask'],
+  ['report_parent', 'FAC_report'],
+]);
+const v3LegacyPublicNames = new Map(V25_TOOLS.map((name, index) => [name, LEGACY_FAC_TOOLS[index]]));
 export const canonicalToolName = name => canonicalNames.get(name) ?? name;
-export const publicToolName = name => publicNames.get(name) ?? name;
-export const isPublicTool = name => publicNames.has(canonicalToolName(name));
+export const publicToolName = name => publicNames.get(canonicalToolName(name)) ?? name;
+export const isPublicTool = name => V25_TOOLS.includes(canonicalToolName(name));
+export const isParentCallbackTool = name => LEGACY_PARENT_TOOLS.includes(canonicalToolName(name));
+export const TEAM_READ_ACTIONS = Object.freeze(['list', 'status', 'inspect']);
+const INSPECT_SIGNAL_FIELDS = ['view', 'max_messages', 'task', 'offset', 'limit', 'node', 'submission_ref'];
+export function resolveTeamAction(args = {}) {
+  if (args?.action !== undefined) return args.action;
+  if (args && INSPECT_SIGNAL_FIELDS.some(key => args[key] !== undefined)) return 'inspect';
+  return 'list';
+}
 const aliases = {
   run: ['run_agent', 'create_agent', 'send_agent'],
   wait: ['wait_agents'],
@@ -45,25 +71,15 @@ export const RETIRED_TOOLS = Object.freeze(['register_peer', 'list_peers', 'inbo
   'wait_agent', 'connect', 'sessions', 'read', 'watch', 'send', 'cancel', 'models', 'create_session',
   'attach_session', 'select_model', 'capabilities', 'notify_codex', 'profiles', 'profile_create'].map(symbol));
 
-export const PARENT_TOOLS = Object.freeze(['ask_parent', 'report_parent', 'feedback']);
-export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...PUBLIC_TOOLS]);
+export const SERVER_INSTRUCTIONS = `调度子代理。全部工具前缀 FAC_，直接调用无需读 schema。
+派发：FAC_run({ name, message }) 或 { tasks }；同 name 续用，并行换 name。
+等待：派发后关超时，后台跑一次回执里的 wakeCmd（多批覆盖全在途）。
+查管：FAC_team 默认 list，传 action 切 status/inspect/stop/kick/merge/resume/reparent/adopt/priority；答问用 FAC_answer。
+子代理：遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。`;
 
-export const SERVER_INSTRUCTIONS = `直接调用工具，无需读取单个工具的 JSON schema。
-派发后关闭宿主超时，在后台运行返回的 wakeCmd 一次。
-fac_run({ name, message, ...options } | { tasks: [{ name, message, ...options }], ...options }) 每项任务都要显式指定 name 和非空 message。沿用同一 name 可保留绑定，并行任务使用不同的 name。可选项有 target?、model?、effort?、lifetime?、priority?、worktree?、workdir? 和 baseSha?（需启用工作树）。受管 CLI 还可指定 mode（queue、urgent 或 steer）。
-fac_wait({ name?: string | string[], after?, barrier?: "any" | "all", timeout_seconds? }) timeout_seconds 取 0 至 45。继续等待时将 nextCursor 传给 after。
-fac_answer({ name, message, question_id? }) 省略 question_id 时，回答最早待答的问题。
-fac_list({ name?, state? })
-fac_board({ limit?, after_seq? } | { message, mentions?, urgent? })
-fac_team({ action: "kick", name: string | string[], keep_children?, discard_worktree? } | { name, ...actionArgs }) 其余 actionArgs 可取 { action: "stop" | "merge" }、{ action: "reparent", parent }、{ action: "resume", message?, model?, effort? }、{ action: "adopt", parent?, message? } 或 { action: "priority", priority, subtree? }。
-fac_status({})
-fac_inspect({ name, view?, max_messages?, task?, offset?, limit? }) view 可取 summary、messages (max_messages?)、changes (task?) 或 report (task?, offset?, limit?)。
-ask_parent({ message }) 遇阻需要上级决定时提问。
-report_parent({ message, final?: boolean }) 完成任务时调用 report_parent({ message, final: true })。汇报进度时省略 final 或传 false。`;
+export const MANAGED_CALLBACK_INSTRUCTIONS = '子代理回传。遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。';
 
-export const MANAGED_CALLBACK_INSTRUCTIONS = '遇阻需要上级决定时调用 ask_parent。完成任务时调用 report_parent，并设 final: true。';
-
-export const V25_SERVER_INSTRUCTIONS = SERVER_INSTRUCTIONS.replace(/\bfac_\w+/g, canonicalToolName);
+export const V25_SERVER_INSTRUCTIONS = SERVER_INSTRUCTIONS.replace(/\bFAC_\w+/g, canonicalToolName);
 
 export const detail = z.boolean().optional();
 export const name = z.string().min(1).max(80);
@@ -102,19 +118,19 @@ const legacyRunShape = {
   ...runItem.shape, message: text().optional(), tasks: z.array(runItem).min(1).max(20).optional(), detail,
 };
 export const legacyRunSchema = z.strictObject(legacyRunShape);
-const selector = memberPath.describe('成员名或完整团队路径，1 至 160 字符。');
-const dispatchName = selector.describe('成员名或完整团队路径，1 至 160 字符。单项任务和每个批量条目均须与 message 一同提供。');
-const dispatchMessage = text().describe('非空白任务，1 至 100000 字符。单项任务与 name 一同提供，批量任务填入 tasks 的各条目。');
+const selector = memberPath.describe('成员名或路径，1-160字。');
+const dispatchName = selector.describe('成员名或路径，1-160字；单项必填。');
+const dispatchMessage = text().describe('非空任务，1-100000字；单项必填。');
 const dispatchFields = {
-  target: currentTarget.describe('CLI 后端。省略时使用预设或现有绑定。'),
-  model: model.describe('所选 CLI 的模型 ID。'),
-  effort: effort.describe('所选模型支持的推理强度。'),
-  lifetime: lifetime.optional().describe('一次性用 once，常驻用 persistent。'),
-  mode: mode.describe('按序投递用 queue。后端支持立即投递时可用 urgent 或 steer。'),
-  priority: priority.describe('优先级从高到低为 high、normal、low。'),
-  worktree: worktree.describe('传 true 使用独立的 Git 工作树。'),
-  workdir: workdir.describe('调用方工作区内的目录。'),
-  baseSha: baseSha.describe('40 位或 64 位的 Git 提交 SHA。须启用工作树，可由预设启用。'),
+  target: currentTarget.describe('后端：codex-cli/claude-cli/agy-cli，省用预设。'),
+  model: model.describe('模型 ID。'),
+  effort: effort.describe('推理强度。'),
+  lifetime: lifetime.optional().describe('once 或 persistent。'),
+  mode: mode.describe('续派模式：queue/urgent/steer。'),
+  priority: priority.describe('优先级：high/normal/low。'),
+  worktree: worktree.describe('true 用独立工作树。'),
+  workdir: workdir.describe('工作区内目录。'),
+  baseSha: baseSha.describe('40/64位提交 SHA，需开 worktree。'),
 };
 
 function dispatchSchema(fields, taskName, extraFields = {}) {
@@ -122,7 +138,7 @@ function dispatchSchema(fields, taskName, extraFields = {}) {
   return z.strictObject({
     name: dispatchName.optional(), message: dispatchMessage.optional(), ...fields, ...extraFields,
     tasks: z.array(item).min(1).max(20).optional().describe(
-      '包含 1 至 20 项任务，省略顶层 name 和 message。各项继承顶层选项，可单独覆盖。',
+      '1-20项批量任务，每项含 name/message；填此项时省顶层 name/message。',
     ),
   }).superRefine((args, ctx) => {
     if (args.tasks) checkFields(args, ctx, ['tasks', ...Object.keys(fields), ...Object.keys(extraFields)]);
@@ -160,8 +176,8 @@ export const createSchema = z.strictObject({ ...runOptions, name: name.optional(
 export const sendSchema = z.strictObject({ name: memberPath, message: text(), model, effort, mode, detail });
 const answerFields = {
   name: selector,
-  message: text().describe('非空白答复，1 至 100000 字符。'),
-  question_id: taskKey.optional().describe('问题引用，省略时指向最早待答的问题。'),
+  message: text().describe('非空答复，1-100000字。'),
+  question_id: taskKey.optional().describe('问题 ID，省答最早一条。'),
 };
 export const publicAnswerSchema = z.strictObject(answerFields);
 export const answerSchema = z.strictObject({
@@ -343,12 +359,34 @@ export const currentInspectSchema = z.strictObject({ ...inspectSchema.shape, ...
 export const currentTeamSchema = z.strictObject({
   ...teamSchema.shape, ...memberSelectors, name: teamName.optional(), taskKey: teamSchema.shape.taskKey,
   priority, subtree: z.boolean().optional(),
-  action: z.enum([...teamSchema.shape.action.options, 'priority']),
+  scope: listSchema.shape.scope,
+  state: listSchema.shape.state,
+  view: inspectSchema.shape.view,
+  node: inspectSchema.shape.node,
+  max_messages: inspectSchema.shape.max_messages,
+  task: inspectSchema.shape.task,
+  offset: reportSchema.shape.offset,
+  limit: reportSchema.shape.limit,
+  submission_ref: reportSchema.shape.submission_ref.optional(),
+  action: z.enum([...teamSchema.shape.action.options, 'priority', ...TEAM_READ_ACTIONS]).optional(),
 }).superRefine((args, ctx) => {
-  const { action } = args;
+  const action = resolveTeamAction(args);
   if (Array.isArray(args.name)) {
     if (action !== 'kick') return issue(ctx, 'Only kick accepts a member name array.', ['name']);
     return checkFields(args, ctx, ['action', 'name', 'keep_children', 'discard_worktree', 'detail']);
+  }
+  if (action === 'status') {
+    return checkFields(args, ctx, ['action', 'detail']);
+  }
+  if (action === 'list') {
+    return checkFields(args, ctx, ['action', 'detail', 'scope', 'state', ...selectorFields]);
+  }
+  if (action === 'inspect') {
+    const view = args.view ?? 'summary';
+    if (!hasMemberSelector(args)) issue(ctx, 'Select a member by name, target, or task key.');
+    const fields = view === 'report' ? [...Object.keys(reportSchema.shape), 'task']
+      : view === 'changes' ? ['task'] : ['node', 'max_messages'];
+    return checkFields(args, ctx, ['action', 'view', 'detail', ...selectorFields, ...fields]);
   }
   if (action === 'priority') {
     if (!hasMemberSelector(args)) issue(ctx, 'Select a member by name, target, or task key.');
@@ -389,6 +427,7 @@ export const isBoardRead = (name, args) => name === symbol('board_read') || (can
 export function readOnlyCall(name, args = {}) {
   name = canonicalToolName(name);
   if (name === symbol('status')) return statusSchema.safeParse(args).success;
+  if (name === symbol('team')) return TEAM_READ_ACTIONS.includes(resolveTeamAction(args));
   if (name === symbol('cli_proxy')) return (args.action ?? 'status') === 'status' && proxySchema.safeParse(args).success;
   return isWaitTool(name) || isBoardRead(name, args) || [
     'list', 'inspect', 'list_agents', 'agent_changes', 'inspect_agent', 'read_report',
@@ -446,7 +485,8 @@ export function normalizeForwardedAliases(name, args) {
     return { ...input, ...(member !== undefined ? { name: member } : {}),
       ...(question_id !== undefined ? { question_id } : {}) };
   }
-  if (name === symbol('list') || name === symbol('list_agents')) {
+  if (name === symbol('list') || name === symbol('list_agents')
+      || (name === symbol('team') && resolveTeamAction(args) === 'list')) {
     const { agent, name: member = agent, ...input } = args;
     return member === undefined ? input : { ...input, name: member };
   }
@@ -470,46 +510,68 @@ export function publicTool(name, description, schema, { readOnly = false, destru
   };
 }
 
+const publicTeamSchema = z.strictObject({
+  action: z.enum([...TEAM_READ_ACTIONS, 'stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']).optional()
+    .describe('list/status/inspect/stop/kick/merge/reparent/resume/adopt/priority；省时传 view/task/max_messages/offset/limit 为 inspect，否则 list。'),
+  name: teamName.optional().describe('成员名或路径；kick 可传数组，adopt 可传 auto。'),
+  state: listSchema.shape.state.describe('list 过滤状态。'),
+  view: inspectSchema.shape.view.describe('inspect 视图：summary/messages/changes/report，默认 summary。'),
+  max_messages: inspectSchema.shape.max_messages.describe('messages 每节点条数，1-100。'),
+  task: inspectSchema.shape.task.describe('changes/report 轮次，0=最新。'),
+  offset: reportSchema.shape.offset.describe('report 起始偏移（UTF-16）。'),
+  limit: reportSchema.shape.limit.describe('report 读取长度，1-20000。'),
+  parent: teamShape.parent.describe('reparent/adopt 新上级名，null=根。'),
+  keep_children: teamShape.keep_children.describe('kick 传 true 保留下级。'),
+  discard_worktree: teamShape.discard_worktree.describe('kick 传 true 删工作树。'),
+  message: teamShape.message.describe('resume/adopt 附带任务，1-20000字。'),
+  model: model.describe('resume 改模型 ID。'),
+  effort: effort.describe('resume 改推理强度。'),
+  priority: priority.describe('priority 目标值：high/normal/low。'),
+  subtree: z.boolean().optional().describe('priority 传 true 含下级。'),
+});
+
+const v25TeamBaseSchema = z.strictObject({
+  action: z.enum(['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']).describe('stop/kick/merge/reparent/resume/adopt/priority。'),
+  name: teamName.describe('成员名或路径；kick 可传数组，adopt 可传 auto。'),
+  parent: teamShape.parent.describe('reparent/adopt 新上级名，null=根。'),
+  keep_children: teamShape.keep_children.describe('kick 传 true 保留下级。'),
+  discard_worktree: teamShape.discard_worktree.describe('kick 传 true 删工作树。'),
+  message: teamShape.message.describe('resume/adopt 附带任务，1-20000字。'),
+  model: model.describe('resume 改模型 ID。'),
+  effort: effort.describe('resume 改推理强度。'),
+  priority: priority.describe('priority 目标值：high/normal/low。'),
+  subtree: z.boolean().optional().describe('priority 传 true 含下级。'),
+});
+
 const publicSchemas = {
-  run: ['向子代理派发任务。', publicRunSchema],
-  wait: ['等待子代理提问、汇报或结束任务。', z.strictObject({
-    name: waitName.describe('一个成员名或路径，或由 1 至 50 个不重复的名称或路径组成的数组。'),
-    after: waitShape.after.describe('上一次等待返回的游标。'),
-    barrier: waitShape.barrier.describe('可用 any 或 all，默认 all。'),
-    timeout_seconds: waitShape.timeout_seconds.describe(`0 至 ${MCP_WAIT_SECONDS} 秒，默认 ${MCP_WAIT_SECONDS} 秒。`),
+  run: ['派子代理。', publicRunSchema],
+  wait: ['等子代理。', z.strictObject({
+    name: waitName.describe('成员名或路径，或1-50个不重复数组。'),
+    after: waitShape.after.describe('上次返回游标。'),
+    barrier: waitShape.barrier.describe('any 或 all，默认 all。'),
+    timeout_seconds: waitShape.timeout_seconds.describe(`0-${MCP_WAIT_SECONDS}秒，默认${MCP_WAIT_SECONDS}秒。`),
   }), true],
-  answer: ['回答子代理的问题。', publicAnswerSchema],
-  list: ['列出团队成员。', z.strictObject({
+  answer: ['答提问。', publicAnswerSchema],
+  list: ['列成员。', z.strictObject({
     name: selector.optional(),
-    state: listSchema.shape.state.describe('要精确匹配的成员状态，1 至 64 字符。'),
+    state: listSchema.shape.state.describe('过滤状态，1-64字。'),
   }), true],
-  board: ['读写团队公告板。', z.strictObject({
-    message: boardSchema.shape.message.describe('发帖时填非空白消息，1 至 4000 字符。'),
-    mentions: boardSchema.shape.mentions.describe('发帖时最多填 100 个成员名或路径。'),
-    urgent: boardSchema.shape.urgent.describe('发帖时传 true 可优先投递。'),
-    limit: boardSchema.shape.limit.describe('读取 1 至 100 条消息。'),
-    after_seq: boardSchema.shape.after_seq.describe('读取起点的消息序号，取非负整数。'),
+  board: ['读写黑板。', z.strictObject({
+    message: boardSchema.shape.message.describe('发帖非空正文，1-4000字。'),
+    mentions: boardSchema.shape.mentions.describe('最多100个成员名。'),
+    urgent: boardSchema.shape.urgent.describe('true 优先投递。'),
+    limit: boardSchema.shape.limit.describe('读取1-100条。'),
+    after_seq: boardSchema.shape.after_seq.describe('起始序号，非负整数。'),
   })],
-  team: ['管理团队成员。', z.strictObject({
-    action: z.enum(['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']).describe('可用 stop、kick、merge、reparent、resume、adopt 或 priority。'),
-    name: teamName.describe('成员名或路径。kick 也可用非空数组。adopt 可用 auto 接管同项目的团队。'),
-    parent: teamShape.parent.describe('reparent 或 adopt 时填成员名或路径，null 表示团队根节点。'),
-    keep_children: teamShape.keep_children.describe('kick 时传 true 可保留后代成员。'),
-    discard_worktree: teamShape.discard_worktree.describe('kick 时传 true 可丢弃工作树。'),
-    message: teamShape.message.describe('resume 或 adopt 指定成员时，可填非空白任务，1 至 20000 字符。'),
-    model: model.describe('resume 时可填成员 CLI 的模型 ID。'),
-    effort: effort.describe('resume 时可填所选模型支持的推理强度。'),
-    priority: priority.describe('priority 操作可用 high、normal 或 low。'),
-    subtree: z.boolean().optional().describe('priority 操作传 true 时也调整后代成员。'),
-  })],
-  status: ['查看服务就绪状态和容量。', z.strictObject({}), true],
-  inspect: ['查看子代理详情。', z.strictObject({
+  team: ['查管成员。', publicTeamSchema],
+  status: ['查状态。', z.strictObject({}), true],
+  inspect: ['查详情。', z.strictObject({
     name: selector,
-    view: inspectSchema.shape.view.describe('可用 summary、messages、changes 或 report，默认 summary。'),
-    max_messages: inspectSchema.shape.max_messages.describe('messages 视图中每个节点读取 1 至 100 条消息。'),
-    task: inspectSchema.shape.task.describe('changes 和 report 视图中，0 表示最新任务，1 表示上一项，依此类推。'),
-    offset: reportSchema.shape.offset.describe('report 视图的非负偏移量，按 UTF-16 码元计。'),
-    limit: reportSchema.shape.limit.describe('report 视图最多读取的 UTF-16 码元数，取 1 至 20000。'),
+    view: inspectSchema.shape.view.describe('summary/messages/changes/report，默认 summary。'),
+    max_messages: inspectSchema.shape.max_messages.describe('messages 每节点1-100条。'),
+    task: inspectSchema.shape.task.describe('changes/report 轮次，0=最新。'),
+    offset: reportSchema.shape.offset.describe('report 起始偏移（UTF-16）。'),
+    limit: reportSchema.shape.limit.describe('report 读取长度，1-20000。'),
   }), true],
 };
 
@@ -518,38 +580,40 @@ const currentTool = (name, [description, schema, readOnly]) => ({
   _meta: { 'futureaide/contract': CURRENT_CONTRACT, 'futureaide/version': SERVER_VERSION, 'futureaide/unlimited': true },
 });
 export const PUBLIC_TOOL_DEFINITIONS = Object.freeze(PUBLIC_TOOLS.map(name =>
-  currentTool(name, publicSchemas[name.slice('fac_'.length)])));
+  currentTool(name, publicSchemas[name.slice('FAC_'.length)])));
 
 const v25Timeout = z.union([z.enum(['low', 'medium', 'max']), z.number().int().positive()]).optional()
-  .describe('可用 low、medium、max，或填正整数表示分钟数。');
+  .describe('low/medium/max 或正整数分钟。');
 const v25RunFields = { ...publicDispatchFields, timeout: v25Timeout };
 const v25Run = dispatchSchema(v25RunFields, dispatchName);
 const v25ManagedRun = dispatchSchema({ ...managedDispatchFields, timeout: v25Timeout }, dispatchName);
-const v25Team = publicSchemas.team[1].extend({ timeout: v25Timeout });
+const v25Team = v25TeamBaseSchema.extend({ timeout: v25Timeout });
 
 export function v25ToolDefinition(tool, managed) {
   const name = canonicalToolName(tool.name);
   if (name === symbol('run')) return currentTool(name, [publicSchemas.run[0], managed ? v25ManagedRun : v25Run]);
   if (name === symbol('team')) return currentTool(name, [publicSchemas.team[0], v25Team]);
+  if (name === 'feedback') return publicTool('feedback', '记反馈。', managedFeedbackSchema);
+  const op = name.startsWith('futureaide_') ? name.slice('futureaide_'.length) : undefined;
+  if (op && publicSchemas[op]) return currentTool(name, publicSchemas[op]);
   return { ...tool, name };
 }
 
-const parentMessage = text().describe('非空白消息，1 至 100000 字符。');
+const parentMessage = text().describe('非空消息，1-100000字。');
 export const askParentSchema = z.strictObject({ message: parentMessage });
 export const reportParentSchema = z.strictObject({ message: parentMessage,
-  final: z.boolean().optional().describe('最终结果传 true，汇报进度传 false 或省略。'),
+  final: z.boolean().optional().describe('完工传 true，进度传 false 或省。'),
 });
 export const managedFeedbackSchema = z.strictObject({
-  kind: feedbackShape.kind.describe('故障用 problem，使用不便用 friction。'),
-  message: feedbackShape.message.describe('非空白消息，1 至 1200 字符。'),
-  severity: feedbackShape.severity.describe('严重程度从低到高为 low、medium、high。'),
+  kind: feedbackShape.kind.describe('problem 或 friction。'),
+  message: feedbackShape.message.describe('非空消息，1-1200字。'),
+  severity: feedbackShape.severity.describe('low/medium/high。'),
 });
 export const PARENT_TOOL_DEFINITIONS = Object.freeze([
-  publicTool('ask_parent', '向上级提问。', askParentSchema),
-  publicTool('report_parent', '向上级汇报。', reportParentSchema),
-  publicTool('feedback', '记录插件反馈。', managedFeedbackSchema),
+  publicTool('FAC_ask', '问上级。', askParentSchema),
+  publicTool('FAC_report', '报结果。', reportParentSchema),
 ]);
-const managedRunTool = currentTool('fac_run', [publicSchemas.run[0], managedRunSchema]);
+const managedRunTool = currentTool('FAC_run', [publicSchemas.run[0], managedRunSchema]);
 export const MANAGED_TOOL_DEFINITIONS = Object.freeze([
   ...PARENT_TOOL_DEFINITIONS,
   ...PUBLIC_TOOL_DEFINITIONS.map(tool => tool.name === managedRunTool.name ? managedRunTool : tool),
@@ -604,7 +668,18 @@ export function mapLegacyCall(name, args, advertised) {
     throw upgradeRequired();
   }
   if (name === symbol('team')) {
-    const { action, ...input } = args;
+    const action = resolveTeamAction(args);
+    const { action: _action, ...input } = args;
+    if (action === 'status') return map('status', parseInput(statusSchema, input));
+    if (action === 'list') return map('list_agents', input);
+    if (action === 'inspect') {
+      if (input.taskKey !== undefined || input.target !== undefined || (input.task_key !== undefined && input.view !== 'report')) throw upgradeRequired(CURRENT_CONTRACT);
+      const { view = 'summary', ...inspectInput } = input;
+      if (view === 'changes') return map('agent_changes', inspectInput);
+      if (view === 'report') return map('read_report', inspectInput);
+      if (view === 'messages') return map('inspect_agent', inspectInput);
+      throw upgradeRequired();
+    }
     if (input.model !== undefined || input.effort !== undefined) throw upgradeRequired('2.5.2');
     if (action === 'priority') throw upgradeRequired('2.6.1');
     if (action === 'merge' || input.taskKey !== undefined || input.task_key !== undefined) throw upgradeRequired();
@@ -700,7 +775,7 @@ function toBaselineArgs(name, args, properties = {}) {
 }
 
 const launchCall = (name, args) => [symbol('run'), symbol('run_agent'), symbol('send_agent')].includes(name)
-  || (name === symbol('team') && ['resume', 'adopt'].includes(args.action));
+  || (name === symbol('team') && ['resume', 'adopt'].includes(resolveTeamAction(args)));
 
 function requireUnlimited(definition) {
   if (definition?._meta?.['futureaide/unlimited'] !== true) {
@@ -724,14 +799,31 @@ function routeForwardCall(name, args, advertised) {
   if (cachedRunName) name = symbol('run');
   const definitions = Array.isArray(advertised) ? advertised : [];
   const advertisedPublic = definitions.find(tool => tool.name === publicNames.get(name));
+  const advertisedLegacyFac = definitions.find(tool => tool.name === v3LegacyPublicNames.get(name));
   const definition = definitions.find(tool => tool.name === name);
   if (advertisedPublic) {
     if (isBatchKick(name, args) && !supportsBatchKick(advertisedPublic)) throw upgradeRequired(SERVER_VERSION);
     return { name: advertisedPublic.name, arguments: normalizeForwardedAliases(name, args) };
   }
+  if (name === symbol('team') && TEAM_READ_ACTIONS.includes(resolveTeamAction(args))) {
+    const readAction = resolveTeamAction(args);
+    const { action: _action, ...rest } = args;
+    return routeForwardCall(symbol(readAction), rest, advertised);
+  }
+  if (advertisedLegacyFac) {
+    if (isBatchKick(name, args) && !supportsBatchKick(advertisedLegacyFac)) throw upgradeRequired(SERVER_VERSION);
+    return { name: advertisedLegacyFac.name, arguments: normalizeForwardedAliases(name, args) };
+  }
+  if (definitions.some(tool => tool.name === 'FAC_team') && TEAM_READ_ACTIONS.map(symbol).includes(name)) {
+    const readAction = name.slice('futureaide_'.length);
+    return { name: 'FAC_team', arguments: { action: readAction, ...normalizeForwardedAliases(name, args) } };
+  }
+  if (definitions.some(tool => tool.name === 'FAC_run') && ['wait', 'board'].map(symbol).includes(name)) {
+    return { name: v3LegacyPublicNames.get(name), arguments: normalizeForwardedAliases(name, args) };
+  }
   if (cachedRunName && !definition) return { name: cachedRunName, arguments: args };
   if (name === symbol('wait_agents')) return { name, arguments: { timeout_seconds: MCP_WAIT_SECONDS, ...args } };
-  if (!publicNames.has(name)) return { name, arguments: normalizeForwardedAliases(name, args) };
+  if (!V25_TOOLS.includes(name)) return { name, arguments: normalizeForwardedAliases(name, args) };
   if (isBatchKick(name, args)) {
     if (!supportsBatchKick(definition)) {
       throw upgradeRequired(SERVER_VERSION);
@@ -774,9 +866,13 @@ function routeForwardCall(name, args, advertised) {
   return { name, arguments: args };
 }
 
-const projectedAliases = new Map(LEGACY_ALIASES.filter(([alias]) =>
-  ['run_agent', 'wait_agents', 'answer_agent', 'list_agents', 'board_read', 'board_post', 'inspect_agent',
-    'agent_changes', 'read_report'].map(symbol).includes(alias)));
+const projectedToRun = new Set(['run', 'run_agent'].map(symbol));
+const projectedToAnswer = new Set(['answer', 'answer_agent'].map(symbol));
+const projectedToTeam = new Set([
+  'team', 'list', 'status', 'inspect',
+  'list_agents', 'inspect_agent', 'agent_changes', 'read_report',
+].map(symbol));
+const hiddenFromPublic = new Set(['wait', 'wait_agents', 'board', 'board_read', 'board_post', 'feedback'].map(symbol));
 
 export function needsV25Directory(tools) {
   return tools.some(tool => LEGACY_TOOLS.includes(tool.name) && !V25_TOOLS.includes(tool.name))
@@ -786,16 +882,33 @@ export function needsV25Directory(tools) {
 export function projectPublicTools(tools) {
   const projected = new Map();
   for (const tool of tools) {
-    const name = publicToolName(projectedAliases.get(tool.name) ?? tool.name);
-    if (name !== tool.name) {
-      if (!projected.has(name)) {
-        const definition = PUBLIC_TOOL_DEFINITIONS.find(tool => tool.name === name);
-        const upstream = tools.find(item => item.name === canonicalToolName(name)) ?? tool;
-        projected.set(name, { ...definition, _meta: upstream._meta });
-      }
-    } else if (!LEGACY_TOOLS.includes(name)) {
-      projected.set(name, tool);
+    if (PUBLIC_TOOLS.includes(tool.name)) {
+      if (!projected.has(tool.name)) projected.set(tool.name, tool);
+      continue;
+    }
+    const canonical = canonicalToolName(tool.name);
+    if (hiddenFromPublic.has(canonical)) continue;
+    let target;
+    if (projectedToRun.has(canonical)) target = 'FAC_run';
+    else if (projectedToAnswer.has(canonical)) target = 'FAC_answer';
+    else if (projectedToTeam.has(canonical)) target = 'FAC_team';
+    else if (!LEGACY_TOOLS.includes(canonical) && !V25_TOOLS.includes(canonical)) {
+      projected.set(tool.name, tool);
+      continue;
+    } else continue;
+    if (!projected.has(target)) {
+      const definition = PUBLIC_TOOL_DEFINITIONS.find(item => item.name === target);
+      const preferredCanonical = canonicalToolName(target);
+      const upstream = tools.find(item => item.name === target)
+        ?? tools.find(item => item.name === v3LegacyPublicNames.get(preferredCanonical))
+        ?? tools.find(item => item.name === preferredCanonical)
+        ?? tool;
+      projected.set(target, { ...definition, _meta: upstream._meta });
     }
   }
-  return [...projected.values()];
+  const ordered = PUBLIC_TOOLS.map(name => projected.get(name)).filter(Boolean);
+  for (const [name, tool] of projected) {
+    if (!PUBLIC_TOOLS.includes(name)) ordered.push(tool);
+  }
+  return ordered;
 }

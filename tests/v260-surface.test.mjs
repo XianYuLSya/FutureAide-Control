@@ -146,20 +146,20 @@ test('HTTP selects schemas per authenticated request and progress skips the onli
   });
   t.after(server.close);
   const surfaces = [
-    { headers: { [SURFACE_HEADER]: CURRENT_SURFACE }, prefix: 'futureaide', contract: undefined },
-    { headers: v25ContractHeaders, prefix: 'futureaide', contract: '2.6' },
-    { headers: currentContractHeaders, prefix: 'fac', contract: '2.6' },
+    { headers: { [SURFACE_HEADER]: CURRENT_SURFACE }, prefix: 'futureaide', contract: undefined, expectedTool: 'futureaide_wait' },
+    { headers: v25ContractHeaders, prefix: 'futureaide', contract: '2.6', expectedTool: 'futureaide_wait' },
+    { headers: currentContractHeaders, prefix: 'fac', contract: '2.6', expectedTool: 'FAC_team' },
   ];
-  for (const { headers, prefix, contract } of surfaces) {
+  for (const { headers, prefix, contract, expectedTool } of surfaces) {
     const remote = new Client({ name: 'surface-http-test', version: '1.0.0' });
     await remote.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }));
     try {
       const result = await call(remote, `${prefix}_inspect`, { view: 'report', name: '甲' });
       if (contract) assert.equal(result.data.text, longBody);
       else assert.equal(result.data.error.code, 'invalid-arguments');
-      const wait = (await remote.listTools()).tools.find(tool => tool.name === `${prefix}_wait`);
-      assert.ok(wait, `Expected ${prefix}_wait for ${JSON.stringify(headers)}`);
-      assert.equal(wait._meta?.['futureaide/contract'], contract);
+      const listed = (await remote.listTools()).tools.find(tool => tool.name === expectedTool);
+      assert.ok(listed, `Expected ${expectedTool} for ${JSON.stringify(headers)}`);
+      assert.equal(listed._meta?.['futureaide/contract'], contract);
     } finally { await remote.close(); }
   }
   const callback = new URL(CLI_CALLBACK_PATH, server.url);

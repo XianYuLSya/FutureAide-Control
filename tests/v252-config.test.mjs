@@ -6,7 +6,7 @@ import test from 'node:test';
 import { boardPrompt } from '../src/board-routing.mjs';
 import { absentClaudeReportReminder } from '../src/claude-report-reminder.mjs';
 import { loadConfig, loadManagedRosterConfig } from '../src/config.mjs';
-import { validateToolArgs } from '../src/tool-contract.mjs';
+import { validateCurrentToolArgs, validateToolArgs } from '../src/tool-contract.mjs';
 
 test('base, named and managed configurations ignore stored task limits without rewriting config', async t => {
   const workspace = await mkdtemp(path.join(tmpdir(), 'fa-tiers-'));
@@ -43,9 +43,10 @@ test('v2.5.2 board and Claude prompts point to the current callable tools', () =
   assert.deepEqual(validateToolArgs(boardTool, { message: 'checked' }), { message: 'checked' });
 
   const reminder = absentClaudeReportReminder({ name: 'worker', summary: 'Result' });
-  const [, inspectTool, view] = reminder.body.match(/\b((?:fac|futureaide)_\w+)\(view="(\w+)"\)/) ?? [];
-  assert.equal(inspectTool, 'fac_inspect');
+  const [, inspectTool, view] = reminder.body.match(/\b(FAC_team)\(\{ action: "inspect", name, view: "(\w+)" \}\)/) ?? [];
+  assert.equal(inspectTool, 'FAC_team');
   assert.equal(view, 'messages');
   assert.doesNotMatch(reminder.body, /futureaide_inspect_agent|detail=true/);
-  assert.deepEqual(validateToolArgs(inspectTool, { name: 'worker', view }), { name: 'worker', view });
+  assert.deepEqual(validateCurrentToolArgs(inspectTool, { action: 'inspect', name: 'worker', view }),
+    { action: 'inspect', name: 'worker', view });
 });

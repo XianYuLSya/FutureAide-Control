@@ -23,7 +23,7 @@ import { authorizeManagedTool, managedBoardRoutes, managedTokenFile, MANAGED_CLI
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import { CURRENT_CONTRACT, FAC_SURFACE, LEGACY_SURFACE, SERVER_VERSION, currentContractHeaders, v25ContractHeaders, isPublicTool, needsV25Directory,
   MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS, MANAGED_CALLBACK_INSTRUCTIONS, MCP_WAIT_TRANSPORT_MS, askParentSchema, reportParentSchema, managedFeedbackSchema,
-  canonicalToolName, publicToolName, isBatchKick, isBoardPost, isBoardRead, isWaitTool, forwardCall, normalizeForwardedAliases, parseInput, requiresContractDiscovery,
+  canonicalToolName, publicToolName, resolveTeamAction, isBatchKick, isBoardPost, isBoardRead, isWaitTool, forwardCall, normalizeForwardedAliases, parseInput, requiresContractDiscovery,
   readOnlyCall, validateManagedToolArgs } from './tool-contract.mjs';
 import { compactBoardPost, compactBoardRead, compactCurrentList, compactCurrentTeam } from './tool-view.mjs';
 
@@ -58,7 +58,7 @@ export async function inspectLostExit(requestId, args, read) {
   if (!requestId) return;
   try {
     const name = isBatchKick('futureaide_team', args) ? 'member' : args.name ?? args.target ?? 'member';
-    const result = await read({ name: 'fac_inspect', arguments: { name, view: 'summary' },
+    const result = await read({ name: 'FAC_team', arguments: { action: 'inspect', name, view: 'summary' },
       _meta: { 'futureaide/inspectExitRequestId': requestId } });
     const payload = result?.structuredContent ?? JSON.parse(result?.content?.[0]?.text ?? '{}');
     return confirmedExitResult(payload.exitReceipt, requestId, args);
@@ -302,7 +302,7 @@ const replayableLoopbackRead = (name, args) => !isWaitTool(name) && readOnlyCall
 
 function loopbackFailureMessage(code, statusCode) {
   if (code === 'write-outcome-unknown') {
-    return 'The service did not confirm the write. Check fac_list or fac_inspect for its outcome before retrying.';
+    return 'The service did not confirm the write. Check FAC_team (list/inspect) for its outcome before retrying.';
   }
   if (code === 'report-service-foreign-roster') {
     return 'The loopback endpoint belongs to another roster. Restore the token files published by this dispatch’s monitor.';
@@ -314,9 +314,9 @@ function loopbackFailureMessage(code, statusCode) {
     return 'The managed CLI token is missing. Start this roster’s monitor to publish its caller token files.';
   }
   if (code === 'report-service-connect-failed') {
-    return 'The loopback service could not be reached. Start this roster’s monitor and check fac_status.';
+    return 'The loopback service could not be reached. Start this roster’s monitor and check FAC_team({ action: "status" }).';
   }
-  return 'The loopback service could not complete the call. Check this roster’s monitor and fac_status.';
+  return 'The loopback service could not complete the call. Check this roster’s monitor and FAC_team({ action: "status" }).';
 }
 
 const AUTHORITATIVE_REJECTION_CODES = new Set([
@@ -601,7 +601,7 @@ export function createCliCallbackServer({
   };
 
   const server = new Server(
-    { name: 'futureaide', version: SERVER_VERSION },
+    { name: 'fac', version: SERVER_VERSION },
     { capabilities: { tools: {} }, instructions: MANAGED_CALLBACK_INSTRUCTIONS },
   );
 
@@ -745,12 +745,14 @@ export function createCliCallbackServer({
       if (method === 'tools/list') return discover(auth);
       let routed = { ...params, arguments: normalizeForwardedAliases(params.name, params.arguments) };
       let contractHeaders;
+      let discovered = false;
       if (auth.surface !== FAC_SURFACE && (isPublicTool(params.name) || requiresContractDiscovery(params.name, params.arguments))) {
         let directory = await discover(auth);
         if (auth.surface !== LEGACY_SURFACE && directory.tools && needsV25Directory(directory.tools)) directory = await discover(auth, v25ContractHeaders);
         if (directory.code) return directory;
         contractHeaders = directory.contractHeaders;
         routed = { ...params, ...forwardCall(params.name, params.arguments, directory.tools) };
+        discovered = true;
       }
       await verifyBinding();
       signal?.throwIfAborted();
@@ -761,8 +763,22 @@ export function createCliCallbackServer({
         }
         authorizeManagedTool(store, verified, params.name, params.arguments, { contract: CURRENT_CONTRACT });
       });
-      const rpc = await postRpc(auth, method, routed, extra, contractHeaders);
-      if (rpc?.body?.result && routed.name === 'futureaide_list_agents' && params.name === 'fac_list') {
+      let rpc = await postRpc(auth, method, routed, extra, contractHeaders);
+      if (!discovered && rpc?.body?.result?.isError) {
+        let unknownTool = false;
+        try { unknownTool = JSON.parse(rpc.body.result.content?.[0]?.text ?? '{}')?.error?.code === 'unknown-tool'; } catch { /* ignore */ }
+        if (unknownTool) {
+          const directory = await discover(auth);
+          if (directory.tools) {
+            contractHeaders = directory.contractHeaders;
+            routed = { ...params, ...forwardCall(params.name, params.arguments, directory.tools) };
+            rpc = await postRpc(auth, method, routed, extra, contractHeaders);
+          }
+        }
+      }
+      const isListRequest = canonicalToolName(params.name) === 'futureaide_list'
+        || (canonicalToolName(params.name) === 'futureaide_team' && resolveTeamAction(params.arguments) === 'list');
+      if (rpc?.body?.result && routed.name === 'futureaide_list_agents' && isListRequest) {
         const result = rpc.body.result;
         try {
           const source = JSON.parse(result.content[0].text);
@@ -818,19 +834,21 @@ export function createCliCallbackServer({
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => ({ tools: await listTools(extra) }));
 
   const callTool = async (toolName, args = {}, extra = {}) => {
-    toolName = publicToolName(toolName);
+    const canonical = canonicalToolName(toolName);
+    const forwardName = publicToolName(canonical);
+    const outboundName = forwardName !== canonical ? forwardName : toolName;
     try {
       const signal = requestSignal(extra.signal);
       signal.throwIfAborted();
       if (managedEnabled) await verifyBinding();
       signal.throwIfAborted();
       const caller = managedEnabled ? withStore(store => {
-        const who = verifyManagedCaller(store, binding, { allowFinal: toolName === 'report_parent' && args.final === true });
+        const who = verifyManagedCaller(store, binding, { allowFinal: canonical === 'report_parent' && args.final === true });
         args = validateManagedToolArgs(toolName, args);
         if (isBatchKick(toolName, args)) return who;
         return authorizeManagedTool(store, who, toolName, args, { contract: CURRENT_CONTRACT });
       }) : undefined;
-      if (toolName === 'ask_parent') {
+      if (canonical === 'ask_parent') {
         parseInput(askParentSchema, args);
         const receipt = await submitCliCallback({
           roster, agentId, taskId, requestId, target,
@@ -839,7 +857,7 @@ export function createCliCallbackServer({
         });
         return { content: [{ type: 'text', text: JSON.stringify(receipt) }] };
       }
-      if (toolName === 'report_parent') {
+      if (canonical === 'report_parent') {
         parseInput(reportParentSchema, args);
         const receipt = await submitCliCallback({
           roster, agentId, taskId, requestId, target,
@@ -848,11 +866,11 @@ export function createCliCallbackServer({
         });
         return { content: [{ type: 'text', text: JSON.stringify(receipt) }] };
       }
-      if (caller && toolName !== 'feedback') {
+      if (caller && canonical !== 'feedback') {
         const boardPost = isBoardPost(toolName, args);
         const progressToken = extra._meta?.progressToken;
         const exitRequestId = exitRequestFor(toolName, args);
-        const result = await throughLoopback('tools/call', { name: toolName, arguments: args,
+        const result = await throughLoopback('tools/call', { name: outboundName, arguments: args,
           ...(progressToken !== undefined || exitRequestId ? { _meta: { ...(progressToken !== undefined ? { progressToken } : {}),
             ...(exitRequestId ? { 'futureaide/exitRequestId': exitRequestId } : {}) } } : {}) }, {
           signal, onProgress: params => extra.sendNotification?.({ method: 'notifications/progress', params }).catch(() => {}),
@@ -898,7 +916,7 @@ export function createCliCallbackServer({
           ? 'write-outcome-unknown' : result.code ?? 'report-service-unavailable';
         throw Object.assign(new Error(loopbackFailureMessage(code, result.statusCode)), { code });
       }
-      if (toolName === 'feedback') {
+      if (canonical === 'feedback') {
         parseInput(managedFeedbackSchema, args);
         const deadline = Date.now() + 2000;
         const { record, source } = withStore(store => {
@@ -926,8 +944,8 @@ export function createCliCallbackServer({
         content: [{ type: 'text', text: JSON.stringify({ error: { code: 'unknown-tool', message: `Unknown tool: ${toolName}` } }) }],
       };
     } catch (error) {
-      if (toolName !== 'feedback' && typeof error?.code === 'string') {
-        recentErr = { tool: toolName, code: error.code, at: new Date().toISOString() };
+      if (canonical !== 'feedback' && typeof error?.code === 'string') {
+        recentErr = { tool: outboundName, code: error.code, at: new Date().toISOString() };
       }
       return {
         isError: true,
@@ -936,7 +954,7 @@ export function createCliCallbackServer({
           text: JSON.stringify({
             error: {
               code: error?.code ?? 'operation-failed',
-              message: toolName === 'feedback' ? 'Feedback could not be submitted.' : String(error?.message ?? error),
+              message: canonical === 'feedback' ? 'Feedback could not be submitted.' : String(error?.message ?? error),
             },
           }),
         }],

@@ -24,6 +24,7 @@ import { threadFromResult, callingThread, ownerIdForSource, ownerIdFor } from '.
 import { noticeDue, retryDelayMs } from './scoped-monitor.mjs';
 import { legacyAntigravityFinalReady, readsWaitReceipt, retainedWaitMember } from './scoped-wait.mjs';
 import { submitFeedback, feedbackRecordError } from './feedback-client.mjs';
+import { isParentCallbackTool } from './tool-contract.mjs';
 
 /** Adopt evidence from old task bodies before any attempt with the canonical ID. */
 function submissionNotice(item, projection) {
@@ -291,7 +292,8 @@ export function createScopedReports({
   /** Both tool names, proven by whichever evidence the adapter has. */
   function provenRegistration(value) {
     return value?.registered === true && Array.isArray(value.tools)
-      && ['ask_parent', 'report_parent'].every(tool => value.tools.includes(tool));
+      && (['FAC_ask', 'FAC_report'].every(tool => value.tools.includes(tool))
+        || ['ask_parent', 'report_parent'].every(tool => value.tools.includes(tool)));
   }
 
   function codexToolsDiagnostics(value) {
@@ -1401,7 +1403,7 @@ export function createScopedReports({
   }
 
   const questionPrompt = (record, message) =>
-    `${hostLabel(record)} 子代理「${record.name}」等待回答：\n${message}\n\n请调用 fac_answer，name=${JSON.stringify(record.name)}，message 为回答正文。任务保持等待；无需文件、命令或内部编号。`;
+    `${hostLabel(record)} 子代理「${record.name}」等待回答：\n${message}\n\n请调 FAC_answer({ name: ${JSON.stringify(record.name)}, message }) 回复；无需文件、命令或内部编号。`;
 
   async function deliverQuestions(record, questions) {
     for (const question of questions) {
@@ -2022,7 +2024,7 @@ export function createScopedReports({
      */
   function entryFeedbackScope(tool, args, extra) {
     const caller = effectiveTrustedCaller(extra);
-    if (tool === 'feedback' || tool === 'report_parent' || tool === 'ask_parent') {
+    if (isParentCallbackTool(tool)) {
       if (caller) return '';
       const bound = store.agentForCodexThread(callingThread(extra));
       const record = bound && store.get(bound.agentId);

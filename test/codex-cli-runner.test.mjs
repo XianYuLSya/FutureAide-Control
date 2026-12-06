@@ -1065,7 +1065,7 @@ test('detached Codex rotates on stderr quota after a generic turn.failed and res
   assert.deepEqual(invoked.map(({ args }) => args[1] === 'resume'), [false, true, false, false, true]);
   assert.ok(invoked.every(({ args }) => !args.some(arg => arg.startsWith('service_tier='))));
   assert.deepEqual(invoked.map(({ proxy }) => proxy), Array(5).fill(`http://127.0.0.1:${shared.port}`));
-  assert.match(invoked[2].prompt, /^受管任务。/);
+  assert.match(invoked[2].prompt, /^受管子代理。/);
   assert.equal(invoked[4].args.at(-2), switched.threadId);
   const persisted = await state();
   assert.equal(persisted.activeHome, second);
@@ -1083,7 +1083,7 @@ test('detached Codex rotates on stderr quota after a generic turn.failed and res
   assert.equal(freshCall.home, first);
   assert.equal(freshCall.args[1] === 'resume', false);
   assert.equal(freshCall.args.includes(switched.threadId), false);
-  assert.match(freshCall.prompt, /^受管任务。/);
+  assert.match(freshCall.prompt, /^受管子代理。/);
   assert.deepEqual(await state(), persisted);
 });
 
@@ -1129,7 +1129,7 @@ test('removing the Home pool requires positive, read-only evidence before resumi
     assert.equal(turn.args[1] === 'resume', expectedResume);
     assert.equal(turn.args.includes(request.resumeThreadId), expectedResume);
     assert.equal(turn.prompt, expectedResume ? 'Continue the work'
-      : '受管任务。\n需要上级决定时，调用 futureaide_report 的 ask_parent。完成任务时调用该服务的 report_parent，并设 final=true。\n\nContinue the work');
+      : '受管子代理。普通回复上级收不到。\n遇阻停步调 fac 的 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。\n\nContinue the work');
     assert.equal(await readFile(path.join(directory, 'prompt.txt'), 'utf8'), turn.prompt);
     if (saved) assert.equal(await readFile(filename, 'utf8'), savedText);
     else await assert.rejects(readFile(filename), { code: 'ENOENT' });

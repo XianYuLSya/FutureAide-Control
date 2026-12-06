@@ -52,16 +52,18 @@ test('the Codex surface carries both contracts in its parent tools', async () =>
   const { client, close } = await connected(server);
   try {
     const tools = (await client.listTools()).tools;
-    assert.ok(tools.every(tool => !['ask_parent', 'report_parent'].includes(tool.name)));
-    for (const [name, args] of [['ask_parent', { message: 'Which backend?' }],
-      ['report_parent', { message: 'Verified the fixture.', final: true }]]) {
+    assert.ok(tools.every(tool => !['FAC_ask', 'FAC_report', 'ask_parent', 'report_parent'].includes(tool.name)));
+    for (const [name, args] of [['FAC_ask', { message: 'Which backend?' }],
+      ['FAC_report', { message: 'Verified the fixture.', final: true }],
+      ['ask_parent', { message: 'Legacy question?' }],
+      ['report_parent', { message: 'Legacy final.', final: true }]]) {
       const result = await client.callTool({ name, arguments: args });
       assert.equal(result.isError, undefined);
       const receipt = JSON.parse(result.content[0].text);
       assert.equal(receipt.accepted, true);
       assert.equal(receipt.message, args.message);
     }
-    assert.match(CODEX_ASK_PARENT_INSTRUCTION, /ask_parent/);
+    assert.match(CODEX_ASK_PARENT_INSTRUCTION, /FAC_ask/);
   } finally { await close(); }
 });
 

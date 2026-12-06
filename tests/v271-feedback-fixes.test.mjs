@@ -851,8 +851,8 @@ test('managed MCP discovers run and answer and round-trips dispatch, wait and qu
   const received = await call(worker, 'fac_wait', { timeout_seconds: 0 });
   assert.match(received.parentAnswers?.[0]?.message ?? '', /Use the first option\./, JSON.stringify(received));
 
-  const run = schema('fac_run');
-  assert.deepEqual(schema('fac_run', (await loopback.listTools()).tools), run);
+  const run = schema('FAC_run');
+  assert.deepEqual(schema('FAC_run', (await loopback.listTools()).tools), run);
   for (const key of ['oneOf', 'anyOf', 'not']) assert.equal(Object.hasOwn(run, key), false, key);
   assert.deepEqual(run.properties.mode.enum, ['steer', 'queue', 'urgent']);
   assert.equal(run.properties.baseSha.type, 'string');
@@ -863,8 +863,8 @@ test('managed MCP discovers run and answer and round-trips dispatch, wait and qu
   assert.deepEqual(run.properties.lifetime.enum, ['once', 'persistent']);
   assert.deepEqual(run.properties.target.enum, ['codex-cli', 'claude-cli', 'agy-cli']);
   assert.deepEqual(run.properties.tasks.items.required, ['name', 'message']);
-  assert.deepEqual(schema('fac_wait').properties.name.anyOf.map(field => field.type), ['string', 'array']);
-  assert.deepEqual(Object.keys(schema('fac_answer').properties), ['name', 'message', 'question_id']);
+  assert.deepEqual(schema('FAC_team').properties.name.anyOf.map(field => field.type), ['string', 'array']);
+  assert.deepEqual(Object.keys(schema('FAC_answer').properties), ['name', 'message', 'question_id']);
   for (const [client, suffix] of [[parent, 'bridge'], [loopback, 'loopback']]) {
     for (const args of [
       { ...tasks[0], mode: 'unknown' }, { ...tasks[0], baseSha: 'abc' }, { ...tasks[0], tasks },

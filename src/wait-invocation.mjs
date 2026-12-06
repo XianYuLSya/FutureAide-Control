@@ -3,7 +3,7 @@
 
 export const ANONYMOUS_WAIT_ID = '__anonymous_wait__';
 
-const MCP_WAIT_TOOL = /(?:^|__|\/|:)(?:fac_wait|futureaide_wait(?:_agents)?)$/i;
+const MCP_WAIT_TOOL = /(?:^|__|\/|:)(?:FAC_wait|fac_wait|futureaide_wait(?:_agents)?)$/i;
 const MCP_META_CALL_TOOL = /(?:^|__|\/|:)call_mcp_tool$/i;
 const DIRECT_WAIT_SHIM = /^(?:fac|futureaide)-wait(?:\.(?:cmd|bat|exe|ps1|mjs|js|cjs|sh))?$/i;
 const CLI_ENTRY_SCRIPT = /^(?:cli\.(?:mjs|js|cjs)|(?:fac|futureaide)(?:\.(?:cmd|bat|exe|ps1|mjs|js|cjs|sh))?)$/i;

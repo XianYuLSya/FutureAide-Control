@@ -12,16 +12,15 @@ import { makeScopedServer } from '../src/mcp-server.mjs';
 import { CODEX_REPORT_SURFACE_ENV } from '../src/report-contract.mjs';
 import { SERVER_INSTRUCTIONS } from '../src/tool-contract.mjs';
 
-const guidedTools = ['fac_run', 'fac_wait', 'fac_answer', 'fac_list',
-  'fac_board', 'fac_team', 'fac_status', 'fac_inspect', 'ask_parent', 'report_parent'];
+const guidedTools = ['FAC_run', 'FAC_answer', 'FAC_team', 'FAC_ask', 'FAC_report'];
 
-test('the Antigravity plugin marks exactly the eight public tools and three callbacks eager', async t => {
+test('the Antigravity plugin marks exactly the three public tools and two callbacks eager', async t => {
   const pluginRoot = await mkdtemp(path.join(tmpdir(), 'fa-eager-'));
   t.after(() => rm(pluginRoot, { recursive: true, force: true }));
   await installAntigravityPlugin({ antigravityPluginDir: pluginRoot });
   const config = JSON.parse(await readFile(path.join(pluginRoot, 'mcp_config.json'), 'utf8'));
-  assert.deepEqual(config.mcpServers.futureaide.tools,
-    Object.fromEntries([...guidedTools, 'feedback'].map(name => [name, { eager: true }])));
+  assert.deepEqual(config.mcpServers.fac.tools,
+    Object.fromEntries(guidedTools.map(name => [name, { eager: true }])));
 });
 
 test('the three normal surfaces initialize with the same instructions', async t => {
@@ -50,18 +49,18 @@ test('the three normal surfaces initialize with the same instructions', async t 
 
 test('the Skill is self-contained and matches the MCP tool signatures', async () => {
   const skill = await readFile(new URL('../skills/futureaide-control/SKILL.md', import.meta.url), 'utf8');
-  assert.ok(skill.trimEnd().split(/\r?\n/).length <= 20);
-  assert.match(skill, /直接调用工具，无需读取 `REFERENCE\.md` 或单个工具的 JSON schema/);
-  assert.match(skill, /仅修改运行时配置时阅读 \[REFERENCE\.md\]\(REFERENCE\.md\)/);
-  assert.match(SERVER_INSTRUCTIONS, /直接调用工具，无需读取单个工具的 JSON schema/);
+  assert.ok(skill.trimEnd().split(/\r?\n/).length <= 15);
+  assert.match(skill, /^description:\s*调度子代理。$/m);
+  assert.match(skill, /全部工具前缀 `FAC_`，直接调用/);
+  assert.match(skill, /仅改运行时配置时读 \[REFERENCE\.md\]\(REFERENCE\.md\)/);
+  assert.match(SERVER_INSTRUCTIONS, /^调度子代理。/);
   const instructionLines = SERVER_INSTRUCTIONS.split('\n');
-  assert.equal(instructionLines.length, 12);
-  const signatureLines = instructionLines.filter(line => /^\w+\(\{/.test(line));
-  assert.deepEqual(signatureLines.map(line => line.slice(0, line.indexOf('('))), guidedTools);
-  const skillLines = [...skill.matchAll(/^- `\w+\(\{.*$/gm)].map(([line]) => line.slice(2).replaceAll('`', ''));
-  assert.deepEqual(skillLines, signatureLines);
+  assert.equal(instructionLines.length, 5);
+  for (const name of guidedTools) {
+    assert.match(SERVER_INSTRUCTIONS, new RegExp('\\b' + name + '\\b'));
+    assert.match(skill, new RegExp('\\b' + name + '\\b'));
+  }
   for (const guidance of [skill.replaceAll('`', ''), SERVER_INSTRUCTIONS]) {
-    assert.match(guidance, /关闭宿主超时，在后台运行返回的 wakeCmd 一次/);
-    assert.match(guidance, /继续等待时将 nextCursor 传给 after/);
+    assert.match(guidance, /wakeCmd/);
   }
 });

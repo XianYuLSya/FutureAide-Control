@@ -1982,7 +1982,7 @@ export function createScopedTeam({
     if (!prevalidated) await validateSelection(record);
     const continuationMessage = typeof message === 'string' && message.trim()
       ? message.trim()
-      : '请从中断处继续完成原定任务并调用 report_parent 汇报。';
+      : '请从中断处继续完成原定任务，完工调 FAC_report({ message, final: true })。';
 
     const buildHandoffPrompt = async rec => {
       const archived = store.historyFor(rec.agentId);

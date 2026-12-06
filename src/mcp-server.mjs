@@ -39,7 +39,7 @@ import { authorizeManagedTool, callableNames, discoverable, managedBindingFromEn
 import { normalizeQuestionIds } from './cli-question-selection.mjs';
 import { bareReportId } from './scoped-projections.mjs';
 import { CURRENT_SURFACE, FAC_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, V25_TOOLS, LEGACY_TOOLS, RETIRED_TOOLS,
-  canonicalToolName, publicToolName, v25ToolDefinition,
+  canonicalToolName, publicToolName, resolveTeamAction, v25ToolDefinition,
   CURRENT_CONTRACT, SERVER_INSTRUCTIONS, SERVER_VERSION, currentAnswerSchema, currentInspectSchema, currentTeamSchema, memberSelection,
   MCP_WAIT_SECONDS, PUBLIC_TOOL_DEFINITIONS, MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS,
   askParentSchema, reportParentSchema, managedFeedbackSchema,
@@ -213,9 +213,9 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
     const schema = inputSchema instanceof z.ZodObject ? inputSchema : z.strictObject(inputSchema);
     const current = contract === CURRENT_CONTRACT && V25_TOOLS.includes(tool);
     const publicDefinition = definitions.get(publicToolName(tool));
-    const definition = (publicDefinition && (current || !tool.startsWith('futureaide_'))
-      ? surface === CURRENT_SURFACE ? v25ToolDefinition(publicDefinition, managed) : publicDefinition
-      : undefined)
+    const definition = (surface === CURRENT_SURFACE && (current || !tool.startsWith('futureaide_'))
+      ? v25ToolDefinition(publicDefinition ?? { name: tool }, managed)
+      : (publicDefinition && (current || !tool.startsWith('futureaide_')) ? publicDefinition : undefined))
       ?? publicTool(tool, description, ['futureaide_answer', 'futureaide_answer_agent'].includes(tool) ? publicAnswerSchema : schema,
         { readOnly, destructive });
     const handle = async (args, extra) => {
@@ -243,7 +243,10 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
         }
         if (current) trusted.contract = CURRENT_CONTRACT;
 
-        const exitSummary = current && tool === 'futureaide_inspect' && (args.view ?? 'summary') === 'summary';
+        const teamAction = current && tool === 'futureaide_team' ? resolveTeamAction(args) : undefined;
+        const isInspectCall = tool === 'futureaide_inspect' || teamAction === 'inspect';
+        const isListCall = ['futureaide_list', 'futureaide_list_agents'].includes(tool) || teamAction === 'list';
+        const exitSummary = current && isInspectCall && (args.view ?? 'summary') === 'summary';
         const originalExit = exitSummary && trusted._meta?.['futureaide/inspectExitRequestId'] !== undefined;
         const batchKick = current && isBatchKick(tool, args);
         const authorize = resolved => {
@@ -263,14 +266,15 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
             trusted[TRUSTED_CALLER] = verified;
           } else if (caller?.source === 'managed-cli') {
             const store = resolved.store;
+            const emptyInspectArgs = tool === 'futureaide_team' ? { action: 'inspect' } : {};
             try {
               // The original request can outlive its member. The service verifies its receipt owner.
-              trusted[TRUSTED_CALLER] = authorizeManagedTool(store, caller, tool, originalExit ? {} : args, trusted);
+              trusted[TRUSTED_CALLER] = authorizeManagedTool(store, caller, tool, originalExit ? emptyInspectArgs : args, trusted);
             } catch (error) {
               const { name, target, taskKey } = exitSummary ? memberSelection(args) : {};
               if (error.code !== 'permission-denied' || taskKey || (name && target && name !== target)
                   || !(name || target)) throw error;
-              const verified = authorizeManagedTool(store, caller, tool, {}, trusted);
+              const verified = authorizeManagedTool(store, caller, tool, emptyInspectArgs, trusted);
               if (!store.listExitReceipts?.(verified.ownerId, name ?? target, verified.callerAgentId).length) throw error;
               trusted[TRUSTED_CALLER] = verified;
             }
@@ -305,7 +309,7 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
           result = await action(resolved, args, trusted);
           const caller = trusted[TRUSTED_CALLER];
           if (caller?.source === 'managed-cli') {
-            if (['futureaide_list', 'futureaide_list_agents'].includes(tool)) result = restrictManagedRoster(resolved.store, caller, result);
+            if (isListCall) result = restrictManagedRoster(resolved.store, caller, result);
             if (tool === 'futureaide_board_read' || (tool === 'futureaide_board' && args.message === undefined)) {
               result = restrictManagedBoard(resolved.store, caller, result);
             }
@@ -318,7 +322,7 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
         // isError is read from the full result: a compact view must never hide a real failure.
         // A view may also shape the detail answer (inspect's node filter lives there),
         // so both paths receive the arguments.
-        const fullReport = current && tool === 'futureaide_inspect'
+        const fullReport = current && isInspectCall
           && (args.view === 'report' || (!args.view && (result?.archived === true || result?.report)));
         const waitResult = tool === 'futureaide_wait' || tool === 'futureaide_wait_agents';
         const detailed = !current && args?.detail === true;
@@ -333,7 +337,7 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
           ? compactOutput(payload(), () => compactBatchReceipts(result, { current }))
           : !view || detailed ? boundedOutput(payload())
           : compactOutput(payload(), view.reduced ? () => view.reduced(result, args) : undefined);
-        const memberError = current && tool === 'futureaide_inspect' && result?.state === 'failed' && result?.name;
+        const memberError = current && isInspectCall && result?.state === 'failed' && result?.name;
         return { content: [{ type: 'text', text }],
           ...((result?.error && !memberError) || result?.ok === false || result?.ready === false || result?.created === false || (result?.deleted === false && result?.queued !== true) ? { isError: true } : {}) };
       } catch (error) {
@@ -425,39 +429,6 @@ export function registerScopedTools(server, options = {}) {
   register('futureaide_board_post', '在团队公告板发帖。', legacyBoardPostSchema, post, false, false, compactBoardPost);
   registerView('futureaide_board_read', '读取团队公告板的近期消息。', legacyBoardReadSchema, read, compactBoardRead);
   register('futureaide_board', '读写团队公告板。', boardSchema, board, false, false, boardView);
-  const govern = (s, a, e) => s.manageTeam({
-    action: a.action,
-    target: a.target,
-    ...(e.contract === CURRENT_CONTRACT ? memberSelection(a) : {}),
-    parent: a.parent,
-    keepChildren: a.keep_children,
-    ...(a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}),
-    message: a.message,
-    ...(a.model !== undefined ? { model: a.model } : {}),
-    ...(a.effort !== undefined ? { effort: a.effort } : {}),
-    ...(a.priority !== undefined ? { priority: a.priority } : {}),
-    ...(a.subtree !== undefined ? { subtree: a.subtree } : {}),
-    ...(a.taskKey ? { taskKey: a.taskKey } : {}),
-  }, e, { surface });
-  const team = (s, a, e) => {
-    if (a.action === 'stop') return s.cancel(e.contract === CURRENT_CONTRACT ? memberSelection(a) : { name: a.target }, e, { surface: CURRENT_SURFACE });
-    if (a.action === 'proxy') return s.manageCliProxy({ action: 'bind', proxy: a.proxy, target: a.target ?? 'all' }, e);
-    if (a.action === 'feedback') {
-      const { action, ...input } = a;
-      return s.submitCallerFeedback(input, e, recentError(e, a.name), e.feedbackDeadline);
-    }
-    return govern(s, a, e);
-  };
-  const teamView = (result, args) => ['proxy', 'feedback'].includes(args.action) ? result : compactCurrentTeam(result, args);
-  register('futureaide_team', surface === LEGACY_SURFACE ? '管理团队成员和恢复任务。'
-    : '管理团队成员、合并改动、绑定代理路由或保存反馈。',
-  surface === LEGACY_SURFACE ? legacyTeamSchema : current ? currentTeamSchema : teamSchema, surface === LEGACY_SURFACE ? govern : team,
-  false, false, surface === LEGACY_SURFACE ? compactTeamManage : teamView);
-  const report = (s, a, e) => s.readReport({ taskKey: a.task_key, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit }, e);
-  registerView('futureaide_read_report', '分页读取指定任务的汇报正文。', reportSchema, report, compactInspectReport);
-  registerView('futureaide_agent_changes', '列出子代理及其后代成员的文件改动。', changesSchema,
-    (s, a, e) => s.changes(a, e), compactChanges);
-  registerView('futureaide_inspect_agent', '查看成员或团队节点的对话消息、输入回执和任务历史。', legacyInspectSchema, (s, a, e) => s.inspect({ name: a.name, maxMessages: a.max_messages ?? 20 }, e), compactInspect);
   const inspect = (s, a, e) => {
     const selection = memberSelection(a);
     if (a.view === 'changes') return s.changes({ ...selection, task: a.task }, e);
@@ -477,7 +448,57 @@ export function registerScopedTools(server, options = {}) {
       ? (current ? compactCurrentInspectMessages(result, args) : compactInspect(result, args)) : compactInspectSummary(result, { ...args, current });
   inspectView.detail = (result, args) => args.view === 'messages' ? compactInspect.detail(result, args)
     : !args.view || args.view === 'summary' ? compactInspectSummary(result, { ...args, current }) : result;
-  registerView('futureaide_inspect', '查看成员摘要、对话消息、任务改动或已保存的汇报。', current ? currentInspectSchema : inspectSchema, inspect, inspectView);
+  const govern = (s, a, e) => s.manageTeam({
+    action: a.action,
+    target: a.target,
+    ...(e.contract === CURRENT_CONTRACT ? memberSelection(a) : {}),
+    parent: a.parent,
+    keepChildren: a.keep_children,
+    ...(a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}),
+    message: a.message,
+    ...(a.model !== undefined ? { model: a.model } : {}),
+    ...(a.effort !== undefined ? { effort: a.effort } : {}),
+    ...(a.priority !== undefined ? { priority: a.priority } : {}),
+    ...(a.subtree !== undefined ? { subtree: a.subtree } : {}),
+    ...(a.taskKey ? { taskKey: a.taskKey } : {}),
+  }, e, { surface });
+  const team = (s, a, e) => {
+    const act = resolveTeamAction(a);
+    if (act === 'list') return list(s, a, e, CURRENT_SURFACE);
+    if (act === 'status') return s.status(e);
+    if (act === 'inspect') return inspect(s, a, e);
+    if (act === 'stop') return s.cancel(e.contract === CURRENT_CONTRACT ? memberSelection(a) : { name: a.target }, e, { surface: CURRENT_SURFACE });
+    if (act === 'proxy') return s.manageCliProxy({ action: 'bind', proxy: a.proxy, target: a.target ?? 'all' }, e);
+    if (act === 'feedback') {
+      const { action, ...input } = a;
+      return s.submitCallerFeedback(input, e, recentError(e, a.name), e.feedbackDeadline);
+    }
+    return govern(s, { ...a, action: act }, e);
+  };
+  const teamView = (result, args) => {
+    const act = resolveTeamAction(args);
+    if (act === 'list') return compactCurrentList(result, args);
+    if (act === 'status') return compactStatus(result, { authSummary: args.detail !== true });
+    if (act === 'inspect') return inspectView(result, args);
+    return ['proxy', 'feedback'].includes(act) ? result : compactCurrentTeam(result, args);
+  };
+  teamView.reduced = (result, args) => resolveTeamAction(args) === 'list' && compactCurrentList.reduced
+    ? compactCurrentList.reduced(result, args) : undefined;
+  teamView.detail = (result, args) => {
+    const act = resolveTeamAction(args);
+    if (act === 'list' && compactCurrentList.detail) return compactCurrentList.detail(result, args);
+    if (act === 'inspect') return inspectView.detail(result, args);
+    return result;
+  };
+  register('futureaide_team', surface === LEGACY_SURFACE ? '管理成员。' : '查管成员。',
+    surface === LEGACY_SURFACE ? legacyTeamSchema : current ? currentTeamSchema : teamSchema, surface === LEGACY_SURFACE ? govern : team,
+    false, false, surface === LEGACY_SURFACE ? compactTeamManage : teamView);
+  const report = (s, a, e) => s.readReport({ taskKey: a.task_key, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit }, e);
+  registerView('futureaide_read_report', '分页读取指定任务的汇报正文。', reportSchema, report, compactInspectReport);
+  registerView('futureaide_agent_changes', '列出子代理及其后代成员的文件改动。', changesSchema,
+    (s, a, e) => s.changes(a, e), compactChanges);
+  registerView('futureaide_inspect_agent', '查看成员或团队节点的对话消息、输入回执和任务历史。', legacyInspectSchema, (s, a, e) => s.inspect({ name: a.name, maxMessages: a.max_messages ?? 20 }, e), compactInspect);
+  registerView('futureaide_inspect', '查详情。', current ? currentInspectSchema : inspectSchema, inspect, inspectView);
   register('futureaide_cancel_agent', '停止指定子代理及其后代成员的当前任务，保留会话上下文。', stopSchema, (s, a, e) => s.cancel(a, e), false, true);
   register('futureaide_delete_agent', '关闭并移除指定子代理及其所属后代成员，保留项目文件。', deleteSchema,
   (s, a, e) => s.delete({ name: a.name, ...(a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}) }, e), false, true);
@@ -654,7 +675,7 @@ export function scopedManagement({ service } = {}) {
     if (managedCaller) {
       const store = service.store;
       const { callerAgentId: agentId, callerTaskId: taskId, callerRequestId: requestId, target } = managedCaller;
-      registerParentTools(server, { extraFor, service: {
+      registerParentTools(server, { extraFor, surface: surface === LEGACY_SURFACE ? CURRENT_SURFACE : surface, service: {
         store,
         submitToParent: payload => store.submitParentMessage(agentId, payload, { taskId, requestId, target }),
         submitManagedFeedback: (input, _extra, error, deadline) => {

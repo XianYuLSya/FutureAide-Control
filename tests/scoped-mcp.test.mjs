@@ -38,8 +38,7 @@ test('installed MCP exposes only name-addressed tools and forwards trusted reque
   try {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
-      'fac_answer', 'fac_board', 'fac_inspect',
-      'fac_list', 'fac_run', 'fac_status', 'fac_team', 'fac_wait',
+      'FAC_answer', 'FAC_run', 'FAC_team',
     ]);
     assert.ok(!tools.some(tool => /spawn_agent|register_peer|create_session|profile_create/.test(tool.name)));
     for (const tool of tools) {
@@ -356,7 +355,7 @@ test('every tool keeps its own annotations: a write is never advertised as a rea
       assert.equal(annotations.openWorldHint, !readOnly, `${tool} openWorldHint`);
     }
     assert.deepEqual(current.filter(tool => tool.annotations.readOnlyHint).map(tool => tool.name).sort(),
-      ['fac_inspect', 'fac_list', 'fac_status', 'fac_wait']);
+      []);
   } finally { await legacy.close(); await close(); }
 });
 

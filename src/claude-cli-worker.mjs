@@ -50,12 +50,12 @@ function claudeActivityContent(event) {
   return event.message.content;
 }
 
-function noteClaudeFinalReceipt(event, kind, receipt, reportTool) {
+function noteClaudeFinalReceipt(event, kind, receipt, reportTools) {
   if (!receipt) return;
   const content = claudeActivityContent(event);
   if (!content) return;
   for (const part of content) {
-    if (kind === 'assistant' && part?.type === 'tool_use' && reportTool && part.name === reportTool) {
+    if (kind === 'assistant' && part?.type === 'tool_use' && reportTools?.has(part.name)) {
       receipt.startTool(part.id, part.input);
     } else if (kind === 'user' && part?.type === 'tool_result') {
       receipt.finishTool(part.tool_use_id, part.is_error === true ? undefined : part.content);
@@ -123,7 +123,9 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
     activeManagedRequestId, isCancelledRound,
     onReadError: () => addWarning(state, 'claude-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
   });
-  const reportTool = turn.mcpServer ? mcpToolName(turn.mcpServer, 'report_parent') : undefined;
+  const reportTools = turn.mcpServer
+    ? new Set(['FAC_report', 'report_parent'].map(tool => mcpToolName(turn.mcpServer, tool)))
+    : undefined;
   let nativeSessionId;
   const businessStarted = () => !turn.stagedControl || state.businessSubmitted;
   const drain = createWorkerStdoutReader(fileName(CLAUDE_TURN_FILES.stdout), {
@@ -132,7 +134,7 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
       event => !nativeSessionId || !event.session_id || event.session_id === nativeSessionId,
       (event, kind) => {
         if (kind === 'system' && event.subtype === 'init') nativeSessionId ??= state.cliSessionId;
-        if (businessStarted()) noteClaudeFinalReceipt(event, kind, receipt, reportTool);
+        if (businessStarted()) noteClaudeFinalReceipt(event, kind, receipt, reportTools);
       }),
     isTerminalResult: (kind, candidate) => kind === 'result' && (candidate.resultIsError
       || ((!turn.stagedControl || candidate.businessResultSeen === true)

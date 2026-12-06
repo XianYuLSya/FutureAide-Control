@@ -21,8 +21,8 @@ import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { LEGACY_SURFACE, SERVER_INSTRUCTIONS, forwardCall } from '../src/tool-contract.mjs';
 import { compactCurrentWait, compactWait } from '../src/tool-view.mjs';
 
-const publicNames = ['run', 'wait', 'answer', 'list', 'board', 'team', 'status', 'inspect'].map(suffix => `fac_${suffix}`);
-const parentNames = ['ask_parent', 'report_parent', 'feedback'];
+const publicNames = ['FAC_run', 'FAC_answer', 'FAC_team'];
+const parentNames = ['FAC_ask', 'FAC_report'];
 const executionTargets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const sorted = values => [...values].sort();
 const payload = result => JSON.parse(result.content[0].text);
@@ -163,12 +163,13 @@ test('public report task selects the corresponding authorised round and keeps ca
   const root = await f.clientFor(caller);
   const inspect = (args, client = root) => contents(client, 'fac_inspect', { view: 'report', ...args });
   const { tools } = await root.listTools();
-  const taskSchema = tools.find(tool => tool.name === 'fac_inspect').inputSchema.properties.task;
+  const taskSchema = tools.find(tool => tool.name === 'FAC_team').inputSchema.properties.task;
   assert.equal(taskSchema.type, 'integer');
   assert.equal(taskSchema.minimum, 0);
   const selectHistory = { name: record.name, task: taskSchema.minimum + 1 };
   assert.equal((await inspect(selectHistory)).text, 'A\u{1F642}OLD');
-  assert.match(taskSchema.description, /report 视图中，0 表示最新任务，1 表示上一项/);
+  assert.equal((await contents(root, 'FAC_team', { view: 'report', ...selectHistory })).text, 'A\u{1F642}OLD');
+  assert.match(taskSchema.description, /changes\/report 轮次，0=最新/);
   assert.equal((await inspect({ name: record.name, task: 2 })).taskKey, oldest.key);
   assert.equal((await inspect({ name: record.name, task: 2 })).text, 'FIRST');
   assert.equal((await inspect({ name: record.name, task: 0 })).text, 'NEW');
@@ -315,8 +316,8 @@ test('public wait keeps exact final bodies and confirms only actual once reclama
   assert.ok(blocked.events.every(event => event.reclaimed === undefined));
 });
 
-test('the eight public tools expose constrained fields and the runtime accepts cached inputs', async t => {
-  const server = new McpServer({ name: 'test', version: '2.7.0' });
+test('the three public tools expose constrained fields and the runtime accepts cached inputs', async t => {
+  const server = new McpServer({ name: 'test', version: '3.0.0' });
   const calls = [];
   registerScopedTools(server, { service: {
     run(args) {
@@ -326,6 +327,8 @@ test('the eight public tools expose constrained fields and the runtime accepts c
     },
     wait(args) { calls.push(['wait', args]); return { events: [], timedOut: true }; },
     answer(args) { calls.push(['answer', args]); return { name: 'member', answered: true }; },
+    list(args) { calls.push(['list', args]); return { scope: 'team', items: [] }; },
+    inspect(args) { calls.push(['inspect', args]); return { name: args.name, state: 'running' }; },
     manageTeam(args) { calls.push(['team', args]); return { action: args.action, ok: true, name: args.name }; },
     status() { return { ready: true, workspace: 'disk', backends: { 'codex-cli': { ready: true, models: ['model'] },
       'claude-cli': { ready: false } }, runningCount: 1, maxRunning: 2, queuedCount: 1 }; },
@@ -334,9 +337,9 @@ test('the eight public tools expose constrained fields and the runtime accepts c
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name), publicNames);
   assertFlatToolSchemas(tools);
-  const schemas = Object.fromEntries(tools.map(tool => [tool.name.slice('fac_'.length), tool.inputSchema]));
+  const schemas = Object.fromEntries(tools.map(tool => [tool.name.slice('FAC_'.length), tool.inputSchema]));
   for (const tool of tools) {
-    assert.ok(tool.description.length < 45, tool.name);
+    assert.ok(tool.description.length <= 6, tool.name);
     assert.match(tool.description, /\p{Script=Han}/u, tool.name);
     for (const field of Object.values(tool.inputSchema.properties)) assert.match(field.description, /\p{Script=Han}/u, tool.name);
     for (const hidden of ['detail', 'role', 'role_tier', 'client', 'taskKey', 'task_key', 'timeout_minutes', 'names', 'taskKeys', 'proxy', 'mode']) {
@@ -346,25 +349,30 @@ test('the eight public tools expose constrained fields and the runtime accepts c
   assert.deepEqual(schemas.run.properties.target.enum, executionTargets);
   assert.deepEqual(schemas.run.properties.tasks.items.required, ['name', 'message']);
   for (const field of Object.values(schemas.run.properties.tasks.items.properties)) assert.match(field.description, /\p{Script=Han}/u);
-  assert.deepEqual(schemas.team.properties.action.enum, ['stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']);
+  assert.deepEqual(schemas.team.properties.action.enum, ['list', 'status', 'inspect', 'stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']);
   for (const fields of [schemas.team.properties, schemas.run.properties, schemas.run.properties.tasks.items.properties]) {
     assert.ok(!Object.hasOwn(fields, 'timeout'));
     assert.ok(!Object.hasOwn(fields, 'timeout_minutes'));
   }
-  assert.deepEqual(schemas.wait.properties.name.anyOf.map(field => field.type), ['string', 'array']);
   for (const args of [{ message: 'task' }, { name: 'member' }, { name: 'member', message: ' ' },
     { tasks: [{ message: 'task' }] }, { tasks: [{ name: 'member', message: 'task' }], message: 'top' }]) {
-    assert.equal((await contents(client, 'fac_run', args)).error.code, 'invalid-arguments');
+    assert.equal((await contents(client, 'FAC_run', args)).error.code, 'invalid-arguments');
   }
   assert.deepEqual(calls, []);
-  assert.deepEqual(await contents(client, 'fac_run', { name: 'member', message: 'task', client: 'claude-cli', timeout_minutes: 57 }),
+  assert.deepEqual(await contents(client, 'FAC_run', { name: 'member', message: 'task', client: 'claude-cli', timeout_minutes: 57 }),
     { name: 'member', taskKey: 'receipt', wakeCmd: 'wait' });
   assert.deepEqual(calls.pop(), ['run', { name: 'member', message: 'task', target: 'claude-cli' }]);
   const tasks = [{ name: 'first', message: 'task', timeout: 300 }, { name: 'second', message: 'task' }];
-  assert.deepEqual(await contents(client, 'fac_run', { tasks, timeout: 'max' }), {
+  assert.deepEqual(await contents(client, 'FAC_run', { tasks, timeout: 'max' }), {
     items: [{ name: 'first', taskKey: 'first' }, { name: 'second', taskKey: 'second' }], wakeCmd: 'batch',
   });
   assert.deepEqual(calls.pop(), ['run', { tasks: [{ name: 'first', message: 'task' }, tasks[1]] }]);
+  assert.deepEqual(await contents(client, 'FAC_team', {}), { scope: 'team', hasHierarchy: false, items: [], total: 0 });
+  assert.equal(calls.pop()[0], 'list');
+  const inspected = await contents(client, 'FAC_team', { name: 'member', view: 'summary' });
+  assert.equal(inspected.name, 'member');
+  assert.equal(inspected.state, 'running');
+  assert.equal(calls.pop()[0], 'inspect');
   for (const [args, names, taskKeys, seconds] of [[{}, undefined, undefined, 45], [{ name: 'member' }, ['member'], undefined, 45],
     [{ name: ['first', 'second'] }, ['first', 'second'], undefined, 45], [{ names: ['first'], timeout_seconds: 0 }, ['first'], undefined, 0],
     [{ taskKeys: ['receipt'] }, undefined, ['receipt'], 45]]) {
@@ -372,7 +380,7 @@ test('the eight public tools expose constrained fields and the runtime accepts c
     const [, options] = calls.pop();
     assert.deepEqual([options.names, options.taskKeys, options.timeoutSeconds], [names, taskKeys, seconds]);
   }
-  await contents(client, 'fac_answer', { target: 'member', task_key: 'receipt', message: 'yes' });
+  await contents(client, 'FAC_answer', { target: 'member', task_key: 'receipt', message: 'yes' });
   assert.deepEqual(calls.pop(), ['answer', { target: 'member', taskKey: 'receipt', message: 'yes' }]);
   await contents(client, 'fac_answer', { agent: 'member', questionId: 'q-camel', message: 'ok' });
   assert.deepEqual(calls.pop(), ['answer', { name: 'member', message: 'ok', questionIds: ['q-camel'] }]);
@@ -384,13 +392,15 @@ test('the eight public tools expose constrained fields and the runtime accepts c
     tasks: [{ role: 'cached-worker', role_tier: 'base', message: 'build' }],
   }), { items: [{ name: 'cached-worker', taskKey: 'cached-worker' }], wakeCmd: 'batch' });
   assert.deepEqual(calls.pop(), ['run', { tasks: [{ name: 'cached-worker', message: 'build' }] }]);
-  const badField = await contents(client, 'fac_team', { action: 'resume', name: 'member', discard_worktree: true });
+  const badField = await contents(client, 'FAC_team', { action: 'resume', name: 'member', discard_worktree: true });
   assert.match(badField.error.message, /discard_worktree.+Use/);
-  await contents(client, 'fac_team', { action: 'resume', name: 'member', timeout: 'medium' });
+  await contents(client, 'FAC_team', { action: 'resume', name: 'member', timeout: 'medium' });
   assert.equal(calls.pop()[1].timeout, undefined);
-  assert.deepEqual(await contents(client, 'fac_status'), { ready: true, backends: ['codex-cli'],
+  const expectedStatus = { ready: true, backends: ['codex-cli'],
     capacity: { runningCount: 1, maxRunning: 2, queuedCount: 1 },
-    authReady: { 'codex-cli': null, 'claude-cli': null, 'agy-cli': null } });
+    authReady: { 'codex-cli': null, 'claude-cli': null, 'agy-cli': null } };
+  assert.deepEqual(await contents(client, 'FAC_team', { action: 'status' }), expectedStatus);
+  assert.deepEqual(await contents(client, 'fac_status'), expectedStatus);
 });
 
 test('public batch kick advertises its array only for kick and returns each full receipt', async t => {
@@ -408,7 +418,7 @@ test('public batch kick advertises its array only for kick and returns each full
   const client = await connect(t, server);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name), publicNames);
-  const tool = tools.find(tool => tool.name === 'fac_team');
+  const tool = tools.find(tool => tool.name === 'FAC_team');
   const kick = args => contents(client, tool.name, { action: 'kick', ...args });
   const args = { action: 'kick', name: ['one', 'two'], keep_children: false, discard_worktree: true };
   assert.deepEqual(await kick(args), { items });
@@ -420,8 +430,8 @@ test('public batch kick advertises its array only for kick and returns each full
   const { properties } = tool.inputSchema;
   assert.deepEqual(properties.name.anyOf.map(option => option.type), ['string', 'array']);
   assert.equal(properties.name.anyOf[1].minItems, 1);
-  assert.match(SERVER_INSTRUCTIONS, /action: "kick", name: string \| string\[\]/);
-  assert.match(SERVER_INSTRUCTIONS, /report \(task\?, offset\?, limit\?\)/);
+  assert.match(SERVER_INSTRUCTIONS, /FAC_team/);
+  assert.match(SERVER_INSTRUCTIONS, /FAC_run/);
   assert.deepEqual(forwardCall(tool.name, args, tools), { name: tool.name, arguments: args });
   const cached = { ...tool, inputSchema: { ...tool.inputSchema, properties: { ...properties, name: { type: 'string' } } } };
   assert.throws(() => forwardCall(tool.name, args, [cached]), { code: 'surface-upgrade-required' });
@@ -495,19 +505,21 @@ test('public compact status shows only explicit authentication evidence and keep
   const client = await connect(t, server);
   const old = await connect(t, legacy);
   const { tools } = await client.listTools();
-  const { name, inputSchema } = tools.find(tool => tool.name === 'fac_status');
-  assert.deepEqual(inputSchema.properties, {});
+  const teamTool = tools.find(tool => tool.name === 'FAC_team');
+  assert.ok(teamTool.inputSchema.properties.action.enum.includes('status'));
   const original = { ready: true, backends: ['codex-cli', 'agy-cli'], capacity: { maxRunning: 2 },
     modelCatalog: { 'codex-cli': { models: ['sample'], defaultModel: 'sample' } } };
-  assert.deepEqual(await contents(client, name), { ...original,
+  assert.deepEqual(await contents(client, 'FAC_team', { action: 'status' }), { ...original,
     authReady: { 'codex-cli': false, 'claude-cli': true, 'agy-cli': null } });
-  assert.deepEqual(await contents(client, name, { detail: true }), original);
+  assert.deepEqual(await contents(client, 'FAC_team', { action: 'status', detail: true }), original);
+  assert.deepEqual(await contents(client, 'fac_status'), { ...original,
+    authReady: { 'codex-cli': false, 'claude-cli': true, 'agy-cli': null } });
   assert.deepEqual(await contents(old, 'futureaide_status'), original);
   assert.deepEqual(await contents(old, 'futureaide_status', { detail: true }), original);
   probe.backends['codex-cli'].authReady = null;
   probe.backends['claude-cli'].authReady = 'false';
   probe.backends['agy-cli'].authReady = false;
-  assert.deepEqual((await contents(client, name)).authReady, { 'codex-cli': null, 'claude-cli': null, 'agy-cli': false });
+  assert.deepEqual((await contents(client, 'FAC_team', { action: 'status' })).authReady, { 'codex-cli': null, 'claude-cli': null, 'agy-cli': false });
 });
 
 test('MCP ignores old task-time fields regardless of value', async t => {
@@ -682,7 +694,7 @@ test('all three managed transports share discovery, verified callbacks and subtr
       try {
         const upward = payload(await childBridge.callTool('fac_board', { message: `@${binding.agentId} update` }));
         assert.equal(upward.error.code, 'permission-denied');
-        assert.match(upward.error.message, /report_parent\(\{ message, final: false \}\)/);
+        assert.match(upward.error.message, /FAC_report\(\{ message, final: false \}\)/);
       } finally { await childBridge.close(); }
       for (const [name, args] of [
         ['fac_list', { scope: 'all' }], ['futureaide_list_agents', { name: 'outside' }],

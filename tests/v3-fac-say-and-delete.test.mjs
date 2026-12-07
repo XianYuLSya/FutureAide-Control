@@ -14,6 +14,7 @@ import { scopedManagement } from '../src/mcp-server.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { activeManagedRequestId, RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
+import { forwardCall, PUBLIC_TOOL_DEFINITIONS } from '../src/tool-contract.mjs';
 
 const payload = result => JSON.parse(result.content[0].text);
 const call = async (client, name, args = {}) => payload(await client.callTool({ name, arguments: args }));
@@ -336,4 +337,16 @@ test('FAC_run enforces managed subtree authorization and FAC_team delete handles
   assert.equal(batchDel.items[0].ok, true);
   assert.equal(f.record('worker1'), undefined);
   assert.equal(f.record('worker3'), undefined);
+});
+
+test('bridges refuse once: names on a service that would take them as literal names', () => {
+  for (const name of ['FAC_new_A', 'FAC_run']) {
+    const current = PUBLIC_TOOL_DEFINITIONS.find(tool => tool.name === name);
+    const { 'futureaide/once': _, ...olderMeta } = current._meta;
+    const older = { ...current, _meta: olderMeta };
+    const once = { name: 'once:worker1', message: 'go' };
+    assert.deepEqual(forwardCall(name, once, [current]), { name, arguments: once });
+    assert.throws(() => forwardCall(name, once, [older]), { code: 'surface-upgrade-required' }, name);
+    assert.equal(forwardCall(name, { name: 'worker1', message: 'go' }, [older]).name, name);
+  }
 });

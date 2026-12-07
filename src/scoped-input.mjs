@@ -18,7 +18,7 @@ import { authorizeManagedTool, MEMBER_NAME_IN_USE_MESSAGE, mergeRunTaskDefaults,
 import { DEFAULT_TARGET, hostLabel, isTargetDisabled, TARGET_LABELS } from './agent-backend.mjs';
 import { matchPreset } from './config.mjs';
 import { inputWakeCursor } from './scoped-wait.mjs';
-import { CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId, priorities } from './tool-contract.mjs';
+import { CURRENT_SURFACE, LEGACY_SURFACE, ONCE_PREFIX, isWakeConversationId, priorities } from './tool-contract.mjs';
 import {
   assertFolderName, createTeamDirectory, isFolderName, memberNameCandidates, releaseMemberFolder, releaseTeamDirectory,
   reserveMemberFolder, resolveProjectRoot, sameTeamRoot,
@@ -29,9 +29,8 @@ const initialMessage = Symbol('run initial message');
 // Only the service sets a member's team folder: removing the member deletes it.
 const teamFolderBinding = Symbol('run team folder');
 
-// Members stay until FAC_end deletes them. "once:" in front of a name makes the member
+// Members stay until they are deleted. "once:" in front of a name makes the member
 // one-shot: it is reclaimed when the round it is given ends.
-const ONCE_PREFIX = /^once[:：]\s*/i;
 export function splitOnceName(name) {
   const match = typeof name === 'string' ? ONCE_PREFIX.exec(name) : null;
   return match ? { name: name.slice(match[0].length), once: true } : { name, once: false };

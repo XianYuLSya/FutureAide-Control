@@ -23,6 +23,8 @@ export const PARENT_TOOLS = Object.freeze(['FAC_ask', 'FAC_report']);
 export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...SUBORDINATE_TOOLS]);
 export const TEAM_READ_ACTIONS = Object.freeze(['list', 'inspect']);
 export const TEAM_ACTIONS = Object.freeze(['list', 'inspect', 'stop', 'delete', 'merge', 'reparent']);
+// "once:" in front of a member name makes that member one-shot.
+export const ONCE_PREFIX = /^once[:：]s*/i;
 
 export const isPublicTool = name => PUBLIC_TOOLS.includes(name);
 export const isParentCallbackTool = name => PARENT_TOOLS.includes(name);
@@ -187,7 +189,7 @@ export function publicTool(name, description, schema, { readOnly = false, destru
 const currentTool = (name, description, schema, options) => ({
   ...publicTool(name, description, schema, options),
   _meta: { 'futureaide/contract': CURRENT_CONTRACT, 'futureaide/version': SERVER_VERSION, 'futureaide/unlimited': true,
-    'futureaide/teams': true },
+    'futureaide/teams': true, 'futureaide/once': true },
 });
 
 export const PUBLIC_TOOL_DEFINITIONS = Object.freeze([
@@ -230,6 +232,11 @@ export function forwardCall(name, args, advertised) {
         { code: 'surface-upgrade-required' });
     }
     if (isBatchDelete(name, args) && !supportsBatchDelete(definition)) {
+      throw upgradeRequired();
+    }
+    // An older service would take "once:worker1" as a literal member name.
+    if (['FAC_new_A', 'FAC_run'].includes(name) && ONCE_PREFIX.test(args.name ?? '')
+        && definition._meta?.['futureaide/once'] !== true) {
       throw upgradeRequired();
     }
   }

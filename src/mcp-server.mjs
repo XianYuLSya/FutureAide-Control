@@ -32,13 +32,15 @@ import {
   PUBLIC_TOOL_DEFINITIONS,
   SERVER_INSTRUCTIONS,
   SERVER_VERSION,
+  SUBORDINATE_TOOLS,
   askParentSchema,
   isBatchDelete,
   isParentCallbackTool,
   parseInput,
   publicAnswerSchema,
+  publicNewAgentSchema,
+  publicNewTeamSchema,
   publicRunSchema,
-  publicSaySchema,
   publicTeamSchema,
   readOnlyCall,
   reportParentSchema,
@@ -155,6 +157,7 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
         const text = fullReport ? JSON.stringify(compactInspectReport(result))
           : originalExit || (batchDelete && Array.isArray(result?.items)) ? JSON.stringify(payload())
           : !view ? boundedOutput(payload())
+          : view.plain ? String(payload())
           : compactOutput(payload(), view.reduced ? () => view.reduced(result, args) : undefined);
         const memberError = isInspectCall && result?.state === 'failed' && result?.name;
         return {
@@ -178,11 +181,16 @@ export function registerScopedTools(server, options = {}) {
   const registry = registryFor(server);
   registry.visible = () => options.visibleTools ?? PUBLIC_TOOLS;
 
-  register('FAC_run', publicRunSchema,
-    (s, a, e) => s.run({ name: a.name, message: a.message }, e, { surface: CURRENT_SURFACE }),
+  const teamReceipt = result => result.result;
+  teamReceipt.plain = true;
+  register('FAC_new_T', publicNewTeamSchema, (s, a, e) => s.newTeam({ root: a.root }, e), teamReceipt);
+
+  register('FAC_new_A', publicNewAgentSchema,
+    (s, a, e) => s.newAgent({ name: a.name, message: a.message,
+      ...Object.fromEntries(['target', 'model', 'effort'].filter(key => a[key] !== undefined).map(key => [key, a[key]])) }, e),
     result => compactRun(result, { current: true }));
 
-  register('FAC_say', publicSaySchema,
+  register('FAC_run', publicRunSchema,
     (s, a, e) => s.say({ name: a.name, message: a.message }, e),
     result => compactRun(result, { current: true }));
 
@@ -336,7 +344,7 @@ export function makeScopedServer({ configPath, scopedFactory = createScopedAgent
     });
   };
   registerScopedTools(server, { service, diagnostics, inputSignal,
-    ...(reportSurface === 'managed' ? { visibleTools: [...PUBLIC_TOOLS, ...PARENT_CALLBACKS] } : {}),
+    ...(reportSurface === 'managed' ? { visibleTools: [...SUBORDINATE_TOOLS, ...PARENT_CALLBACKS] } : {}),
   });
   registerParentTools(server, { service, diagnostics });
   void service().catch(() => {});

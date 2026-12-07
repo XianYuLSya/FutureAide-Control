@@ -552,6 +552,9 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
       workspace: dir,
       created: false,
       task: { taskId: 'task-1' },
+      presetPrompt: 'PRESET RULE',
+      teamDir: path.join(dir, '.agents', 'team1'),
+      teamFolder: path.join(dir, '.agents', 'team1', 'codex-worker'),
     };
     const requestDir = path.join(stateDir, 'scoped', record.ownerId, record.agentId);
     const cliSpec = { command: process.execPath, prefixArgs: [fakeScript] };
@@ -626,6 +629,12 @@ test('codex-cli backend runs fresh turn, resumes threadId, injects proxy env, an
     assert.equal(inv1.httpsProxy, `http://127.0.0.1:${proxy.port}`);
     assert.equal(inv1.codexHome, codexHome);
     assert.ok(inv1.args.some(a => a.includes('mcp_servers.futureaide_report.command=')));
+    // A team member's first turn names its own folder and the shared one before its preset prompt.
+    const folderLine = inv1.stdin.indexOf(`你的目录：${record.teamFolder}。`);
+    assert.ok(folderLine >= 0, inv1.stdin);
+    assert.ok(inv1.stdin.includes(path.join(record.teamDir, 'teams')), inv1.stdin);
+    assert.ok(folderLine < inv1.stdin.indexOf('PRESET RULE'));
+    assert.ok(inv1.stdin.indexOf('PRESET RULE') < inv1.stdin.indexOf('Check status'));
 
     const turnDir = path.join(requestDir, 'codex-cli', 'turns', 'req-1');
     const savedTurn = JSON.parse(await readFile(path.join(turnDir, 'state.json'), 'utf8'));

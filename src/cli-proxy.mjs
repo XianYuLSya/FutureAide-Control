@@ -3,9 +3,10 @@
 import { execFile } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { probeProxyProtocol, PROXY_PROTOCOLS, proxyCredentials } from './cli-proxy-protocol.mjs';
+import { ensureProxyLaunched, proxyLaunchFor } from './proxy-launch.mjs';
 
 const exec = promisify(execFile);
 
@@ -370,7 +371,8 @@ async function verifyEndpoint(proxyUrl, { timeoutMs = 1500, expectedPid, expecte
   const { hostname: host, port } = endpoint;
   const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(Math.ceil(timeoutMs), 2 ** 31 - 1) : 1500;
   const signal = AbortSignal.timeout(budget);
-  const unavailable = error => ({ ok: false, host, port, code: 'proxy-unavailable', error });
+  let listening = false;
+  const unavailable = error => ({ ok: false, host, port, code: 'proxy-unavailable', error, ...(listening ? { listening } : {}) });
   const ready = listenerPid => ({ ok: true, host, port, error: null, ...(listenerPid ? { listenerPid } : {}) });
   async function simulateProbe() {
     const result = await beforeAbort(Promise.resolve().then(() => injectedProbe(proxyUrl)), signal);
@@ -390,6 +392,7 @@ async function verifyEndpoint(proxyUrl, { timeoutMs = 1500, expectedPid, expecte
       try {
         if (expectedPid !== undefined && !local) return unavailable('The expected proxy PID must own a local listener.');
         const owner = local ? await listenerPid(address, port, signal) : null;
+        if (owner) listening = true;
         if (local && (!owner || (expectedPid !== undefined && owner !== expectedPid))) {
           reason = 'The local proxy listener has no verified owning PID.';
           continue;
@@ -444,15 +447,38 @@ function findManualOverride(target, config, env) {
   }
 }
 
+// A bound proxy on this machine with a proxyLaunch entry and no listener is started once;
+// every route resolving it meanwhile waits for the same readiness probe.
+async function startBoundProxy({ config, spec, probe, check, launchProxy, proxyLockDir }) {
+  let launch;
+  try { launch = proxyLaunchFor(config, spec.proxyUrl, spec.port); }
+  catch (error) { return { probe, note: ` ${error.message}` }; }
+  if (!launch) return { probe, note: '' };
+  if (probe.listening) return { probe, note: ` Another process holds port ${spec.port}, so ${launch.command} was not started.` };
+  const started = await ensureProxyLaunched({ port: spec.port, spec: launch, probe: check, lockDir: proxyLockDir,
+    ...(launchProxy ? { launch: launchProxy } : {}) });
+  const result = started.probe ?? probe;
+  const proxyLaunched = started.launched ? { pid: started.launched.pid } : undefined;
+  if (result.ok) return { probe: result, note: '', proxyLaunched };
+  const note = started.launchError ? ` Starting ${launch.command} failed: ${started.launchError.message}`
+    : started.launched ? ` Started ${launch.command}, but it was not ready within ${launch.startupTimeoutMs}ms.`
+    : started.lockHeld ? ` Another process took port ${spec.port} but did not answer as a proxy within ${launch.startupTimeoutMs}ms.`
+    : ` Another FutureAide process was starting ${launch.command}; it was not ready within ${launch.startupTimeoutMs}ms.`;
+  return { probe: result, note, proxyLaunched };
+}
+
 /**
  * Resolve the effective network route for a headless CLI target.
- * Both a missing binding and an unready proxy fail closed.
+ * Both a missing binding and an unready proxy fail closed; an unready local proxy with a
+ * proxyLaunch entry is started first.
  */
 export async function resolveCliRoute({
   target = 'codex-cli',
   config = {},
   env = process.env,
   checkProxy = checkProxyReachable,
+  launchProxy,
+  proxyLockDir = tmpdir(),
 } = {}) {
   const injectedProbe = checkProxy === checkProxyReachable ? undefined : checkProxy;
   const manual = findManualOverride(target, config, env);
@@ -482,7 +508,12 @@ export async function resolveCliRoute({
       };
     }
     if (spec?.mode === 'proxy') {
-      const probe = await verifyEndpoint(spec.proxyUrl, { expectedPort: spec.port, injectedProbe });
+      const check = () => verifyEndpoint(spec.proxyUrl, { expectedPort: spec.port, injectedProbe });
+      let probe = await check();
+      let note = '', proxyLaunched;
+      if (!probe.ok && probe.code === 'proxy-unavailable') {
+        ({ probe, note, proxyLaunched } = await startBoundProxy({ config, spec, probe, check, launchProxy, proxyLockDir }));
+      }
       return {
         ok: probe.ok,
         source: 'manual',
@@ -494,9 +525,10 @@ export async function resolveCliRoute({
         profileName: null,
         profileId: null,
         ...(probe.listenerPid ? { proxyPid: probe.listenerPid } : {}),
+        ...(proxyLaunched ? { proxyLaunched } : {}),
         ...(!probe.ok ? {
           code: probe.code,
-          error: `Bound proxy ${redactConfiguredProxyUrl(spec.proxyUrl)} (${manual.from}) is not ready: ${probe.error}`,
+          error: `Bound proxy ${redactConfiguredProxyUrl(spec.proxyUrl)} (${manual.from}) is not ready: ${probe.error}${note}`,
         } : {}),
       };
     }

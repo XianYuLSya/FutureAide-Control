@@ -915,7 +915,7 @@ test('a saved Codex provider error gives the same repair action in both compact 
   const normalized = taskFailureError(failure, 'persistent');
   assert.equal(normalized.code, 'codex-cli-resume-provider-unavailable');
   assert.equal(normalized.message, 'The saved Codex thread’s model provider is unavailable in the current configuration.');
-  assert.match(normalized.action, /new `name`/);
+  assert.match(normalized.action, /new member with `FAC_new_A`/);
   assert.match(normalized.action, /codex login status.*provider configuration/);
   const item = { name: 'worker', state: 'failed', lifetime: 'persistent', error: failure };
   const snapshot = { items: [item] };

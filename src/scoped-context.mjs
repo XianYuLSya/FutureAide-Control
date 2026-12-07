@@ -10,6 +10,7 @@ import {
 } from './cli-proxy.mjs';
 import { lstat } from 'node:fs/promises';
 import { worktreeError, plainDirectoryPath } from './worktree-guard.mjs';
+import { removeMemberFolder as removeTeamMemberFolder } from './team-folders.mjs';
 import { activeReportPort } from './report-endpoint.mjs';
 import {
   managedTokenFile, MANAGED_TOKEN_FILENAME, canManageMember, resolveMemberSelector, verifyManagedCaller, archivedMemberCandidates,
@@ -92,6 +93,10 @@ export function createScopedContext({
     if (!path.relative(scopedRoot, directory)) throw worktreeError('worktree-unverified', 'Cannot remove the whole state root.');
     if (await plainDirectoryPath(scopedRoot, directory)) await removeTree(directory, { recursive: true, force: true });
   };
+
+  // A member's team folder goes with the member. A folder that cannot be removed
+  // (open file, link on the way) stays rather than blocking the member's removal.
+  const removeMemberFolder = record => removeTeamMemberFolder(record, removeTree).catch(() => false);
 
   const adapterDeps = record => {
     const load = () => store.get(record.agentId) ?? record;
@@ -344,6 +349,12 @@ export function createScopedContext({
     return resolveCallingContext(extra,
       { knownOwner: store.owner(ownerId), callCodex: codexOwnerCall, nativeRequest, verifyClaude, bindOwner,
         defaultWorkspace: config.workspace });
+  }
+
+  /** The team of the caller's top-level lead, which every managed descendant shares. */
+  function teamForOwner(owner, extra) {
+    const team = store.owner(resolveTeamRootOwnerId(owner, extra))?.team;
+    return team?.dir ? team : undefined;
   }
 
   function saveContext(resolved) {
@@ -669,7 +680,7 @@ export function createScopedContext({
   return {
     agentDirectory, checkHost, backendFor, verifyClaudeCliProxyIfConfigured, canAccessMember,
     queryContext, resolveTeamRootOwnerId, named, managedPath, memberChain, resolveMember, recheckMember, forgetBackend, rootOwnerIdForRecord,
-    removeScopedDirectory, permittedRecords, targetCallerExtraForOwner, context,
+    removeScopedDirectory, removeMemberFolder, teamForOwner, permittedRecords, targetCallerExtraForOwner, context,
     visibleRecords, ensureTargetBackend, withName, resolveManagedCliRoute, cliConfigForRecord,
     entryStatus, entryManageCliProxy,
   };

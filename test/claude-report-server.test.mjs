@@ -38,7 +38,7 @@ test('the surface carries the management tools and no reporting tools of its own
   const { client, close } = await inMemory(undefined, scopedManagement({ service: {} }));
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name), ['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team']);
+    assert.deepEqual(tools.map(tool => tool.name), ['FAC_new_T', 'FAC_new_A', 'FAC_run', 'FAC_answer', 'FAC_team']);
     for (const { inputSchema } of tools) {
       assert.equal(inputSchema.additionalProperties, false);
       for (const field of ['session_id', 'sessionId', 'chatId', 'ownerId']) assert.equal(inputSchema.properties[field], undefined);
@@ -75,8 +75,10 @@ test('the service instructions stay short and name no session argument', () => {
   assert.equal(INSTRUCTIONS, SERVER_INSTRUCTIONS);
   assert.doesNotMatch(INSTRUCTIONS, /session id|chat id|会话 ID|聊天 ID/i);
   assert.match(INSTRUCTIONS, /^调度子代理。/);
+  assert.match(INSTRUCTIONS, /FAC_new_T/);
+  assert.match(INSTRUCTIONS, /FAC_new_A/);
   assert.match(INSTRUCTIONS, /FAC_run/);
-  assert.match(INSTRUCTIONS, /FAC_say/);
+  assert.doesNotMatch(INSTRUCTIONS, /FAC_say/);
   assert.match(INSTRUCTIONS, /FAC_answer/);
   assert.match(INSTRUCTIONS, /FAC_team/);
   assert.match(INSTRUCTIONS, /FAC_ask/);

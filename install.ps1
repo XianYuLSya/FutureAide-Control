@@ -10,7 +10,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ([IO.Path]::GetPathRoot($PSScriptRoot).TrimEnd('\') -ieq 'C:') {
-    throw 'Keep the runtime package on D: or another non-C: drive before installing. Setup will not move or delete anything on C:.'
+    throw 'Keep the runtime package on D: or another non-C: drive before installing. Setup will not move anything on C:, and deletes there only installed skill files the package no longer ships.'
 }
 $nodePath = (Get-Command node -ErrorAction Stop).Source
 & $nodePath -e "const [major, minor] = process.versions.node.split('.').map(Number); if (major < 24 || (major === 24 && minor < 14)) { process.stderr.write('Node.js 24.14 or newer is required.\n'); process.exit(1); }"

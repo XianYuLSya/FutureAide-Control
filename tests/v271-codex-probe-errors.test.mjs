@@ -74,7 +74,7 @@ test('a Codex resume rejected by the saved provider points to login or a fresh n
 
   const { turnFailure } = await backend.observe();
   assert.equal(turnFailure.code, 'codex-cli-resume-provider-unavailable');
-  assert.match(turnFailure.action, /codex login status.*FAC_run.*new `name`/);
+  assert.match(turnFailure.action, /codex login status.*new member with `FAC_new_A`/);
   assert.equal((await backend.turn({ requestId })).failure.action, turnFailure.action);
   assert.equal(taskFailureError({ code: turnFailure.code, message: turnFailure.message }, record.lifetime).action, turnFailure.action);
   assert.equal(taskFailureError({ ...native.error, action: 'Resume the member to retry.' }, record.lifetime).action, turnFailure.action);

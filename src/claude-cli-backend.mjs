@@ -1,4 +1,5 @@
 import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
+import { memberPromptField } from './team-folders.mjs';
 import { publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -321,7 +322,7 @@ export function createClaudeCliBackend(record, deps = {}) {
         const current = load();
         const callerEnv = { ...mcpConfig?.callerEnv, FUTUREAIDE_MANAGED_TARGET: 'claude-cli' };
         const result = await runner.startClaudeTurn({ callerEnv, cli, directory: dir, workspace: current.workspace, name: current.name,
-          ...(current.presetPrompt ? { presetPrompt: current.presetPrompt } : {}),
+          ...memberPromptField(current),
           requestId, compactSwitchFrom, sessionId,
           resume: !compactSwitchFrom && value.started === true, message, model: model?.model,
           effort: model?.reasoningEffort, mcpConfig, config: deps.config, stagedControl: true,

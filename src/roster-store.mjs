@@ -921,6 +921,12 @@ export class RosterStore {
     if (!sameCaller || saved.workspace !== owner.workspace) throw new Error('This chat is already bound to another project.');
     return saved;
   }
+  /** Bind an owner to its team once; returns the team the owner holds afterwards. */
+  bindOwnerTeam(id, team) {
+    this.db.prepare("UPDATE owners SET body=json_set(body,'$.team',json(?)) WHERE id=? AND json_type(body,'$.team') IS NULL")
+      .run(JSON.stringify(team), id);
+    return this.owner(id)?.team;
+  }
   /** A restarted session keeps its owner; only the way to reach it moves. */
   rebindOwner(id, binding) {
     this.db.prepare("UPDATE owners SET body=json_set(body,'$.pid',?,'$.binding',json(?)) WHERE id=?").run(binding.pid, JSON.stringify(binding), id);
@@ -4538,7 +4544,8 @@ export class RosterStore {
       };
       try {
         if (this.remove(record, { deliveredReceipt: true, recheck }) === false) continue;
-        removed.push({ agentId: record.agentId, ownerId: record.ownerId, name: record.name, target: record.target ?? 'dsh' });
+        removed.push({ agentId: record.agentId, ownerId: record.ownerId, name: record.name, target: record.target ?? 'dsh',
+          ...(record.teamFolder ? { teamFolder: record.teamFolder, teamDir: record.teamDir } : {}) });
       } catch { /* busy reader retries on next sweep */ }
     }
     return removed;

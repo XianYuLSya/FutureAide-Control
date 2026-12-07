@@ -892,7 +892,7 @@ export async function startAntigravityCallerBridge({
 
   const routeCall = async (name, args, endpoint, conversationId, workspace, signal) => {
     const { key } = scopeFor(endpoint, conversationId, workspace);
-    const refresh = ['FAC_run', 'FAC_say'].includes(name) || isBatchDelete(name, args);
+    const refresh = ['FAC_new_T', 'FAC_new_A', 'FAC_run'].includes(name) || isBatchDelete(name, args);
     if (key !== discovery?.key || refresh) {
       const budget = discoveryBudget(waitMs, lifetime.signal, signal);
       try {

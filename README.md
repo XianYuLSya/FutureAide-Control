@@ -11,10 +11,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ```js
-FAC_run({ name: "parser1", message: "Fix the parser and run its tests." })
+FAC_new_T({ root: "D:/work/my-project" })   // → team1 创建成功
+FAC_new_A({ name: "parser", message: "Fix the parser and run its tests." })
 ```
 
-Give each helper a name and reuse it with `FAC_run` to continue or resume stopped/failed work. Use `FAC_say({ name, message })` to send an urgent, preemptive message directly to an existing helper. Configure reusable presets under `presets` in `config.json` (each key is the preset name, with optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`) and dispatch parallel helpers by adding a numeric suffix such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member or `FAC_team({ action: "delete", name })` to remove it.
+`FAC_new_T` creates the team folder `<root>/.agents/team<N>` (the lowest free number) with a shared `teams` folder and binds the calling chat to it. Only a top-level chat can create a team. Every helper that chat or its descendants then create with `FAC_new_A` gets its own `<root>/.agents/team<N>/<name>` folder, named in its first prompt, and the folder is deleted with the helper. Without a team, helpers work as before, without folders.
+
+`FAC_new_A` always creates a new helper. A name already in use gets the next number (`parser`, `parser2`, `parser3`), and the receipt's `name` is the one to use afterwards. Use `FAC_run({ name, message })` to continue an existing helper or resume stopped/failed work; it preempts a running turn. Configure reusable presets under `presets` in `config.json` (each key is the preset name, with optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`); a numbered name such as `parser2` uses the `parser` preset. `FAC_new_A` also takes optional `target` (`codex-cli`, `claude-cli` or `agy-cli`), `model` and `effort`, which override the preset for that helper. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member or `FAC_team({ action: "delete", name })` to remove it.
 
 Run the receipt’s `wakeCmd` in the background to collect final reports, questions, and failures. The installer writes `.cmd` and extensionless launchers for `fac` and `fac-wait` under `~/.local/bin` for Windows shells and Git Bash. Add that directory to your shell’s PATH. Existing scripts can keep using `futureaide` and `futureaide-wait` with the same arguments, output, and exit codes.
 
@@ -31,6 +34,8 @@ Check the receipt for applied files and any retained tree or recovery path.
 ### Managed CLI accounts and proxy routes
 
 Set a route for each managed backend in the runtime configuration. A manually bound proxy (port or URL) must pass the readiness check before launch. To allow a direct connection for a specific backend, set its `cliRoutes` entry to `"direct"`.
+
+FutureAide can start a proxy on this machine when nothing listens on its bound port. Register the command under the port in `proxyLaunch`, for example `"proxyLaunch": { "7890": { "command": "proxy/mihomo.exe", "args": ["-d", "proxy"] } }`. Relative paths resolve from the configuration file's directory, and `cwd` defaults to the command's folder. The first route check for a `127.0.0.1` or `localhost` binding starts the command hidden and independent of FutureAide's processes, then every launch waits for the readiness check, up to `startupTimeoutMs` (default 15000). A port that another program already holds is left alone.
 
 For a separate Claude account, set `claudeConfigDir` to a dedicated directory in the configuration or selected profile. Relative paths resolve from the configuration file's directory. Run `fac auth login claude-cli` with that configuration to sign in. Managed Claude turns, model discovery and status probes use the same directory. The desktop app keeps its own credentials.
 
@@ -61,8 +66,9 @@ A finished worker's bound v1 request can schedule up to five fresh native sessio
 
 | Tool | Use |
 | --- | --- |
-| `FAC_run` | Dispatch, continue, or resume a named helper (`name`, `message`). |
-| `FAC_say` | Send an urgent, preemptive message directly to an existing helper (`name`, `message`). |
+| `FAC_new_T` | (Top-level chats) Create the chat's team folder under a project root (`root`). |
+| `FAC_new_A` | Create a helper and send its first task (`name`, `message`, optional `target`, `model`, `effort` that override the preset); a taken name gets the next number. |
+| `FAC_run` | Continue or resume an existing helper, preempting a running turn (`name`, `message`). |
 | `FAC_answer` | Reply to a member’s question. |
 | `FAC_team` | Query (`list`, `inspect`) and manage (`stop`, `delete`, `merge`, `reparent`) team members. |
 | `FAC_ask` | (Managed helpers) Ask the direct parent when blocked. |

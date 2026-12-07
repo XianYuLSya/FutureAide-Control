@@ -53,7 +53,7 @@ export function createScopedTeam({
   invalidateRelease, beginTask, negotiateTree, backendFor, sendDispatch, targetCallerExtraForOwner,
   announceWork, callCreate, ensureWorker, context, ensureMonitor, buildWakeCmd,
   workspaceDiff, resolveManagedCliRoute, cliConfigForRecord, prepare, callCancel, callSend,
-  callManageTeam, callPoll, resolveRequestedPin,
+  callManageTeam, callPoll, resolveRequestedPin, removeMemberFolder = async () => false,
   resolveMember, memberChain, recheckMember,
 }) {
   const isActiveSameParentSibling = (actor, member) => Boolean(
@@ -596,6 +596,7 @@ export function createScopedTeam({
       if (store.remove(record, { deliveredReceipt: autoClaimed || autoRetry, recheck: current => sameCleanupTarget(record, current) }) === false) {
         throw worktreeError('cleanup-tree-changed', 'The cleanup target changed.');
       }
+      await removeMemberFolder(record);
       forgetBackend(record);
       return { name: record.name, deleted: true, sessionDataRemoved: !record.nativeSessionRetained,
         ...(record.nativeSessionRetained !== undefined ? { nativeSessionRetained: record.nativeSessionRetained } : {}) };
@@ -1376,10 +1377,11 @@ export function createScopedTeam({
       check();
       if (exit) await removeScopedDirectory(dir);
       else await removeScopedDirectory(dir).catch(() => {});
-      store.remove(fresh, { exit, deleteStub: true, validate: current => {
+      const removed = store.remove(fresh, { exit, deleteStub: true, validate: current => {
         check(current);
         exit?.validateRemoval?.(current);
       } });
+      if (removed !== false) await removeMemberFolder(fresh);
       forgetBackend(fresh);
     };
 

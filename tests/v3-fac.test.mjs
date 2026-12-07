@@ -19,7 +19,7 @@ import { createScopedInput } from '../src/scoped-input.mjs';
 import { forwardCall } from '../src/tool-contract.mjs';
 
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url));
-const publicOperations = ['answer', 'run', 'say', 'team'];
+const publicOperations = ['answer', 'new_A', 'new_T', 'run', 'team'];
 const publicNames = () => publicOperations.map(operation => 'FAC_' + operation);
 const identity = '11111111-2222-4333-8444-555555555555';
 const contract = { 'x-futureaide-contract': '2.6' };
@@ -115,7 +115,7 @@ async function callError(client, name, args = {}) {
   return JSON.parse(result.content[0].text);
 }
 
-test('N1 Codex, Claude and Antigravity SDK list and call the same four public operations',
+test('N1 Codex, Claude and Antigravity SDK list and call the same five public operations',
   { timeout: 15_000 }, async t => {
     const f = await fixture(t);
     const clients = [await f.codex(), await f.stdio('claude-report-bootstrap'),
@@ -124,9 +124,9 @@ test('N1 Codex, Claude and Antigravity SDK list and call the same four public op
     for (const client of clients) {
       const { tools } = await client.listTools({}, timeout);
       const team = tool(tools, 'team');
-      const say = tool(tools, 'say');
+      const say = tool(tools, 'run');
       assert.ok(team, 'the advertised team tool must be callable');
-      assert.ok(say, 'the advertised say tool must be callable');
+      assert.ok(say, 'the advertised run tool must be callable');
       assert.deepEqual((await call(client, team.name, {})).items, []);
       assert.equal((await call(client, say.name, { name: 'helper', message: 'urgent' })).taskKey, 'say-key');
       directories.push(tools.map(item => item.name).sort());
@@ -149,11 +149,11 @@ test('N1/T1 live schemas drop task time limits and reject removed MCP wait tool'
     const { tools } = await client.listTools({}, timeout);
     assert.equal(tool(tools, 'wait'), undefined);
     assert.equal((await callError(client, 'fac_wait', { timeout_seconds: 0 })).error.code, 'unknown-tool');
-    assert.deepEqual(Object.fromEntries(['run', 'say', 'team'].map(operation =>
-      [operation, [...new Set(taskTimeoutFields(tool(tools, operation)?.inputSchema))].sort()])), { run: [], say: [], team: [] });
+    assert.deepEqual(Object.fromEntries(['new_A', 'run', 'team'].map(operation =>
+      [operation, [...new Set(taskTimeoutFields(tool(tools, operation)?.inputSchema))].sort()])), { new_A: [], run: [], team: [] });
   });
 
-test('N2 all HTTP surfaces serve only the strict four FAC_* tools with zero legacy compatibility',
+test('N2 all HTTP surfaces serve only the strict five FAC_* tools with zero legacy compatibility',
   { timeout: 8000 }, async t => {
     const f = await fixture(t);
     const actual = [];
@@ -169,15 +169,25 @@ test('N2 all HTTP surfaces serve only the strict four FAC_* tools with zero lega
     assert.deepEqual(actual, [publicNames(), publicNames(), publicNames()]);
   });
 
-test('B6-01 forwarding requires a boolean unlimited marker on FAC_run and FAC_say and rejects legacy calls', () => {
-  const definition = (name, unlimited) => ({ name, _meta: { 'futureaide/unlimited': unlimited } });
+test('B6-01 forwarding requires boolean unlimited and team markers on FAC_new_A and FAC_run and rejects legacy calls', () => {
+  const definition = (name, unlimited, teams = true) => ({ name,
+    _meta: { 'futureaide/unlimited': unlimited, ...(teams ? { 'futureaide/teams': true } : {}) } });
   const task = { name: 'child', message: 'Offline dispatch' };
-  for (const name of ['FAC_run', 'FAC_say']) {
+  for (const name of ['FAC_new_A', 'FAC_run']) {
     for (const unlimited of [undefined, false, 'true']) {
       assert.throws(() => forwardCall(name, task, [definition(name, unlimited)]),
         { code: 'surface-upgrade-required' });
     }
+    // An older service still runs FAC_run as create-or-continue.
+    assert.throws(() => forwardCall(name, task, [definition(name, true, false)]), { code: 'surface-upgrade-required' });
     assert.deepEqual(forwardCall(name, task, [definition(name, true)]), { name, arguments: task });
+  }
+  assert.throws(() => forwardCall('FAC_new_T', { root: 'D:/project' }, [definition('FAC_new_T', true, false)]),
+    { code: 'surface-upgrade-required' });
+  assert.deepEqual(forwardCall('FAC_new_T', { root: 'D:/project' }, [definition('FAC_new_T', true)]),
+    { name: 'FAC_new_T', arguments: { root: 'D:/project' } });
+  for (const legacy of ['FAC_say']) {
+    assert.throws(() => forwardCall(legacy, task, [definition(legacy, true)]), { code: 'unknown-tool' });
   }
   for (const legacy of ['fac_run', 'futureaide_run_agent', 'futureaide_send_agent', 'fac_team']) {
     assert.throws(() => forwardCall(legacy, task, [definition(legacy, true)]), { code: 'unknown-tool' });

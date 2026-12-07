@@ -5,8 +5,9 @@ description: 调度子代理。
 
 调度子代理。工具前缀 `FAC_`，直接调用；改配置预设时读 [REFERENCE.md](REFERENCE.md)。
 
-- 派发：`FAC_run({ name, message })`，`name` 用预设名加可选数字编号（如 `worker1`）套用预设；同 `name` 续用（含恢复已停成员），并行换 `name` 并发调用。
-- 插队：`FAC_say({ name, message })` 直接插队发给已有成员。
+- 建团队：`FAC_new_T({ root })`，`root` 为项目根目录绝对路径，只有最上层主控能建；之后本对话及全部下级新建的子代理都归这个团队，各有 `<root>/.agents/teamN/<name>/` 目录，公用的放 `<root>/.agents/teamN/teams/`，删成员时同步删它的目录。
+- 新建：`FAC_new_A({ name, message })`，`name` 用预设名加可选数字编号（如 `worker1`）套用预设，可另传 `target`/`model`/`effort` 直接指定执行端、模型、推理强度；同名自动编号，后续用回执里的 `name`。
+- 续派：`FAC_run({ name, message })` 发给已有成员（含恢复已停成员），忙时插队打断当前轮。
 - 等待：派发后关宿主超时，后台跑一次回执里的 `wakeCmd`。
 - 查管：`FAC_team({})` 默认列成员，传 `action` 做 `inspect`/`stop`/`delete`/`merge`/`reparent`；答问用 `FAC_answer`。
 - 子代理：遇阻调 `FAC_ask({ message })` 停步，完工调 `FAC_report({ message, final: true })`。

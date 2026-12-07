@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { sameCodexDomain } from './codex-domain.mjs';
 import { lstat, realpath, readdir, rm } from 'node:fs/promises';
+import { removeMemberFolder } from './team-folders.mjs';
 import { readInventoryTrees, claimRosterTree, readRosterTicket, listRosterTickets, verifyRosterTicket, releaseRosterTicket, readRosterTree, readRosterArchives, voidRosterRecipient, recordRosterStep, rosterSteps, completeRosterTicket, takeRosterReleasedBytes } from './cleanup-roster-transaction.mjs';
 
 const parse = value => value == null ? undefined : JSON.parse(value);
@@ -343,6 +344,8 @@ export function createRosterCleanup(config, { desktop } = {}) {
       }
       if (!await context.revalidate() || !verifyRosterTicket(filename,id).valid) throw new Error('cleanup-authorization-or-tree-changed');
       completeRosterTicket(filename,id);
+      // A removed member's team folder goes with it; one that cannot be removed stays.
+      for (const plan of plans) await removeMemberFolder(plan.record, rm).catch(() => {});
       return withBytes({removed:true,ticketId:id,nativeSessionRetained:plans.every(plan => plan.record.target !== 'codex-desktop')});
     } catch (error) { return withBytes({removed:false,reason:error.message,ticketId:id,steps:rosterSteps(filename,id)}); }
   }

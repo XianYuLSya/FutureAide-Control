@@ -471,14 +471,14 @@ test('Antigravity caller works end-to-end against createScopedAgents status & li
   const metaReq = { params: { _meta: { 'antigravity.google/conversation_id': 'conv-live-001' } } };
   assert.equal((await bridge.listRemoteTools(metaReq)).ok, true);
   assert.equal(bridge.ready, true);
-  assert.equal(bridge.tools, 4);
+  assert.equal(bridge.tools, 5);
 
   const listRes = await bridge.callTool('FAC_team', {}, metaReq, {});
   assert.equal(listRes.isError, undefined);
   const listBody = JSON.parse(listRes.content[0].text);
   assert.deepEqual(listBody.items, []);
 
-  const missingSay = await bridge.callTool('FAC_say', { name: 'absent-member', message: 'ping' }, metaReq, {});
+  const missingSay = await bridge.callTool('FAC_run', { name: 'absent-member', message: 'ping' }, metaReq, {});
   assert.equal(missingSay.isError, true);
   assert.equal(JSON.parse(missingSay.content[0].text).error.code, 'agent-not-found');
 

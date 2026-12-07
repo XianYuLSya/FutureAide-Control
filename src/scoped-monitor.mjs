@@ -171,7 +171,7 @@ export function createScopedMonitor({
   notifyFailure, deferTransportRetry, deferRetry, forgetBackend, runtime, clearRecoveredWait,
   callTransportRecovered, onPollComplete, routeBoardTarget, callPoll, callTrySleep, settlementInflight,
   baselineWrites, workspaceDiff, removeOwnedWorktree, removeScopedDirectory, agentDirectory, monitorFailureGraceMs,
-  callMonitorScan,
+  callMonitorScan, removeMemberFolder = async () => false,
 }) {
   const inflight = new Map(), monitorInflight = new Map();
 
@@ -1708,12 +1708,16 @@ export function createScopedMonitor({
           if (!unchanged()) return;
           await removeOwnedWorktree(fresh, { recheck: unchanged });
           if (!unchanged() || store.remove(fresh, { deliveredReceipt: true, recheck: unchanged }) === false) return;
-          removedTrees.push({ agentId: fresh.agentId, ownerId: fresh.ownerId, name: fresh.name, target: targetOf(fresh) });
+          removedTrees.push({ agentId: fresh.agentId, ownerId: fresh.ownerId, name: fresh.name, target: targetOf(fresh),
+            ...(fresh.teamFolder ? { teamFolder: fresh.teamFolder, teamDir: fresh.teamDir } : {}) });
         }, { waitMs: 0 });
       } catch { /* retain the record and retry after the next scan */ }
     }
     const removed = [...removedTrees, ...store.gcStaleAgents({ onceRetentionMs, idleRetentionMs, nowMs })];
-    for (const entry of removed) await removeScopedDirectory(agentDirectory(entry)).catch(() => {});
+    for (const entry of removed) {
+      await removeScopedDirectory(agentDirectory(entry)).catch(() => {});
+      await removeMemberFolder(entry);
+    }
     return { enabled: true, removed };
   }
 

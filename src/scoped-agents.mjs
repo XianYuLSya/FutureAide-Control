@@ -177,6 +177,8 @@ export function createScopedAgents(config, {
     invalidateRelease: (...args) => monitor.invalidateRelease(...args),
     withName: (...args) => context.withName(...args), named: (...args) => context.named(...args),
     callSendUnkeyed, callCreate, callSend, capacityWatermarks,
+    teamForOwner: (...args) => context.teamForOwner(...args),
+    visibleRecords: (...args) => context.visibleRecords(...args),
   });
   const dispatch = createScopedDispatch({
     backendFor: (...args) => context.backendFor(...args), store, config,
@@ -251,6 +253,7 @@ export function createScopedAgents(config, {
     callTrySleep, settlementInflight, baselineWrites,
     removeOwnedWorktree: (...args) => team.removeOwnedWorktree(...args),
     removeScopedDirectory: (...args) => context.removeScopedDirectory(...args),
+    removeMemberFolder: (...args) => context.removeMemberFolder(...args),
     workspaceDiff: (...args) => projections.workspaceDiff(...args),
     agentDirectory: (...args) => context.agentDirectory(...args), monitorFailureGraceMs, callMonitorScan,
   });
@@ -270,6 +273,7 @@ export function createScopedAgents(config, {
     rootOwnerIdForRecord: (...args) => context.rootOwnerIdForRecord(...args),
     checkHost: (...args) => context.checkHost(...args), baselineWrites,
     removeScopedDirectory: (...args) => context.removeScopedDirectory(...args),
+    removeMemberFolder: (...args) => context.removeMemberFolder(...args),
     agentDirectory: (...args) => context.agentDirectory(...args),
     deferRetry: (...args) => dispatch.deferRetry(...args),
     invalidateRelease: (...args) => monitor.invalidateRelease(...args),
@@ -301,6 +305,8 @@ export function createScopedAgents(config, {
     sendUnkeyed: input.entrySendUnkeyed,
     send: input.entrySend,
     run: input.entryRun,
+    newAgent: input.entryNewAgent,
+    newTeam: input.entryNewTeam,
     say: input.entrySay,
     answer: (args, extra) => input.entryAnswer(args, extra?.contract === '2.6'
       ? { ...extra, [memberWriteSelector]: args } : extra),

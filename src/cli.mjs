@@ -838,7 +838,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 workdir: values.workdir, worktree: values['no-worktree'] ? false : values.worktree, baseSha: values['base-sha'],
               });
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.run(args, forTool('FAC_run', args), { surface: CURRENT_SURFACE });
+              result = await scoped.run(args, forTool('FAC_new_A', args), { surface: CURRENT_SURFACE });
             } else if (subAction === 'delete') {
               const args = { name: effectiveTarget, discardWorktree: values['discard-worktree'] };
               scoped.store.assertIntakeOpen?.();

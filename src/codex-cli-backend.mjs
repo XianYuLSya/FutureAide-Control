@@ -1,4 +1,5 @@
 import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
+import { memberPromptField } from './team-folders.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
 // Headless Codex CLI (`codex-cli`) backend implementing all 15 `BACKEND_METHODS`.
 // Mirrors `claude-cli-backend.mjs` with independent proxy binding via `src/cli-proxy.mjs`.
@@ -443,7 +444,7 @@ export function createCodexCliBackend(record, deps = {}) {
           directory: dir,
           workspace: current.workspace,
           name: current.name,
-          ...(current.presetPrompt ? { presetPrompt: current.presetPrompt } : {}),
+          ...memberPromptField(current),
           threadId: compactSwitchFrom ? undefined : value.threadId,
           resume: !compactSwitchFrom && Boolean(value.threadId),
           message,

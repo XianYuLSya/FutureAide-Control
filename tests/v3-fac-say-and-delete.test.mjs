@@ -154,13 +154,13 @@ async function setup(t, config = {}) {
   return { service, owner, ownerId, connect, record, backend };
 }
 
-test('FAC_say preempts a running member with urgent high priority and never creates missing members', async t => {
+test('FAC_run preempts a running member with urgent high priority and never creates missing members', async t => {
   const f = await setup(t);
-  const missing = await call(f.owner, 'FAC_say', { name: 'ghost', message: 'hello' });
+  const missing = await call(f.owner, 'FAC_run', { name: 'ghost', message: 'hello' });
   assert.equal(missing.error.code, 'agent-not-found');
   assert.equal(f.service.store.list().length, 0);
 
-  const started = await call(f.owner, 'FAC_run', { name: 'worker1', message: 'initial long task' });
+  const started = await call(f.owner, 'FAC_new_A', { name: 'worker1', message: 'initial long task' });
   assert.equal(started.name, 'worker1');
   assert.ok(started.taskKey);
   assert.equal(started.wakeCmd, 'fac-wait');
@@ -168,7 +168,7 @@ test('FAC_say preempts a running member with urgent high priority and never crea
   await f.service.poll(member.agentId);
   assert.equal(f.backend.sessions.get(member.agentId).running, true);
 
-  const urgent = await call(f.owner, 'FAC_say', { name: 'worker1', message: 'stop and switch now' });
+  const urgent = await call(f.owner, 'FAC_run', { name: 'worker1', message: 'stop and switch now' });
   assert.equal(urgent.name, 'worker1');
   assert.ok(urgent.taskKey);
   assert.equal(urgent.wakeCmd, 'fac-wait');
@@ -180,9 +180,9 @@ test('FAC_say preempts a running member with urgent high priority and never crea
   assert.equal(f.record('worker1').task.dispatches.at(-1).priority, 'high');
 });
 
-test('FAC_run and FAC_say resume stopped, failed, and completed once members on the same session', async t => {
+test('FAC_run resumes stopped, failed, and completed once members on the same session', async t => {
   const f = await setup(t);
-  const first = await call(f.owner, 'FAC_run', { name: 'worker1', message: 'step one' });
+  const first = await call(f.owner, 'FAC_new_A', { name: 'worker1', message: 'step one' });
   assert.ok(first.taskKey);
   const original = f.record('worker1');
   assert.equal(original.lifetime, 'once');
@@ -200,10 +200,10 @@ test('FAC_run and FAC_say resume stopped, failed, and completed once members on 
   assert.equal(f.record('worker1').sessionId, original.sessionId);
   await f.service.poll(original.agentId);
 
-  // Stop again and resume via FAC_say
+  // Stop again and resume urgently via FAC_run
   await call(f.owner, 'FAC_team', { action: 'stop', name: 'worker1' });
   await f.service.poll(original.agentId);
-  const resumedSay = await call(f.owner, 'FAC_say', { name: 'worker1', message: 'urgent after stop' });
+  const resumedSay = await call(f.owner, 'FAC_run', { name: 'worker1', message: 'urgent after stop' });
   assert.equal(resumedSay.name, 'worker1');
   assert.ok(resumedSay.taskKey);
   assert.equal(f.record('worker1').agentId, original.agentId);
@@ -235,10 +235,10 @@ test('FAC_run and FAC_say resume stopped, failed, and completed once members on 
   assert.equal(f.record('worker1').agentId, original.agentId);
 });
 
-test('FAC_say enforces managed subtree authorization and FAC_team delete handles single and batch removal', async t => {
+test('FAC_run enforces managed subtree authorization and FAC_team delete handles single and batch removal', async t => {
   const f = await setup(t);
-  await call(f.owner, 'FAC_run', { name: 'worker1', message: 'lead' });
-  await call(f.owner, 'FAC_run', { name: 'worker2', message: 'sibling' });
+  await call(f.owner, 'FAC_new_A', { name: 'worker1', message: 'lead' });
+  await call(f.owner, 'FAC_new_A', { name: 'worker2', message: 'sibling' });
   const leadInit = f.record('worker1');
   const siblingInit = f.record('worker2');
   await f.service.poll(leadInit.agentId);
@@ -252,18 +252,18 @@ test('FAC_say enforces managed subtree authorization and FAC_team delete handles
     target: lead.target,
   });
   const managedClient = await f.connect(managedCaller);
-  const childRes = await call(managedClient, 'FAC_run', { name: 'worker3', message: 'child task' });
+  const childRes = await call(managedClient, 'FAC_new_A', { name: 'worker3', message: 'child task' });
   assert.equal(childRes.name, 'worker3');
   const child = f.record('worker3');
   assert.equal(child.parentAgentId, lead.agentId);
   await f.service.poll(child.agentId);
 
-  // Managed parent can FAC_say its own child, cannot FAC_say sibling or itself
-  const childSay = await call(managedClient, 'FAC_say', { name: 'worker3', message: 'child urgent' });
+  // Managed parent can FAC_run its own child, cannot FAC_run sibling or itself
+  const childSay = await call(managedClient, 'FAC_run', { name: 'worker3', message: 'child urgent' });
   assert.equal(childSay.name, 'worker3');
   assert.ok(childSay.taskKey);
-  assert.equal((await call(managedClient, 'FAC_say', { name: 'worker2', message: 'hijack' })).error.code, 'permission-denied');
-  assert.equal((await call(managedClient, 'FAC_say', { name: 'worker1', message: 'self' })).error.code, 'permission-denied');
+  assert.equal((await call(managedClient, 'FAC_run', { name: 'worker2', message: 'hijack' })).error.code, 'permission-denied');
+  assert.equal((await call(managedClient, 'FAC_run', { name: 'worker1', message: 'self' })).error.code, 'permission-denied');
 
   // Single delete
   const singleDel = await call(f.owner, 'FAC_team', { action: 'delete', name: 'worker2' });

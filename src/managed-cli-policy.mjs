@@ -321,6 +321,7 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
   if (caller.rootOwnerId && caller.rootOwnerId !== verified.rootOwnerId) {
     throw denied('The caller’s team binding changed. Reopen the active dispatch.');
   }
+  if (tool === 'FAC_new_T') throw denied('Only the top-level lead can create a team.');
   if (!MANAGED_TOOLS.includes(tool)) throw denied('This tool is unavailable to managed callers. List the available tools.');
   if (isParentCallbackTool(tool)) return verified;
 
@@ -343,7 +344,8 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
       throw error;
     }
   };
-  if (tool === 'FAC_run') {
+  // Creating never takes a name from outside the subtree: a taken name gets the next number.
+  if (tool === 'FAC_new_A') {
     const batch = Array.isArray(args.tasks) ? args.tasks.map(item => mergeRunTaskDefaults(args, item)) : [args];
     const callerRecord = store.get(verified.callerAgentId);
     for (const item of batch) {
@@ -354,10 +356,6 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
           || store.agentStub?.(itemName)?.rootOwnerId === verified.rootOwnerId));
       const existing = members.some(member => member.name === itemName && access(member));
       const member = explicit || existing ? select({ name: itemName }).record : undefined;
-      if (!member) {
-        const occupied = store.named(verified.ownerId, itemName);
-        if (occupied && !access(occupied)) throw denied(MEMBER_NAME_IN_USE_MESSAGE);
-      }
       if (item.workdir !== undefined) {
         const chosen = resolveRunDirectory(callerRecord?.workspace, item.workdir);
         if (member && !samePath(chosen.source, resolveRunDirectory(member.callerWorkspace ?? member.workspace, '.').source)) {
@@ -368,7 +366,7 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
     }
     return verified;
   }
-  if (tool === 'FAC_say' || tool === 'FAC_answer') {
+  if (tool === 'FAC_run' || tool === 'FAC_answer') {
     select(args, { write: true });
     return verified;
   }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -285,6 +285,54 @@ test('skipping Claude writes no plugin and runs no command', async () => {
   assert.equal(result.claude.registered, false);
   await assert.rejects(readFile(path.join(pkg.sourceRoot, '.runtime', 'claude-marketplace', '.claude-plugin', 'marketplace.json')),
     error => error.code === 'ENOENT');
+});
+
+test('reinstalling removes skill files the package no longer ships and leaves links alone', async () => {
+  const pkg = await claudePackage();
+  await writeFile(path.join(pkg.sourceRoot, 'src', 'antigravity-caller-bootstrap.mjs'), '// fixture');
+  const skill = path.join(pkg.sourceRoot, 'skills', 'futureaide-control');
+  await mkdir(path.join(skill, 'references'), { recursive: true });
+  await writeFile(path.join(skill, 'references', 'old.md'), '# retired');
+  await writeFile(path.join(skill, 'REFERENCE.md'), '# retired');
+  const antigravityPluginDir = path.join(pkg.temp, 'agy-plugin');
+  const runClaude = async (cli, args) => args[1] === 'update'
+    ? { outcome: 'ok', newVersion: pkg.manifest.version } : { outcome: 'ok' };
+  const options = claudeOptions(pkg, { runClaude, skipAntigravity: false, antigravityPluginDir });
+  const first = await installPlugin(options);
+  const installed = [
+    path.join(pkg.sourceRoot, '.runtime', 'marketplace', 'plugins', 'futureaide-control'),
+    first.codex.cacheRoot,
+    path.join(first.claude.marketplaceRoot, 'plugins', 'futureaide-control'),
+    antigravityPluginDir,
+  ].map(root => path.join(root, 'skills', 'futureaide-control'));
+  for (const dir of installed) assert.deepEqual((await readdir(dir)).sort(), ['REFERENCE.md', 'SKILL.md', 'references']);
+
+  await rm(path.join(skill, 'references'), { recursive: true });
+  await rm(path.join(skill, 'REFERENCE.md'));
+  const second = await installPlugin(options);
+  assert.equal(second.claude.registered, true);
+  assert.equal(second.antigravity.registered, true);
+  for (const dir of installed) assert.deepEqual(await readdir(dir), ['SKILL.md']);
+
+  // A case-only rename reaches every copy instead of deleting the file.
+  await writeFile(path.join(skill, 'notes.md'), '# notes');
+  await installPlugin(options);
+  await rename(path.join(skill, 'notes.md'), path.join(skill, 'NOTES.md'));
+  await installPlugin(options);
+  for (const dir of installed) assert.deepEqual((await readdir(dir)).sort(), ['NOTES.md', 'SKILL.md']);
+
+  // A link inside a stale entry refuses the whole removal and its target stays intact.
+  const outside = path.join(pkg.temp, 'outside');
+  await mkdir(outside);
+  await writeFile(path.join(outside, 'keep.md'), 'keep');
+  const stale = path.join(installed[1], 'stale');
+  await mkdir(stale);
+  await writeFile(path.join(stale, 'a.md'), 'a');
+  await symlink(outside, path.join(stale, 'linked'), 'junction');
+  await assert.rejects(installPlugin(options), /Installation target is a link/);
+  assert.equal(await readFile(path.join(stale, 'a.md'), 'utf8'), 'a');
+  assert.ok((await lstat(path.join(stale, 'linked'))).isSymbolicLink());
+  assert.equal(await readFile(path.join(outside, 'keep.md'), 'utf8'), 'keep');
 });
 
 test('findClaudeCli prefers explicit, then CLAUDE_CLI, then PATH, then the newest Claude-Data build', async () => {

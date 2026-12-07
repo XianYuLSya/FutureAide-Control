@@ -1,14 +1,21 @@
 # FutureAide Control 参考
 
-调度子代理的运行时配置与工具说明。日常直接调 `FAC_run`、`FAC_say`、`FAC_answer`、`FAC_team`（子代理另加 `FAC_ask`、`FAC_report`）。
+调度子代理的运行时配置与工具说明。日常直接调 `FAC_new_T`、`FAC_new_A`、`FAC_run`、`FAC_answer`、`FAC_team`（子代理另加 `FAC_ask`、`FAC_report`，没有 `FAC_new_T`）。
 
-## 派发、插队与答复
+## 团队
 
-- `FAC_run({ name, message })` 启动新成员、续派已有成员，并直接恢复已停/失败成员。同 `name` 保留绑定，并行换 `name`（如 `worker1`、`worker2`）并发调用。
-- `FAC_say({ name, message })` 默认插队（`urgent`）直接发给已有成员：运行中抢占当前轮次优先投递（后端无法确认当前轮次能否安全停止时，可以拒绝请求），空闲/已停成员立即高优续发；成员不存在报 `agent-not-found`，不自动创建。
-- 后端、模型、推理强度、隔离工作树与附带提示词统一在配置 `presets` 预设；新成员默认 `once`。受管 CLI 底层仍支持 `queue`（将新任务排在当前输入之后）与 `steer`。
+- `FAC_new_T({ root })` 在 `<root>/.agents/` 下取最小空闲编号建 `teamN` 目录及其公用目录 `teams`，并把调用的对话绑定为这个团队的主控；回执 `teamN 创建成功`。只有最上层主控能建，受管子代理调用报 `permission-denied`。同一对话用同一 `root` 再调回 `teamN 已存在`，换 `root` 报 `team-exists`。
+- 绑定后，该对话及全部下级用 `FAC_new_A` 新建的成员都在这个团队：每人一个 `<root>/.agents/teamN/<name>/` 目录，首轮提示告诉成员自己的目录与公用目录。成员名即目录名，不能含 `<>:"/\|?*`、结尾点或空格，也不能是设备名。成员被删除（`FAC_team` 的 `delete` 或自动回收）时同步删除它的目录；删不掉的（文件被占用、路径上有链接）保留。
+- 建团队前已有的成员没有目录；没建团队时 FAC 照常工作，只是不建目录。
+
+## 新建、续派与答复
+
+- `FAC_new_A({ name, message, target?, model?, effort? })` 新建成员并发首个任务。`target` 取 `codex-cli`/`claude-cli`/`agy-cli`，`model` 为模型名，`effort` 为推理强度（如 `low`/`medium`/`high`/`xhigh`）；传了的覆盖预设，没传的按预设补，都没有走默认。名字在本对话团队树里已被占用、或团队里已有同名目录时自动编号：`worker` 依次取 `worker2`、`worker3`，`worker1` 取 `worker2`。回执 `name` 为实际名字，另带 `result`（`<name> 创建成功`）、`taskKey` 与 `wakeCmd`；并发新建同名成员各得一个编号。
+- `FAC_run({ name, message })` 默认插队（`urgent`）直接发给已有成员：运行中抢占当前轮次优先投递（后端无法确认当前轮次能否安全停止时，可以拒绝请求），空闲/已停/失败成员立即高优续发；成员不存在报 `agent-not-found`，不自动创建。
+- 后端、模型、推理强度、隔离工作树与附带提示词在配置 `presets` 预设；前三项也可在 `FAC_new_A` 直接传。新成员默认 `once`。受管 CLI 底层仍支持 `queue`（将新任务排在当前输入之后）与 `steer`。
 - `FAC_answer({ name, message, question_id? })` 答复提问，省略 `question_id` 答最早一条。
 - 派发成功返回 `name`、`taskKey` 与 `wakeCmd`。每个受管 CLI 都须绑定代理端口/URL，支持显式选择 `direct`。
+- 本机代理可按端口在配置 `proxyLaunch` 登记启动命令，如 `"proxyLaunch": { "7890": { "command": "proxy/mihomo.exe", "args": ["-d", "proxy"] } }`（相对路径按配置文件目录解析，`cwd` 默认命令所在目录）。绑定 `127.0.0.1`/`localhost` 的端口没有监听时，FAC 在首次查路由时隐藏拉起它，独立于 FAC 进程，所有派发等它就绪（`startupTimeoutMs`，默认 15000）；端口被别的程序占着则不拉。
 
 ## 派发预设
 
@@ -64,8 +71,8 @@ agy 的 `gemini-4-carbon` 支持 `low`/`medium`/`high`，`gemini-4-neon` 另支�
 
 ## 受管子代理
 
-受管 CLI 子代理持有 `FAC_ask`、`FAC_report` 与 `FAC_run`、`FAC_say`、`FAC_answer`、`FAC_team`（只管自身子树，禁止越权与所有者操作）。遇阻调 `FAC_ask({ message })` 停步，进度调 `FAC_report({ message, final: false })`，完工调 `FAC_report({ message, final: true })`。
+受管 CLI 子代理持有 `FAC_ask`、`FAC_report` 与 `FAC_new_A`、`FAC_run`、`FAC_answer`、`FAC_team`（只管自身子树，禁止越权与所有者操作，不能建团队）。遇阻调 `FAC_ask({ message })` 停步，进度调 `FAC_report({ message, final: false })`，完工调 `FAC_report({ message, final: true })`。
 
 ## MCP 表面与命令行
 
-MCP 严格只开放 4 个主工具（`FAC_run`、`FAC_say`、`FAC_answer`、`FAC_team`）与 2 个子代理回调工具（`FAC_ask`、`FAC_report`），不保留任何隐藏旧工具名、旧动作与多余入参。命令行保留 `fac-wait`、`fac models`、`fac proxy`、`fac auth login`、`fac cleanup`、`fac profiles` 等运维命令（`fac --help` 查看）。
+MCP 严格只开放 5 个主工具（`FAC_new_T`、`FAC_new_A`、`FAC_run`、`FAC_answer`、`FAC_team`）与 2 个子代理回调工具（`FAC_ask`、`FAC_report`），不保留任何隐藏旧工具名、旧动作与多余入参。命令行保留 `fac-wait`、`fac models`、`fac proxy`、`fac auth login`、`fac cleanup`、`fac profiles` 等运维命令（`fac --help` 查看）。

@@ -1,4 +1,5 @@
 import { readEndedCompactSwitch } from './compact-switch-managed.mjs';
+import { memberPromptField } from './team-folders.mjs';
 import { answerCliQuestions } from './cli-question-selection.mjs';
 import { visibleModelReader } from './visible-models.mjs';
 // Headless Google Antigravity CLI (`agy-cli`) backend implementing all 15 `BACKEND_METHODS`.
@@ -462,7 +463,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
           directory: dir,
           workspace: current.workspace,
           name: current.name,
-          ...(current.presetPrompt ? { presetPrompt: current.presetPrompt } : {}),
+          ...memberPromptField(current),
           conversationId: compactSwitchFrom ? undefined : value[sessionKey],
           resume: !compactSwitchFrom && Boolean(value[sessionKey]),
           message,

@@ -4,6 +4,7 @@ import { homedir, totalmem } from 'node:os';
 import path from 'node:path';
 import { claudeCallbackReminderMs } from './claude-report-reminder.mjs';
 import { normalizeProxySpec, resolveCliRoute } from './cli-proxy.mjs';
+import { normalizeProxyLaunch } from './proxy-launch.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { randomBytes } from 'node:crypto';
 import { loadModelSettings } from './visible-models.mjs';
@@ -51,7 +52,7 @@ const resourceLimits = {
 const resourceFields = Object.keys(resourceLimits);
 const resourceDefaults = Object.fromEntries(Object.entries(resourceLimits)
   .map(([field, { defaultValue }]) => [field, defaultValue]));
-const cliRouteFields = ['cliRoutes', 'codexCliPath', 'claudeCliPath', 'claudeConfigDir', 'agyCliPath', 'codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort', 'requireProxy'];
+const cliRouteFields = ['cliRoutes', 'codexCliPath', 'claudeCliPath', 'claudeConfigDir', 'agyCliPath', 'codexCliProxy', 'codexCliProxyPort', 'claudeCliProxy', 'claudeCliProxyPort', 'agyCliProxy', 'agyCliProxyPort', 'antigravityProxy', 'antigravityProxyPort', 'requireProxy', 'proxyLaunch'];
 const proxyFields = {
   'codex-cli': ['codexCliProxy', 'codexCliProxyPort'],
   'claude-cli': ['claudeCliProxy', 'claudeCliProxyPort'],
@@ -74,7 +75,7 @@ export function normalizeDisabledTargets(value) {
 export function cliLaunchConfig(config, route, target) {
   if (config != null) {
     const binding = config.cliRoutes?.[target] ?? (target === 'agy-cli' ? config.cliRoutes?.antigravity : undefined);
-    return { ...pick(config, ['requireProxy', ...proxyFields[target]]),
+    return { ...pick(config, ['requireProxy', 'proxyLaunch', ...proxyFields[target]]),
       ...(binding !== undefined ? { cliRoutes: { [target]: binding } } : {}) };
   }
   const explicit = route && (route.source === undefined || route.source === 'explicit')
@@ -320,7 +321,9 @@ function cliConfig(value, filename, profile) {
   delete active.codexHomes; // Account homes are normalized below.
   const codexFallbackHomes = resolveCodexFallbackHomes(value, {}, path.dirname(filename));
   if (value.codexHomeCooldownMs !== undefined) resolveCodexHomeCooldownMs(value);
+  const proxyLaunch = normalizeProxyLaunch(value.proxyLaunch, path.dirname(filename));
   return { ...active, presets: validatePresets(value.presets, profile),
+    ...(proxyLaunch !== undefined ? { proxyLaunch } : {}),
     ...(claudeConfigDir !== undefined ? { claudeConfigDir: path.resolve(path.dirname(filename), claudeConfigDir) } : {}),
     ...(codexFallbackHomes !== undefined ? { codexFallbackHomes, [EXPLICIT_CODEX_HOMES]: usesExplicitCodexHomes(value, {}) } : {}),
     ...(compactSwitchMcpEntry !== undefined
@@ -437,6 +440,8 @@ export async function loadConfig(filename, profile) {
       ?? envCallerTokenFile;
     const mergedCliRoutes = (supplied.cliRoutes || selected.cliRoutes)
       ? { ...(supplied.cliRoutes ?? {}), ...(selected.cliRoutes ?? {}) } : undefined;
+    const mergedProxyLaunch = (supplied.proxyLaunch || selected.proxyLaunch)
+      ? { ...(supplied.proxyLaunch ?? {}), ...(selected.proxyLaunch ?? {}) } : undefined;
     const inheritedServiceTiers = codexServiceTierFields.some(field => Object.hasOwn(selectedValue, field))
       ? {} : pick(supplied, codexServiceTierFields);
     return {
@@ -449,6 +454,7 @@ export async function loadConfig(filename, profile) {
       codexHomeCooldownMs: resolveCodexHomeCooldownMs({ ...supplied, ...selected }),
       ...await loadModelSettings({ filename, profileFile, useDefault: useDefaultModels }),
       ...(mergedCliRoutes ? { cliRoutes: mergedCliRoutes } : {}),
+      ...(mergedProxyLaunch ? { proxyLaunch: mergedProxyLaunch } : {}),
       requireProxy: selected.requireProxy ?? supplied.requireProxy ?? true,
       ...cleanupSettings(supplied, selectedValue), profile,
       // A selected profile overrides the base value it inherits; the switch is on by

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -29,8 +29,22 @@ async function readOptional(filename, fallback = '') {
   catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
 
-// Copy regular files without unlinking/replacing links in the user's directories.
-async function copyTree(source, destination) {
+// List a stale entry children-first; any link inside refuses the whole removal.
+async function staleEntries(target, found = []) {
+  const metadata = await lstat(target);
+  if (metadata.isSymbolicLink()) throw new Error('Installation target is a link: ' + target);
+  if (metadata.isDirectory()) for (const entry of await readdir(target)) await staleEntries(path.join(target, entry), found);
+  found.push({ target, directory: metadata.isDirectory() });
+  return found;
+}
+
+async function removeStale(target) {
+  for (const entry of await staleEntries(target)) await (entry.directory ? rmdir(entry.target) : unlink(entry.target));
+}
+
+// Mirror regular files and remove what the source no longer has. Links are never
+// followed, replaced or removed.
+async function syncTree(source, destination) {
   const metadata = await lstat(source);
   if (metadata.isSymbolicLink()) throw new Error('Installation source is a link: ' + source);
   const existing = await lstat(destination).catch(error => {
@@ -38,9 +52,15 @@ async function copyTree(source, destination) {
     throw error;
   });
   if (existing?.isSymbolicLink()) throw new Error('Installation target is a link: ' + destination);
+  if (existing && existing.isDirectory() !== metadata.isDirectory()) await removeStale(destination);
   if (metadata.isDirectory()) {
     await mkdir(destination, { recursive: true });
-    for (const entry of await readdir(source)) await copyTree(path.join(source, entry), path.join(destination, entry));
+    const entries = await readdir(source);
+    // Remove first, so a case-only rename on a case-insensitive drive is recopied, not deleted.
+    for (const entry of await readdir(destination)) {
+      if (!entries.includes(entry)) await removeStale(path.join(destination, entry));
+    }
+    for (const entry of entries) await syncTree(path.join(source, entry), path.join(destination, entry));
   } else if (metadata.isFile()) {
     await mkdir(path.dirname(destination), { recursive: true });
     await copyFile(source, destination);
@@ -133,7 +153,7 @@ export async function installClaudePlugin({
   await lstat(bootstrap);
   const marketplaceRoot = path.join(sourceRoot, '.runtime', 'claude-marketplace');
   const pluginRoot = path.join(marketplaceRoot, 'plugins', PLUGIN);
-  await copyTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
+  await syncTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
   await writeJson(path.join(pluginRoot, '.mcp.json'), { mcpServers: { fac: {
     command: process.execPath,
     args: [bootstrap, '--config', configFile],
@@ -165,7 +185,8 @@ export async function installClaudePlugin({
 
 /**
  * Stage a thin Antigravity global plugin (no runtime copy, only manifest, mcp_config.json,
- * and skills) using only copies and in-place writes. Never edits ~/.gemini/config/config.json.
+ * and skills) using copies and in-place writes; skill files the package no longer ships
+ * are removed. Never edits ~/.gemini/config/config.json.
  */
 export async function installAntigravityPlugin({
   sourceRoot = packageRoot,
@@ -186,7 +207,7 @@ export async function installAntigravityPlugin({
   const bootstrap = path.join(sourceRoot, 'src', 'antigravity-caller-bootstrap.mjs');
   await lstat(bootstrap);
   const args = [bootstrap, ...(coldStartMonitor === false ? ['--no-cold-start'] : [])];
-  await copyTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
+  await syncTree(path.join(sourceRoot, 'skills'), path.join(pluginRoot, 'skills'));
   await writeJson(path.join(pluginRoot, 'plugin.json'), {
     name: PLUGIN,
     displayName: 'FutureAide Control',
@@ -331,7 +352,7 @@ export async function checkRuntime() {
   await import('zod');
 }
 
-/** Installation uses only copies and in-place writes; no removal or rename. */
+/** Installation copies and writes in place, never renames, and removes only installed skill files the package no longer ships. */
 export async function installPlugin({
   sourceRoot = packageRoot,
   codexHome = process.env.CODEX_HOME || path.join(homedir(), '.codex'),
@@ -350,7 +371,7 @@ export async function installPlugin({
   await verifyRuntime();
   sourceRoot = path.resolve(sourceRoot);
   if (process.platform === 'win32' && path.parse(sourceRoot).root.toLowerCase() === 'c:\\') {
-    throw new Error('Keep the runtime package on D: or another non-C: drive. Setup does not move or delete files on C:.');
+    throw new Error('Keep the runtime package on D: or another non-C: drive. Setup does not move files on C:, and deletes there only installed skill files the package no longer ships.');
   }
   codexHome = path.resolve(codexHome);
   const runtime = path.join(sourceRoot, '.runtime');
@@ -385,7 +406,7 @@ export async function installPlugin({
     startup_timeout_sec: 20, tool_timeout_sec: 300,
   } } };
   for (const root of [descriptorRoot, cacheRoot]) {
-    await copyTree(path.join(sourceRoot, 'skills'), path.join(root, 'skills'));
+    await syncTree(path.join(sourceRoot, 'skills'), path.join(root, 'skills'));
     await writeJson(path.join(root, '.mcp.json'), mcp);
     await writeJson(path.join(root, '.codex-plugin', 'plugin.json'), manifest);
   }

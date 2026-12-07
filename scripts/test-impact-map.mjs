@@ -75,6 +75,15 @@ const suites = [
     tests: ['test/claude-report-server.test.mjs'],
   },
   {
+    files: ['src/proxy-launch.mjs', 'src/cli-proxy.mjs', 'src/config.mjs', 'tests/proxy-launch.test.mjs'],
+    tests: ['tests/proxy-launch.test.mjs', 'test/cli-proxy.test.mjs', 'tests/v3-proxy.test.mjs',
+      'tests/v271-proxy-hardening.test.mjs', 'tests/v271-status-proxy.test.mjs'],
+  },
+  {
+    files: ['src/team-folders.mjs', 'src/tool-contract.mjs', 'src/mcp-server.mjs', 'tests/v3-fac-team.test.mjs'],
+    tests: ['tests/v3-fac-team.test.mjs', 'tests/v3-fac-say-and-delete.test.mjs', 'tests/v270-tool-surface.test.mjs'],
+  },
+  {
     files: ['tests/v25-release-gates.test.mjs', 'tests/v271-feedback-fixes.test.mjs'],
     tests: ['tests/v271-feedback-fixes.test.mjs'],
   },

@@ -66,7 +66,7 @@ export function codexResumeProviderFailure(cause) {
   return {
     code,
     message: 'The saved Codex thread’s model provider is unavailable in the current configuration.',
-    action: 'Check `codex login status` and the model provider configuration, or use `FAC_run` with a new `name`.',
+    action: 'Check `codex login status` and the model provider configuration, or create a new member with `FAC_new_A`.',
   };
 }
 

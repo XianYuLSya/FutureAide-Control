@@ -19,9 +19,15 @@ import { DEFAULT_TARGET, hostLabel, isTargetDisabled, TARGET_LABELS } from './ag
 import { matchPreset } from './config.mjs';
 import { inputWakeCursor } from './scoped-wait.mjs';
 import { CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId, priorities } from './tool-contract.mjs';
+import {
+  assertFolderName, createTeamDirectory, isFolderName, memberNameCandidates, releaseMemberFolder, releaseTeamDirectory,
+  reserveMemberFolder, resolveProjectRoot, sameTeamRoot,
+} from './team-folders.mjs';
 
 const preflightBinding = Symbol('run workdir preflight');
 const initialMessage = Symbol('run initial message');
+// Only the service sets a member's team folder: removing the member deletes it.
+const teamFolderBinding = Symbol('run team folder');
 
 export function createScopedInput({
   store, backendFor, roundMovedOn, dispatchRefused, expireInput, saveDispatch, rootTurnFor,
@@ -32,6 +38,7 @@ export function createScopedInput({
   requireSettledSubmissions, blockUndelivered, urgentSend, modeUnsupported,
   assertExplicitSelectionForRunning, supplementReceipt, drainSupplements, selectionRequest,
   invalidateRelease, withName, named, callSendUnkeyed, callCreate, callSend, capacityWatermarks,
+  teamForOwner, visibleRecords,
 }) {
   function runReceipt(record, result, extra) {
     if (extra?.contract !== '2.6' || !record) return {};
@@ -417,7 +424,8 @@ export function createScopedInput({
       ...(isolation ? { checkout: isolation.checkout, base: isolation.base, subdir: isolation.subdir } : {}) };
   }
 
-  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, presetPrompt, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding } = {}, extra) {
+  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, presetPrompt, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding,
+    [teamFolderBinding]: folderBinding } = {}, extra) {
     const restoration = extra?.[TEAM_RESTORE_CREATION];
     const boardRoute = restoration?.boardRoute;
     if (!boardRoute) store.assertIntakeOpen();
@@ -510,6 +518,7 @@ export function createScopedInput({
       target: backendTarget,
       workspace: isolated?.workspace ?? selectedWorkspace,
       ...(effectivePresetPrompt ? { presetPrompt: effectivePresetPrompt } : {}),
+      ...(folderBinding ? { team: folderBinding.team, teamDir: folderBinding.teamDir, teamFolder: folderBinding.teamFolder } : {}),
       ...(isolated ? { ...isolated, workspaceMode: "worktree", rootWorkspace: isolated.repoRoot } : {}),
       ...(workdirBinding ? { workdirBinding } : {}),
       ...(!isolated && inheritedAnchor ? { workspaceAnchor: inheritedAnchor } : {}),
@@ -988,7 +997,68 @@ export function createScopedInput({
     return { ...result, ...await capacityWatermarks() };
   }
 
-  async function run({ tasks, name, message, lifetime, target, model, effort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface } = {}) {
+  /**
+   * Create a new member and send its first task; a taken name gets the next number.
+   * An explicit target, model or effort wins over the preset the name selects.
+   */
+  async function entryNewAgent({ name, message, target, model, effort } = {}, extra) {
+    const result = await run({ name, message, target, model, effort }, extra, { surface: CURRENT_SURFACE, fresh: true });
+    return { ...result, ...await capacityWatermarks() };
+  }
+
+  /** Create the caller's team under <root>/.agents. Only a top-level lead may; its whole tree joins. */
+  async function entryNewTeam({ root } = {}, extra) {
+    store.assertIntakeOpen();
+    const denied = () => Object.assign(new Error('Only the top-level lead can create a team.'), { code: 'permission-denied' });
+    if (effectiveTrustedCaller(extra)?.source === 'managed-cli') throw denied();
+    const owner = await context(extra);
+    if (owner.callerAgentId || resolveTeamRootOwnerId(owner, extra) !== owner.ownerId) throw denied();
+    const projectRoot = await resolveProjectRoot(root);
+    const held = team => {
+      if (!sameTeamRoot(team.root, projectRoot)) {
+        throw Object.assign(new Error(`This chat already leads ${team.name} (${team.dir}).`), { code: 'team-exists', team: team.name });
+      }
+      return { team: team.name, existing: true, result: `${team.name} 已存在` };
+    };
+    const current = store.owner(owner.ownerId)?.team;
+    if (current) return held(current);
+    const team = await createTeamDirectory(projectRoot);
+    const bound = store.bindOwnerTeam(owner.ownerId, team);
+    if (bound?.dir !== team.dir) {
+      await releaseTeamDirectory(team);
+      if (bound) return held(bound);
+      throw Object.assign(new Error('The team could not be bound to this chat.'), { code: 'operation-failed' });
+    }
+    return { team: team.name, result: `${team.name} 创建成功` };
+  }
+
+  /**
+   * Create under the first free name: the given one, then the same stem numbered.
+   * In a team the name also takes <team>/<name> as the member's folder.
+   */
+  async function createNamed(owner, baseName, extra, create) {
+    const team = teamForOwner(owner, extra);
+    if (team) assertFolderName(baseName);
+    const taken = new Set([...store.list(owner.ownerId),
+      ...visibleRecords(resolveTeamRootOwnerId(owner, extra)).all].map(record => record.name));
+    for (const candidate of memberNameCandidates(baseName)) {
+      // A numbered name can land on a device name (com → com2), which is no folder.
+      if (taken.has(candidate) || (team && !isFolderName(candidate))) continue;
+      const folder = team ? await reserveMemberFolder(team, candidate) : undefined;
+      if (team && !folder) continue;
+      try {
+        return await create({ name: candidate,
+          ...(folder ? { folder: { team: team.name, teamDir: team.dir, teamFolder: folder } } : {}) });
+      } catch (error) {
+        await releaseMemberFolder(folder);
+        if (error.code !== 'name-in-use') throw error;
+        taken.add(candidate);
+      }
+    }
+    throw worktreeError('name-in-use', MEMBER_NAME_IN_USE_MESSAGE);
+  }
+
+  async function run({ tasks, name, message, lifetime, target, model, effort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface, fresh = false } = {}) {
     store.assertIntakeOpen();
     const modern = surface === CURRENT_SURFACE || extra?.contract === '2.6';
     const caller = effectiveTrustedCaller(extra);
@@ -1005,7 +1075,7 @@ export function createScopedInput({
     if (surface === LEGACY_SURFACE && (workdir !== undefined || Array.isArray(tasks) && tasks.some(item => item?.workdir !== undefined))) {
       throw worktreeError('surface-upgrade-required', 'workdir requires a v2.5.2 loopback service.');
     }
-    if (verified) authorizeManagedTool(store, verified, 'FAC_run', {
+    if (verified) authorizeManagedTool(store, verified, 'FAC_new_A', {
       tasks, name, message, lifetime, target, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy,
     }, extra);
     if (tasks !== undefined) {
@@ -1082,8 +1152,11 @@ export function createScopedInput({
     const owner = await queryContext(extra);
     const trimmedName = assertMemberPath(name);
     let existing;
-    try { existing = named(owner, trimmedName, extra, { extended: modern }); }
-    catch (error) { if (error.code !== "agent-not-found" || trimmedName.includes("/")) throw error; }
+    // A fresh run only creates: a taken name gets the next number instead of continuing.
+    if (!fresh) {
+      try { existing = named(owner, trimmedName, extra, { extended: modern }); }
+      catch (error) { if (error.code !== "agent-not-found" || trimmedName.includes("/")) throw error; }
+    }
     const explicit = { lifetime, target, model, effort,
       workspaceMode: workspaceMode ?? workspace_mode ?? (worktree === true ? 'worktree' : worktree === false ? 'inherit' : undefined) };
     const spec = existing ? explicit : newMemberRunSpec(trimmedName, explicit);
@@ -1134,18 +1207,19 @@ export function createScopedInput({
         reused: true,
       };
     }
-    const created = await callCreate({
+    const created = await createNamed(owner, trimmedName, extra, binding => callCreate({
       ...spec,
-      name: trimmedName,
+      name: binding.name,
       [initialMessage]: message,
       lifetime: createdLifetime,
       target: wanted,
       workdir,
       [preflightBinding]: preparedBinding,
+      ...(binding.folder ? { [teamFolderBinding]: binding.folder } : {}),
       baseSha,
       proxy,
       priority: forcedPriority ?? defaultPriority,
-    }, extra);
+    }, extra));
     // A failed creation keeps its own receipt: sending into a name that never
     // connected would report a delivery nobody is waiting for.
     if (created.created !== true || created.error) return created;
@@ -1157,6 +1231,7 @@ export function createScopedInput({
       const wakeCmd = buildWakeCmd(owner, result.taskKey, { surface, extra });
       return {
         name: finalName,
+        result: `${finalName} 创建成功`,
         ...(created.workspaceMode ? { workspaceMode: created.workspaceMode } : {}),
         lifetime: created.lifetime ?? createdLifetime,
         target: wanted,
@@ -1207,8 +1282,14 @@ export function createScopedInput({
     const trimmedName = assertMemberPath(name);
     const caller = effectiveTrustedCaller(extra);
     const verified = verifyRunCaller(caller);
-    if (verified) authorizeManagedTool(store, verified, 'FAC_say', { name: trimmedName, message }, extra);
-    const existing = named(owner, trimmedName, extra, { extended: true });
+    if (verified) authorizeManagedTool(store, verified, 'FAC_run', { name: trimmedName, message }, extra);
+    let existing;
+    try { existing = named(owner, trimmedName, extra, { extended: true }); }
+    catch (error) {
+      if (error.code !== 'agent-not-found') throw error;
+      throw Object.assign(new Error(`No subagent named “${trimmedName}” exists in this chat. Create it with FAC_new_A.`),
+        { code: 'agent-not-found' });
+    }
     requireWritableTarget(existing);
     if (existing.closed || ['cleaning', 'cleanup_failed'].includes(existing.state)) {
       throw Object.assign(new Error(`The name “${existing.name}” is still being cleaned up. Wait until it leaves list, or use another name.`),
@@ -1249,6 +1330,6 @@ export function createScopedInput({
 
   return {
     recoverLegacyAnswer, resolveAnswer, answersMidTurn, dispatchAnswers, buildWakeCmd, entryCreate,
-    entrySendUnkeyed, entrySend, entryRun, entrySay, entryAnswer,
+    entrySendUnkeyed, entrySend, entryRun, entryNewAgent, entryNewTeam, entrySay, entryAnswer,
   };
 }

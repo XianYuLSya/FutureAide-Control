@@ -350,7 +350,7 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
   };
   const activeWaits = new Set();
   const routeCall = async (name, args, signal) => {
-    if (!state.advertised || ['FAC_run', 'FAC_say'].includes(name) || isBatchDelete(name, args)) await fetchTools(signal);
+    if (!state.advertised || ['FAC_new_T', 'FAC_new_A', 'FAC_run'].includes(name) || isBatchDelete(name, args)) await fetchTools(signal);
     const directory = state.advertised;
     return { input: forwardCall(name, args, directory?.tools) };
   };

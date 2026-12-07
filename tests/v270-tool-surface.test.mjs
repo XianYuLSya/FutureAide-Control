@@ -21,7 +21,8 @@ import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { CURRENT_CONTRACT, CURRENT_SURFACE, SERVER_INSTRUCTIONS, forwardCall } from '../src/tool-contract.mjs';
 import { compactCurrentWait, compactWait } from '../src/tool-view.mjs';
 
-const publicNames = ['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team'];
+const publicNames = ['FAC_new_T', 'FAC_new_A', 'FAC_run', 'FAC_answer', 'FAC_team'];
+const managedNames = publicNames.filter(name => name !== 'FAC_new_T');
 const parentNames = ['FAC_ask', 'FAC_report'];
 const executionTargets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const sorted = values => [...values].sort();
@@ -316,11 +317,15 @@ test('runtime wait keeps exact final bodies and confirms only actual once reclam
   assert.ok(blocked.events.every(event => event.reclaimed === undefined));
 });
 
-test('the four public tools enforce strict schemas and reject all legacy tool names, actions, and hidden parameters', async t => {
+test('the five public tools enforce strict schemas and reject all legacy tool names, actions, and hidden parameters', async t => {
   const server = new McpServer({ name: 'test', version: '3.0.0' });
   const calls = [];
   registerScopedTools(server, { service: {
-    run(args) { calls.push(['run', args]); return { name: args.name, taskKey: 'receipt', wakeCmd: 'fac-wait' }; },
+    newTeam(args) { calls.push(['newTeam', args]); return { team: 'team1', result: 'team1 创建成功' }; },
+    newAgent(args) {
+      calls.push(['newAgent', args]);
+      return { name: args.name + '2', result: args.name + '2 创建成功', taskKey: 'receipt', wakeCmd: 'fac-wait', created: true };
+    },
     say(args) { calls.push(['say', args]); return { name: args.name, taskKey: 'urgent-receipt', wakeCmd: 'fac-wait' }; },
     answer(args) { calls.push(['answer', args]); return { name: args.name, answered: true }; },
     list(args) { calls.push(['list', args]); return { scope: 'team', items: [] }; },
@@ -344,30 +349,38 @@ test('the four public tools enforce strict schemas and reject all legacy tool na
       }
     }
   }
+  assert.deepEqual(Object.keys(schemas.new_T.properties), ['root']);
+  assert.deepEqual(schemas.new_T.required, ['root']);
+  assert.deepEqual(Object.keys(schemas.new_A.properties).sort(), ['effort', 'message', 'model', 'name', 'target']);
+  assert.deepEqual(schemas.new_A.properties.target.enum, ['codex-cli', 'claude-cli', 'agy-cli']);
+  assert.deepEqual(schemas.new_A.required, ['name', 'message']);
   assert.deepEqual(Object.keys(schemas.run.properties).sort(), ['message', 'name']);
   assert.deepEqual(schemas.run.required, ['name', 'message']);
-  assert.deepEqual(Object.keys(schemas.say.properties).sort(), ['message', 'name']);
-  assert.deepEqual(schemas.say.required, ['name', 'message']);
   assert.deepEqual(Object.keys(schemas.answer.properties).sort(), ['message', 'name', 'question_id']);
   assert.deepEqual(schemas.team.properties.action.enum, ['list', 'inspect', 'stop', 'delete', 'merge', 'reparent']);
   assert.doesNotMatch(SERVER_INSTRUCTIONS, /或/);
 
-  // Invalid FAC_run / FAC_say / FAC_answer / FAC_team calls
+  // Invalid FAC_new_T / FAC_new_A / FAC_run / FAC_answer / FAC_team calls
   for (const [tool, args] of [
-    ['FAC_run', { message: 'task' }],
+    ['FAC_new_T', {}],
+    ['FAC_new_T', { root: ' ' }],
+    ['FAC_new_T', { root: 'D:/project', name: 'team1' }],
+    ['FAC_new_A', { message: 'task' }],
+    ['FAC_new_A', { name: 'member' }],
+    ['FAC_new_A', { name: 'member', message: ' ' }],
+    ['FAC_new_A', { name: 'member', message: 'task', target: 'codex-desktop' }],
+    ['FAC_new_A', { name: 'member', message: 'task', model: ' ' }],
+    ['FAC_new_A', { name: 'member', message: 'task', effort: '' }],
+    ['FAC_new_A', { name: 'member', message: 'task', worktree: true }],
+    ['FAC_new_A', { name: 'member', message: 'task', timeout: 'fast' }],
+    ['FAC_new_A', { name: 'member', message: 'task', timeout_minutes: 30 }],
+    ['FAC_new_A', { name: 'member', message: 'task', client: 'claude-cli' }],
+    ['FAC_new_A', { tasks: [{ name: 'member', message: 'task' }] }],
     ['FAC_run', { name: 'member' }],
     ['FAC_run', { name: 'member', message: ' ' }],
-    ['FAC_run', { name: 'member', message: 'task', target: 'claude-cli' }],
-    ['FAC_run', { name: 'member', message: 'task', model: 'm', effort: 'high' }],
-    ['FAC_run', { name: 'member', message: 'task', worktree: true }],
-    ['FAC_run', { name: 'member', message: 'task', timeout: 'fast' }],
-    ['FAC_run', { name: 'member', message: 'task', timeout_minutes: 30 }],
-    ['FAC_run', { name: 'member', message: 'task', client: 'claude-cli' }],
+    ['FAC_run', { name: 'member', message: 'ping', mode: 'queue' }],
+    ['FAC_run', { name: 'member', message: 'ping', priority: 'low' }],
     ['FAC_run', { tasks: [{ name: 'member', message: 'task' }] }],
-    ['FAC_say', { name: 'member' }],
-    ['FAC_say', { name: 'member', message: ' ' }],
-    ['FAC_say', { name: 'member', message: 'ping', mode: 'queue' }],
-    ['FAC_say', { name: 'member', message: 'ping', priority: 'low' }],
     ['FAC_answer', { target: 'member', message: 'yes' }],
     ['FAC_answer', { agent: 'member', message: 'yes' }],
     ['FAC_answer', { name: 'member', questionId: 'q1', message: 'yes' }],
@@ -390,7 +403,7 @@ test('the four public tools enforce strict schemas and reject all legacy tool na
 
   // Legacy MCP tool names strictly rejected with unknown-tool
   for (const legacyTool of [
-    'fac_run', 'fac_team', 'fac_answer', 'fac_wait', 'fac_status', 'fac_list', 'fac_inspect', 'fac_board',
+    'FAC_say', 'fac_run', 'fac_team', 'fac_answer', 'fac_wait', 'fac_status', 'fac_list', 'fac_inspect', 'fac_board',
     'futureaide_run', 'futureaide_team', 'futureaide_status', 'futureaide_wait', 'futureaide_board',
     'futureaide_run_agent', 'ask_parent', 'report_parent', 'feedback',
   ]) {
@@ -399,11 +412,19 @@ test('the four public tools enforce strict schemas and reject all legacy tool na
   assert.deepEqual(calls, []);
 
   // Valid strict calls
-  assert.deepEqual(await contents(client, 'FAC_run', { name: 'member', message: 'task' }),
-    { name: 'member', taskKey: 'receipt', wakeCmd: 'fac-wait' });
-  assert.deepEqual(calls.pop(), ['run', { name: 'member', message: 'task' }]);
+  const team = await client.callTool({ name: 'FAC_new_T', arguments: { root: 'D:/project' } });
+  assert.notEqual(team.isError, true);
+  assert.deepEqual(team.content, [{ type: 'text', text: 'team1 创建成功' }]);
+  assert.deepEqual(calls.pop(), ['newTeam', { root: 'D:/project' }]);
 
-  assert.deepEqual(await contents(client, 'FAC_say', { name: 'member', message: 'pivot now' }),
+  assert.deepEqual(await contents(client, 'FAC_new_A', { name: 'member', message: 'task' }),
+    { name: 'member2', result: 'member2 创建成功', taskKey: 'receipt', wakeCmd: 'fac-wait' });
+  assert.deepEqual(calls.pop(), ['newAgent', { name: 'member', message: 'task' }]);
+
+  await contents(client, 'FAC_new_A', { name: 'member', message: 'task', target: 'claude-cli', model: 'm', effort: 'high' });
+  assert.deepEqual(calls.pop(), ['newAgent', { name: 'member', message: 'task', target: 'claude-cli', model: 'm', effort: 'high' }]);
+
+  assert.deepEqual(await contents(client, 'FAC_run', { name: 'member', message: 'pivot now' }),
     { name: 'member', taskKey: 'urgent-receipt', wakeCmd: 'fac-wait' });
   assert.deepEqual(calls.pop(), ['say', { name: 'member', message: 'pivot now' }]);
 
@@ -454,8 +475,10 @@ test('public batch delete advertises its array only for delete and returns each 
   assert.deepEqual(properties.name.anyOf.map(option => option.type), ['string', 'array']);
   assert.equal(properties.name.anyOf[1].minItems, 1);
   assert.match(SERVER_INSTRUCTIONS, /FAC_team/);
-  assert.match(SERVER_INSTRUCTIONS, /FAC_run/);
-  assert.match(SERVER_INSTRUCTIONS, /FAC_say/);
+  assert.match(SERVER_INSTRUCTIONS, /FAC_new_T\(\{ root \}\)/);
+  assert.match(SERVER_INSTRUCTIONS, /FAC_new_A\(\{ name, message \}\)/);
+  assert.match(SERVER_INSTRUCTIONS, /FAC_run\(\{ name, message \}\)/);
+  assert.doesNotMatch(SERVER_INSTRUCTIONS, /FAC_say/);
   assert.deepEqual(forwardCall(tool.name, args, tools), { name: tool.name, arguments: args });
   const cached = { ...tool, inputSchema: { ...tool.inputSchema, properties: { ...properties, name: { type: 'string' } } } };
   assert.throws(() => forwardCall(tool.name, args, [cached]), { code: 'surface-upgrade-required' });
@@ -489,7 +512,7 @@ test('managed stdio batch delete checks each member and returns successes beside
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.deepEqual(sorted(tools.map(tool => tool.name)), sorted([...publicNames, ...parentNames]));
+    assert.deepEqual(sorted(tools.map(tool => tool.name)), sorted([...managedNames, ...parentNames]));
     assertFlatToolSchemas(tools);
     const selected = [children[0].name, outsider.name, children[1].name];
     const del = name => contents(client, 'FAC_team', { action: 'delete', name });
@@ -606,12 +629,12 @@ test('all three managed transports share discovery, verified callbacks and subtr
     const call = async (name, args) => payload(await bridge.callTool(name, args));
     try {
       const tools = await bridge.listTools();
-      assert.deepEqual(sorted(tools.map(tool => tool.name)), sorted([...publicNames, ...parentNames]), target);
+      assert.deepEqual(sorted(tools.map(tool => tool.name)), sorted([...managedNames, ...parentNames]), target);
       assertFlatToolSchemas(tools);
       assert.ok(tools.filter(tool => parentNames.includes(tool.name)).every(tool => tool.description.length < 45));
       assert.deepEqual((await call('FAC_team', {})).items.map(item => item.name), [child.binding.agentId]);
       assert.equal((await call('FAC_team', { action: 'inspect', name: child.binding.agentId })).name, child.binding.agentId);
-      assert.equal((await call('FAC_say', { name: child.binding.agentId, message: 'urgent check' })).taskKey, 'say-key');
+      assert.equal((await call('FAC_run', { name: child.binding.agentId, message: 'urgent check' })).taskKey, 'say-key');
       assert.equal((await call('FAC_team', { action: 'stop', name: child.binding.agentId })).state, 'cancelled');
       assert.equal((await call('FAC_report', { message: 'progress' })).accepted, true);
 
@@ -619,9 +642,9 @@ test('all three managed transports share discovery, verified callbacks and subtr
       for (const [name, args] of [
         ['FAC_team', { action: 'list', name: 'outside' }],
         ['FAC_team', { action: 'inspect', name: 'outside' }],
-        ['FAC_say', { name: 'outside', message: 'hijack' }],
-        ['FAC_say', { name: 'outside/foreign-leaf', message: 'hijack' }],
-        ['FAC_run', { name: 'outside/foreign-leaf', message: 'scope' }],
+        ['FAC_run', { name: 'outside', message: 'hijack' }],
+        ['FAC_run', { name: 'outside/foreign-leaf', message: 'hijack' }],
+        ['FAC_new_A', { name: 'outside/foreign-leaf', message: 'scope' }],
         ['FAC_team', { action: 'stop', name: 'outside' }],
         ['FAC_team', { action: 'delete', name: 'outside' }],
         ['FAC_team', { action: 'reparent', name: child.binding.agentId, parent: 'outside' }],
@@ -650,7 +673,7 @@ test('all three managed transports share discovery, verified callbacks and subtr
       try {
         assert.deepEqual((await client.listTools()).tools, tools);
         assert.equal((await contents(client, 'FAC_team', { action: 'inspect', name: 'outside' })).error.code, 'permission-denied');
-        assert.equal((await contents(client, 'FAC_say', { name: child.binding.agentId, message: 'hi' })).taskKey, 'say-key');
+        assert.equal((await contents(client, 'FAC_run', { name: child.binding.agentId, message: 'hi' })).taskKey, 'say-key');
       } finally { await client.close(); }
       const wrong = createCliCallbackServer({ ...binding, requestId: 'stale', roster: store.location,
         env: { FUTUREAIDE_MANAGED_CLI: '1' } });

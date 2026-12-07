@@ -16,9 +16,11 @@ export const currentContractHeaders = Object.freeze({
 export const isWakeConversationId = value => typeof value === 'string'
   && /^[\p{L}\p{N}_][\p{L}\p{N}._:-]{0,159}$/u.test(value);
 
-export const PUBLIC_TOOLS = Object.freeze(['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team']);
+export const PUBLIC_TOOLS = Object.freeze(['FAC_new_T', 'FAC_new_A', 'FAC_run', 'FAC_answer', 'FAC_team']);
+// Only the top-level lead creates a team; managed callers work inside it.
+export const SUBORDINATE_TOOLS = Object.freeze(PUBLIC_TOOLS.filter(name => name !== 'FAC_new_T'));
 export const PARENT_TOOLS = Object.freeze(['FAC_ask', 'FAC_report']);
-export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...PUBLIC_TOOLS]);
+export const MANAGED_TOOLS = Object.freeze([...PARENT_TOOLS, ...SUBORDINATE_TOOLS]);
 export const TEAM_READ_ACTIONS = Object.freeze(['list', 'inspect']);
 export const TEAM_ACTIONS = Object.freeze(['list', 'inspect', 'stop', 'delete', 'merge', 'reparent']);
 
@@ -36,8 +38,8 @@ export function resolveTeamAction(args = {}) {
 export const isBatchDelete = (name, args) => name === 'FAC_team' && args?.action === 'delete' && Array.isArray(args?.name);
 export const readOnlyCall = (name, args = {}) => name === 'FAC_team' && TEAM_READ_ACTIONS.includes(resolveTeamAction(args));
 
-export const SERVER_INSTRUCTIONS = `调度子代理。工具前缀 FAC_，直接调用无需读 schema。
-派发：FAC_run({ name, message })；name 用预设名加可选数字编号（如 worker1）套用预设，同 name 续用，并行换 name；中途插队直发用 FAC_say({ name, message })。
+export const SERVER_INSTRUCTIONS = `调度子代理。工具前缀 FAC_，直接调用无需读 schema。建团队用 FAC_new_T({ root })，root 为项目根目录绝对路径，只有最上层主控能建，之后本对话及全部下级新建的子代理都归这个团队。
+派发：FAC_new_A({ name, message }) 新建，name 用预设名加可选数字编号（如 worker1）套用预设，可另传 target/model/effort 直接指定执行端、模型、推理强度，同名自动编号，后续用回执里的 name；FAC_run({ name, message }) 续派已有成员，忙时插队打断当前轮。
 等待：派发后关超时，后台跑一次回执里的 wakeCmd。
 查管：FAC_team 默认列成员，传 action 做 inspect/stop/delete/merge/reparent；答问用 FAC_answer。
 子代理：遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。`;
@@ -73,14 +75,24 @@ export function parseInput(schema, args) {
 const deleteNames = z.array(memberPath).min(1);
 const teamName = z.union([memberPath, deleteNames]);
 
-export const publicRunSchema = z.strictObject({
-  name: memberPath.describe('成员名（预设名加可选数字编号，如 worker1），1-160字。'),
-  message: text().describe('非空任务内容，1-100000字。'),
+export const publicNewTeamSchema = z.strictObject({
+  root: z.string().min(1).max(4096).refine(value => value.trim().length > 0, 'Provide a nonempty root.')
+    .describe('项目根目录绝对路径。'),
 });
 
-export const publicSaySchema = z.strictObject({
-  name: memberPath.describe('成员名/路径，1-160字。'),
-  message: text().describe('非空消息内容，1-100000字。'),
+export const publicNewAgentSchema = z.strictObject({
+  name: memberPath.describe('新成员名（预设名加可选数字编号，如 worker1），同名自动编号，1-160字。'),
+  message: text().describe('非空任务内容，1-100000字。'),
+  target: z.enum(CLI_TARGETS).optional().describe('执行端 codex-cli/claude-cli/agy-cli，省略按预设。'),
+  model: z.string().min(1).max(200).refine(value => value.trim().length > 0, 'Provide a nonempty model.').optional()
+    .describe('模型名，省略按预设。'),
+  effort: z.string().min(1).max(40).refine(value => value.trim().length > 0, 'Provide a nonempty effort.').optional()
+    .describe('推理强度，如 low/medium/high/xhigh，省略按预设。'),
+});
+
+export const publicRunSchema = z.strictObject({
+  name: memberPath.describe('已有成员名/路径，1-160字。'),
+  message: text().describe('非空任务内容，1-100000字。'),
 });
 
 export const publicAnswerSchema = z.strictObject({
@@ -136,8 +148,9 @@ export const reportParentSchema = z.strictObject({
 });
 
 const mcpSchemas = new Map([
+  ['FAC_new_T', publicNewTeamSchema],
+  ['FAC_new_A', publicNewAgentSchema],
   ['FAC_run', publicRunSchema],
-  ['FAC_say', publicSaySchema],
   ['FAC_answer', publicAnswerSchema],
   ['FAC_team', publicTeamSchema],
   ['FAC_ask', askParentSchema],
@@ -173,15 +186,20 @@ export function publicTool(name, description, schema, { readOnly = false, destru
 
 const currentTool = (name, description, schema, options) => ({
   ...publicTool(name, description, schema, options),
-  _meta: { 'futureaide/contract': CURRENT_CONTRACT, 'futureaide/version': SERVER_VERSION, 'futureaide/unlimited': true },
+  _meta: { 'futureaide/contract': CURRENT_CONTRACT, 'futureaide/version': SERVER_VERSION, 'futureaide/unlimited': true,
+    'futureaide/teams': true },
 });
 
 export const PUBLIC_TOOL_DEFINITIONS = Object.freeze([
-  currentTool('FAC_run', '派子代理。', publicRunSchema),
-  currentTool('FAC_say', '插队传话。', publicSaySchema),
+  currentTool('FAC_new_T', '建团队。', publicNewTeamSchema),
+  currentTool('FAC_new_A', '新建子代理。', publicNewAgentSchema),
+  currentTool('FAC_run', '续派成员。', publicRunSchema),
   currentTool('FAC_answer', '答提问。', publicAnswerSchema),
   currentTool('FAC_team', '查管成员。', publicTeamSchema),
 ]);
+
+export const SUBORDINATE_TOOL_DEFINITIONS = Object.freeze(
+  PUBLIC_TOOL_DEFINITIONS.filter(tool => SUBORDINATE_TOOLS.includes(tool.name)));
 
 export const PARENT_TOOL_DEFINITIONS = Object.freeze([
   publicTool('FAC_ask', '问上级。', askParentSchema),
@@ -190,7 +208,7 @@ export const PARENT_TOOL_DEFINITIONS = Object.freeze([
 
 export const MANAGED_TOOL_DEFINITIONS = Object.freeze([
   ...PARENT_TOOL_DEFINITIONS,
-  ...PUBLIC_TOOL_DEFINITIONS,
+  ...SUBORDINATE_TOOL_DEFINITIONS,
 ]);
 
 const upgradeRequired = (version = SERVER_VERSION) =>
@@ -203,8 +221,13 @@ export function forwardCall(name, args, advertised) {
   if (Array.isArray(advertised)) {
     const definition = advertised.find(tool => tool.name === name);
     if (!definition) throw upgradeRequired();
-    if (['FAC_run', 'FAC_say'].includes(name) && definition._meta?.['futureaide/unlimited'] !== true) {
+    if (['FAC_new_A', 'FAC_run'].includes(name) && definition._meta?.['futureaide/unlimited'] !== true) {
       throw upgradeRequired();
+    }
+    // An older service runs FAC_run as create-or-continue; refuse it instead of changing meaning.
+    if (['FAC_new_T', 'FAC_new_A', 'FAC_run'].includes(name) && definition._meta?.['futureaide/teams'] !== true) {
+      throw Object.assign(new Error('This operation needs a FutureAide service with team support. Restart the FutureAide monitor, then open a new chat.'),
+        { code: 'surface-upgrade-required' });
     }
     if (isBatchDelete(name, args) && !supportsBatchDelete(definition)) {
       throw upgradeRequired();

@@ -156,7 +156,7 @@ test('the configured desktop file locates a new port while its sibling supplies 
   assert.deepEqual(live.authorizations, ['Bearer managed', 'Bearer env-old', 'Bearer managed']);
 });
 
-for (const [tool, args, retryDiscovery] of [['FAC_team', { action: 'status' }, false], ['FAC_run', runArgs, true]]) {
+for (const [tool, args, retryDiscovery] of [['FAC_team', { action: 'status' }, false], ['FAC_new_A', runArgs, true]]) {
   test(`${tool} rotates through three credentials on the same port with legacy health`, async t => {
     const box = await fixture(t);
     const configFile = path.join(path.dirname(box.root), 'config.json');
@@ -166,7 +166,7 @@ for (const [tool, args, retryDiscovery] of [['FAC_team', { action: 'status' }, f
     let writes = 0;
     let discoveryInterrupted = false;
     const live = await box.endpoint('roster-current', { legacyHealth: true, beforeCall(req, _res, body) {
-      if (body.params?.name === 'FAC_run') writes++;
+      if (body.params?.name === 'FAC_new_A') writes++;
       if (retryDiscovery && body.method === 'tools/list' && !discoveryInterrupted) {
         discoveryInterrupted = true;
         req.socket.destroy();
@@ -185,7 +185,7 @@ for (const [tool, args, retryDiscovery] of [['FAC_team', { action: 'status' }, f
     if (retryDiscovery) discoveryTokens.push('roster-current');
     assert.deepEqual(live.events.filter(event => event !== 'health'), [...discoveryTokens.map(() => 'tools/list'), tool]);
     assert.deepEqual(live.authorizations, [...discoveryTokens, 'roster-current'].map(token => `Bearer ${token}`));
-    assert.equal(writes, tool === 'FAC_run' ? 1 : 0);
+    assert.equal(writes, tool === 'FAC_new_A' ? 1 : 0);
   });
 }
 

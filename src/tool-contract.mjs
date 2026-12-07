@@ -882,7 +882,12 @@ export function projectPublicTools(tools) {
   const projected = new Map();
   for (const tool of tools) {
     if (PUBLIC_TOOLS.includes(tool.name)) {
-      if (!projected.has(tool.name)) projected.set(tool.name, tool);
+      if (!projected.has(tool.name)) {
+        const definition = tool._meta?.['futureaide/contract']
+          ? PUBLIC_TOOL_DEFINITIONS.find(item => item.name === tool.name)
+          : undefined;
+        projected.set(tool.name, definition ? { ...definition, _meta: tool._meta } : tool);
+      }
       continue;
     }
     const canonical = canonicalToolName(tool.name);

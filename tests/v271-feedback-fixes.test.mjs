@@ -854,15 +854,9 @@ test('managed MCP discovers run and answer and round-trips dispatch, wait and qu
   const run = schema('FAC_run');
   assert.deepEqual(schema('FAC_run', (await loopback.listTools()).tools), run);
   for (const key of ['oneOf', 'anyOf', 'not']) assert.equal(Object.hasOwn(run, key), false, key);
-  assert.deepEqual(run.properties.mode.enum, ['steer', 'queue', 'urgent']);
-  assert.equal(run.properties.baseSha.type, 'string');
+  assert.deepEqual(Object.keys(run.properties).sort(), ['message', 'name']);
+  assert.deepEqual(run.required, ['name', 'message']);
   const uppercaseSha = 'AB12'.repeat(10);
-  const baseShaPattern = new RegExp(run.properties.baseSha.pattern);
-  assert.match(uppercaseSha, baseShaPattern);
-  assert.match('CD34'.repeat(16), baseShaPattern);
-  assert.deepEqual(run.properties.lifetime.enum, ['once', 'persistent']);
-  assert.deepEqual(run.properties.target.enum, ['codex-cli', 'claude-cli', 'agy-cli']);
-  assert.deepEqual(run.properties.tasks.items.required, ['name', 'message']);
   assert.deepEqual(schema('FAC_team').properties.name.anyOf.map(field => field.type), ['string', 'array']);
   assert.deepEqual(Object.keys(schema('FAC_answer').properties), ['name', 'message', 'question_id']);
   for (const [client, suffix] of [[parent, 'bridge'], [loopback, 'loopback']]) {

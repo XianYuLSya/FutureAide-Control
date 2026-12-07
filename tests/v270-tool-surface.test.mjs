@@ -346,16 +346,13 @@ test('the three public tools expose constrained fields and the runtime accepts c
       assert.equal(Object.hasOwn(tool.inputSchema.properties, hidden), false, `${tool.name} ${hidden}`);
     }
   }
-  assert.deepEqual(Object.keys(schemas.run.properties).sort(), ['message', 'name', 'tasks']);
-  assert.deepEqual(Object.keys(schemas.run.properties.tasks.items.properties).sort(), ['message', 'name']);
-  assert.deepEqual(schemas.run.properties.tasks.items.required, ['name', 'message']);
-  for (const field of Object.values(schemas.run.properties.tasks.items.properties)) assert.match(field.description, /\p{Script=Han}/u);
-  for (const hidden of ['target', 'model', 'effort', 'worktree', 'workdir', 'baseSha', 'lifetime', 'priority', 'mode']) {
+  assert.deepEqual(Object.keys(schemas.run.properties).sort(), ['message', 'name']);
+  assert.deepEqual(schemas.run.required, ['name', 'message']);
+  for (const hidden of ['tasks', 'target', 'model', 'effort', 'worktree', 'workdir', 'baseSha', 'lifetime', 'priority', 'mode']) {
     assert.equal(Object.hasOwn(schemas.run.properties, hidden), false, `FAC_run ${hidden}`);
-    assert.equal(Object.hasOwn(schemas.run.properties.tasks.items.properties, hidden), false, `FAC_run.tasks ${hidden}`);
   }
   assert.deepEqual(schemas.team.properties.action.enum, ['list', 'status', 'inspect', 'stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']);
-  for (const fields of [schemas.team.properties, schemas.run.properties, schemas.run.properties.tasks.items.properties]) {
+  for (const fields of [schemas.team.properties, schemas.run.properties]) {
     assert.ok(!Object.hasOwn(fields, 'timeout'));
     assert.ok(!Object.hasOwn(fields, 'timeout_minutes'));
   }

@@ -230,7 +230,7 @@ test('profile config inherits presets, replaces entries by key, and removes null
 
 test('config rejects malformed preset maps and fields', async t => {
   const { workspace, configFile } = await sandbox(t);
-  for (const value of ['bad', [123], [{}], [{ name: '' }], [{ name: 'dup' }, { name: 'dup' }],
+  for (const value of ['bad', [], [{ name: 'dev' }], [123], [{}],
     { sample: false }, { sample: { target: 'unknown' } }, { sample: { model: 3 } },
     { sample: { effort: 3 } }, { sample: { prompt: '   ' } }, { sample: { prompt: 7 } },
     { sample: { lifetime: 'forever' } }, { sample: { worktree: 'true' } },
@@ -322,14 +322,14 @@ test('CLI team run continues an existing member by its 101-character team path',
   assert.equal(continued.reused, true);
 });
 
-test('presets accept minimal array/object entries, name+number matching, and prompt injection', async t => {
+test('presets accept minimal object entries, name+number matching, and prompt injection', async t => {
   const { workspace, configFile } = await sandbox(t);
   await writeFile(configFile, JSON.stringify({
     workspace,
-    presets: [
-      { name: 'dev', target: 'claude-cli', model: 'beta', effort: 'high', prompt: 'Keep diffs minimal.' },
-      { name: 'plain' },
-    ],
+    presets: {
+      dev: { target: 'claude-cli', model: 'beta', effort: 'high', prompt: 'Keep diffs minimal.' },
+      plain: {},
+    },
   }));
   const loaded = await loadConfig(configFile);
   assert.deepEqual({ ...loaded.presets }, {

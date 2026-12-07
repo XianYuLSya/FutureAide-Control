@@ -250,25 +250,10 @@ function validatePresetKey(field, key) {
 
 function validatePresets(value = {}, profile) {
   const field = profile === undefined ? 'presets' : `profiles.${profile}.presets`;
-  if (!value || typeof value !== 'object') {
-    throw new Error(`${field} must be an object mapping names to presets or an array of preset objects.`);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${field} must be an object mapping names to presets.`);
   }
   const presets = Object.create(null);
-  if (Array.isArray(value)) {
-    for (const [index, item] of value.entries()) {
-      const prefix = `${field}[${index}]`;
-      if (!item || typeof item !== 'object' || Array.isArray(item)) {
-        throw new Error(`${prefix} must be an object with a name field.`);
-      }
-      const { name, ...rest } = item;
-      validatePresetKey(prefix, name);
-      if (Object.hasOwn(presets, name)) {
-        throw new Error(`${field} contains duplicate preset name ${JSON.stringify(name)}.`);
-      }
-      presets[name] = validatePresetEntry(`${field}.${name}`, rest);
-    }
-    return presets;
-  }
   for (const [key, entry] of Object.entries(value)) {
     validatePresetKey(field, key);
     if (entry === null && profile !== undefined) {

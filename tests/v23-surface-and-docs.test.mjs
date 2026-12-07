@@ -71,10 +71,10 @@ test('MCP v2.7 advertises unlimited named dispatch and preserves hidden proxy an
   const { tools } = await mcp.client.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), ['FAC_answer', 'FAC_run', 'FAC_team']);
   const run = tools.find(tool => tool.name === 'FAC_run').inputSchema;
-  assert.ok(run.properties.name && run.properties.message);
-  for (const field of ['role', 'role_tier', 'timeout', 'timeout_minutes', 'proxy', 'detail']) {
+  assert.deepEqual(Object.keys(run.properties).sort(), ['message', 'name']);
+  assert.deepEqual(run.required, ['name', 'message']);
+  for (const field of ['tasks', 'role', 'role_tier', 'timeout', 'timeout_minutes', 'proxy', 'detail']) {
     assert.ok(!Object.hasOwn(run.properties, field), field + ' is hidden from discovery');
-    assert.ok(!Object.hasOwn(run.properties.tasks.items.properties, field), field + ' is hidden from batch discovery');
   }
   const team = tools.find(tool => tool.name === 'FAC_team').inputSchema;
   assert.ok(team.properties.name);

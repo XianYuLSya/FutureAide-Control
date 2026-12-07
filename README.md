@@ -14,7 +14,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 FAC_run({ name: "parser1", message: "Fix the parser and run its tests." })
 ```
 
-Give each helper a name and reuse it to continue work. Configure reusable presets (`name`, optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`) in `config.json` and dispatch parallel helpers by adding a numeric suffix such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member.
+Give each helper a name and reuse it to continue work. Configure reusable presets under `presets` in `config.json` (each key is the preset name, with optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`) and dispatch parallel helpers by adding a numeric suffix such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member.
 
 Run the receipt’s `wakeCmd` in the background to collect final reports, questions, and failures. The installer writes `.cmd` and extensionless launchers for `fac` and `fac-wait` under `~/.local/bin` for Windows shells and Git Bash. Add that directory to your shell’s PATH. Existing scripts can keep using `futureaide` and `futureaide-wait` with the same arguments, output, and exit codes.
 
@@ -61,7 +61,7 @@ A finished worker's bound v1 request can schedule up to five fresh native sessio
 
 | Tool | Use |
 | --- | --- |
-| `FAC_run` | Dispatch or continue work by name, or submit 1–20 named tasks. |
+| `FAC_run` | Dispatch or continue a named helper (`name`, `message`). |
 | `FAC_answer` | Reply to a member’s question. |
 | `FAC_team` | Query (`list`, `status`, `inspect`) and manage (`stop`, `kick`, `merge`, `reparent`, `resume`, `adopt`, `priority`) team members. |
 | `FAC_ask` | (Managed helpers) Ask the direct parent when blocked. |

@@ -72,9 +72,9 @@ export const RETIRED_TOOLS = Object.freeze(['register_peer', 'list_peers', 'inbo
   'attach_session', 'select_model', 'capabilities', 'notify_codex', 'profiles', 'profile_create'].map(symbol));
 
 export const SERVER_INSTRUCTIONS = `调度子代理。工具前缀 FAC_，直接调用无需读 schema。
-派发：FAC_run({ name, message }) 或 { tasks }；name 用预设名或预设名+数字套用配置，同 name 续用。
-等待：派发后关超时，后台跑一次回执里的 wakeCmd（多批覆盖全在途）。
-查管：FAC_team 默认列成员，传 action 切状态/详情/控队；答问用 FAC_answer。
+派发：FAC_run({ name, message })；name 用预设名加可选数字编号（如 worker1）套用预设，同 name 续用，并行换 name。
+等待：派发后关超时，后台跑一次回执里的 wakeCmd。
+查管：FAC_team 默认列成员，按需传 action 查状态/详情/控队；答问用 FAC_answer。
 子代理：遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。`;
 
 export const MANAGED_CALLBACK_INSTRUCTIONS = '子代理回传。遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。';
@@ -162,7 +162,10 @@ const managedDispatchFields = {
   ...dispatchFields, target: z.enum(CLI_TARGETS).optional().describe(dispatchFields.target.description),
 };
 const { mode: _mode, ...publicDispatchFields } = managedDispatchFields;
-const minimalPublicRunSchema = dispatchSchema({}, dispatchName);
+const minimalPublicRunSchema = z.strictObject({
+  name: memberPath.describe('成员名（预设名加可选数字编号，如 worker1），1-160字。'),
+  message: text().describe('非空任务内容，1-100000字。'),
+});
 export const managedRunSchema = dispatchSchema(managedDispatchFields, dispatchName);
 const cachedDispatchFields = { client: currentTarget, role: cachedRole, role_tier, proxy: proxy.optional() };
 const cachedDispatchKeys = ['detail', ...Object.keys(cachedDispatchFields)];

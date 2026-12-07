@@ -52,7 +52,7 @@ test('the Skill is self-contained and matches the MCP tool signatures', async ()
   assert.ok(skill.trimEnd().split(/\r?\n/).length <= 15);
   assert.match(skill, /^description:\s*调度子代理。$/m);
   assert.match(skill, /工具前缀 `FAC_`，直接调用/);
-  assert.match(skill, /改配置或预设时读 \[REFERENCE\.md\]\(REFERENCE\.md\)/);
+  assert.match(skill, /改配置预设时读 \[REFERENCE\.md\]\(REFERENCE\.md\)/);
   assert.match(SERVER_INSTRUCTIONS, /^调度子代理。/);
   const instructionLines = SERVER_INSTRUCTIONS.split('\n');
   assert.equal(instructionLines.length, 5);

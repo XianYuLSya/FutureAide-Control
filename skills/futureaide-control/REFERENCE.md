@@ -4,14 +4,14 @@
 
 ## 派发与答复
 
-- `FAC_run({ name, message })` 启动成员或续派给已有成员；批量用 `tasks`（1–20 项，每项仅填 `name` 和非空 `message`）。同 `name` 保留绑定，并行换 `name`（如 `worker1`、`worker2`）。
+- `FAC_run({ name, message })` 启动成员或续派给已有成员。同 `name` 保留绑定，并行换 `name`（如 `worker1`、`worker2`）并发调用。
 - 后端、模型、推理强度、隔离工作树与附带提示词统一在配置 `presets` 预设；新成员默认 `once`。成员忙碌时，受管 CLI 底层兼容 `mode`：`queue` 将新任务排在当前输入之后，`urgent` 优先投递，也可用 `steer`（后端无法确认当前轮次能否安全停止时，可以拒绝请求）。
 - `FAC_answer({ name, message, question_id? })` 答复提问，省略 `question_id` 答最早一条。
-- 派发成功返回 `name`、`taskKey` 与 `wakeCmd`（批量返回 `items` 与统一 `wakeCmd`）。CLI 用 `fac team run NAME --message TEXT`（`--help` 查选项）。每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`。
+- 派发成功返回 `name`、`taskKey` 与 `wakeCmd`。CLI 用 `fac team run NAME --message TEXT`（`--help` 查选项）。每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`。
 
 ## 派发预设
 
-在基础 JSON 配置或命名配置档中设置 `presets`，支持对象映射或对象数组两种写法。每个预设名称区分大小写、非空（不含斜杠或控制字符）；配置档继承基础条目，同名称整条覆盖，对象写法中设为 `null` 可删继承条目。
+在基础 JSON 配置或命名配置档中设置 `presets` 对象，键即预设名称（区分大小写、非空，不含斜杠或控制字符）；配置档继承基础条目，同名称整条覆盖，设为 `null` 可删继承条目。
 
 ```json
 {
@@ -21,8 +21,6 @@
   }
 }
 ```
-
-也可写成数组形式：`[{ "name": "check", "target": "codex-cli", "model": "gpt-6.2-sol", "effort": "high", "prompt": "..." }]`。
 
 常用字段均为可选：`target`（`codex-cli`/`claude-cli`/`agy-cli`）、`model`（非空串）、`effort`（非空串）、`prompt`（非空提示词，首轮或系统提示自动注入）；另兼容可选 `worktree`（布尔）与 `lifetime`（`once`/`persistent`）。派发新成员时按成员名最后一段匹配：精确同名优先，其次「预设名 + 数字编号」（如 `check1`、`check2`、`check-1`、`check_02`），再退回最长前缀匹配。未指定 `target` 时默认 `codex-cli`（禁用则要求显式指定）。预设仅作用于新名称。
 
@@ -73,4 +71,4 @@ agy 的 `gemini-4-carbon` 支持 `low`/`medium`/`high`，`gemini-4-neon` 另支�
 
 ## 兼容性
 
-底层静默保留旧工具名与旧参数调用（不出现在公开工具目录或精简 Schema 中）：`fac_run`/`fac_wait`/`fac_answer`/`fac_list`/`fac_board`/`fac_team`/`fac_status`/`fac_inspect`、`ask_parent`/`report_parent`/`feedback`，以及 `futureaide_*` v2.5/v2.4 别名；兼容 `target`/`model`/`effort`/`worktree`/`workdir`/`baseSha`/`lifetime`/`priority`/`mode` 显式传参、团队操作 `strays`/`sweep`/`proxy`/`feedback`、`detail: true`、旧字段 `timeout`/`timeout_minutes`（静默忽略）与旧选择器 `target`/`task_key`/`taskKey`/`submission_ref`。CLI 保留 `fac-wait`、`fac wait`、`fac board`、`fac team run` 等命令（`fac --help` 查看）。
+底层静默保留旧工具名与旧参数调用（不出现在公开工具目录或精简 Schema 中）：`fac_run`/`fac_wait`/`fac_answer`/`fac_list`/`fac_board`/`fac_team`/`fac_status`/`fac_inspect`、`ask_parent`/`report_parent`/`feedback`，以及 `futureaide_*` v2.5/v2.4 别名；兼容 `tasks` 批量入参、`target`/`model`/`effort`/`worktree`/`workdir`/`baseSha`/`lifetime`/`priority`/`mode` 显式传参、团队操作 `strays`/`sweep`/`proxy`/`feedback`、`detail: true`、旧字段 `timeout`/`timeout_minutes`（静默忽略）与旧选择器 `target`/`task_key`/`taskKey`/`submission_ref`。CLI 保留 `fac-wait`、`fac wait`、`fac board`、`fac team run` 等命令（`fac --help` 查看）。

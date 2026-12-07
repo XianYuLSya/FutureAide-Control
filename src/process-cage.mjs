@@ -1728,7 +1728,9 @@ function validateMonitorArgs(argv) {
       || (args.has('--state') && !path.isAbsolute(args.get('--state')))) throw invalidMonitorLaunch();
 }
 
-const monitorPowerShell = () => path.join(process.env.SystemRoot,
+// Read through the normalizer: a worker thread's process.env is a plain copy, so a host
+// that passes SYSTEMROOT in upper case leaves process.env.SystemRoot undefined there.
+export const monitorPowerShell = () => path.join(monitorEnvironment(process.env).get('SYSTEMROOT') || 'C:\\Windows',
   'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const monitorPowerShellArgs = script => ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
   '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];

@@ -616,3 +616,18 @@ test('claude-caller-identity processStartTime & parentProcessId match ToFileTime
     assert.equal(await parentProcessId(child.pid), null);
     assert.ok(performance.now() - tAfterDeath < 5, 'exited cached PID must immediately return null');
   });
+
+test('the monitor launcher finds PowerShell in a worker thread whose host passed SYSTEMROOT in upper case', async () => {
+  const { Worker } = await import('node:worker_threads');
+  const source = `import { parentPort } from 'node:worker_threads';
+    const { monitorPowerShell } = await import(${JSON.stringify(pathToFileURL(path.resolve('src/process-cage.mjs')).href)});
+    parentPort.postMessage(monitorPowerShell());`;
+  const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(source)),
+    { env: { SYSTEMROOT: 'X:\Windows' } });
+  const found = await new Promise((resolve, reject) => {
+    worker.once('message', resolve);
+    worker.once('error', reject);
+  });
+  await worker.terminate();
+  assert.equal(found, path.join('X:\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
+});

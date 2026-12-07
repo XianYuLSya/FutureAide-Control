@@ -397,6 +397,16 @@ test('H09 merge records apply, verified removal and closure independently and re
   assert.equal(f.get(interrupted.name).workspace, f.cwd);
 });
 
+test('H09b a once member still closes on merge when rule-based cleanup is off', async t => {
+  const f = await fixture(t);
+  const member = f.settle(await f.run('worker', { worktree: true, lifetime: 'once' }));
+  await writeFile(path.join(member.workspace, 'index.txt'), 'merged once\n');
+  const merged = await f.service.manageTeam({ action: 'merge', target: member.name }, f.boss());
+  assert.deepEqual([merged.ok, merged.applied, merged.worktreeRemoved, merged.recordClosed], [true, true, true, true], JSON.stringify(merged));
+  assert.equal(await readFile(path.join(f.cwd, 'index.txt'), 'utf8'), 'merged once\n');
+  assert.equal(f.get(member.name), undefined);
+});
+
 test('H10 explicit commit and canonical monorepo cwd survive a moving caller HEAD', async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.cwd, 'index.txt'), 'second revision\n');

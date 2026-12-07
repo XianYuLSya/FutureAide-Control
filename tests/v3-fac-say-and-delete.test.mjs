@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,7 +11,8 @@ import { BACKEND_METHODS } from '../src/agent-backend.mjs';
 import { ownerIdForSource } from '../src/calling-context.mjs';
 import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
-import { activeManagedRequestId } from '../src/roster-store.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { activeManagedRequestId, RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 
 const payload = result => JSON.parse(result.content[0].text);
@@ -180,10 +181,67 @@ test('FAC_run preempts a running member with urgent high priority and never crea
   assert.equal(f.record('worker1').task.dispatches.at(-1).priority, 'high');
 });
 
+test('members stay by default and once: makes FAC_new_A and FAC_run one-shot', async t => {
+  const f = await setup(t);
+  const kept = await call(f.owner, 'FAC_new_A', { name: 'worker1', message: 'keep me' });
+  assert.equal(kept.name, 'worker1');
+  assert.equal(f.record('worker1').lifetime, 'persistent');
+
+  const oneShot = await call(f.owner, 'FAC_new_A', { name: 'once:worker2', message: 'one round only' });
+  assert.equal(oneShot.name, 'worker2', JSON.stringify(oneShot));
+  assert.equal(f.record('worker2').lifetime, 'once');
+  assert.equal(f.record('once:worker2'), undefined);
+
+  const last = await call(f.owner, 'FAC_run', { name: 'once:worker1', message: 'last round' });
+  assert.equal(last.name, 'worker1', JSON.stringify(last));
+  assert.equal(f.record('worker1').lifetime, 'once');
+  assert.match(f.backend.events.deliver.at(-1).message, /last round/);
+
+  const missing = await call(f.owner, 'FAC_run', { name: 'once:ghost', message: 'hello' });
+  assert.equal(missing.error.code, 'agent-not-found');
+});
+
+test('members listed when the default changed become persistent unless they are closing', async t => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'fa-v3-keep-')));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const file = path.join(dir, 'roster.sqlite');
+  const base = { ownerId: 'owner-keep', target: 'codex-cli', workspace: dir, createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z', history: [] };
+  const seed = new RosterStore(file);
+  seed.saveOwner({ ownerId: 'owner-keep', source: 'antigravity', conversationId: 'keep-conv', workspace: dir });
+  seed.insert({ ...base, agentId: 'agent-once', name: 'old-once', sessionId: 's1', lifetime: 'once', state: 'delivery_pending',
+    task: { taskId: 't1', state: 'completed', autoCleanupPending: true, reports: [] } });
+  seed.insert({ ...base, agentId: 'agent-legacy', name: 'old-legacy', sessionId: 's2', state: 'idle' });
+  seed.insert({ ...base, agentId: 'agent-closing', name: 'old-closing', sessionId: 's3', lifetime: 'once', state: 'cleaning', closed: true });
+  seed.db.exec("DELETE FROM schema_meta WHERE key='members-persistent-default'");
+  seed.close();
+
+  const reopened = new RosterStore(file);
+  try {
+    assert.equal(reopened.get('agent-once').lifetime, 'persistent');
+    assert.equal(reopened.get('agent-once').task.autoCleanupPending, undefined);
+    assert.equal(reopened.get('agent-legacy').lifetime, 'persistent');
+    assert.equal(reopened.get('agent-closing').lifetime, 'once');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('rule-based member cleanup is off unless the configuration turns it on', async t => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'fa-v3-gc-')));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const file = path.join(dir, 'config.json');
+  await writeFile(file, '{}');
+  assert.equal((await loadConfig(file)).agentAutoCleanup, false);
+  await writeFile(file, JSON.stringify({ agentAutoCleanup: true }));
+  assert.equal((await loadConfig(file)).agentAutoCleanup, true);
+});
+
 test('FAC_run resumes stopped, failed, and completed once members on the same session', async t => {
   const f = await setup(t);
-  const first = await call(f.owner, 'FAC_new_A', { name: 'worker1', message: 'step one' });
+  const first = await call(f.owner, 'FAC_new_A', { name: 'once:worker1', message: 'step one' });
   assert.ok(first.taskKey);
+  assert.equal(first.name, 'worker1');
   const original = f.record('worker1');
   assert.equal(original.lifetime, 'once');
   await f.service.poll(original.agentId);

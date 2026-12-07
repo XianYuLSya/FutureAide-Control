@@ -284,7 +284,7 @@ test('2. explicit names support worktrees, concurrent batch dispatch, wake comma
   const feRun = await service.run({ name: 'sample-a1', target: 'claude-cli', message: '搭建登录表单' }, caller);
   assert.equal(feRun.name, 'sample-a1');
   assert.equal(feRun.target, 'claude-cli');
-  assert.equal(feRun.lifetime, 'once');
+  assert.equal(feRun.lifetime, 'persistent');
   assert.equal(feRun.actualModel, 'claude-opus-5-5');
   assert.equal(feRun.selectedEffort, 'max');
   assert.equal(feRun.wakeCmd, `fac-wait --conv "conv-v21-main" --keys "${feRun.taskKey}"`);
@@ -409,10 +409,11 @@ test('3. install-plugin generates zero-warning fac-wait.cmd & futureaide.cmd, an
   const caller = agyExtra(convId, workspace);
   const batch = await service.run({
     tasks: [
-      { name: 'sample-b1', message: '模块1' },
-      { name: 'sample-b2', message: '模块2' },
+      { name: 'once:sample-b1', message: '模块1' },
+      { name: 'once:sample-b2', message: '模块2' },
     ],
   }, caller);
+  assert.deepEqual(batch.items.map(it => it.name), ['sample-b1', 'sample-b2']);
   const [a1, a2] = batch.items.map(it => service.store.list().find(r => r.name === it.name));
   assert.deepEqual([a1.lifetime, a2.lifetime], ['once', 'once']);
   await service.poll(a1.agentId);

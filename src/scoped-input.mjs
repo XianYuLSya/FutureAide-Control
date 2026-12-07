@@ -29,6 +29,14 @@ const initialMessage = Symbol('run initial message');
 // Only the service sets a member's team folder: removing the member deletes it.
 const teamFolderBinding = Symbol('run team folder');
 
+// Members stay until FAC_end deletes them. "once:" in front of a name makes the member
+// one-shot: it is reclaimed when the round it is given ends.
+const ONCE_PREFIX = /^once[:：]\s*/i;
+export function splitOnceName(name) {
+  const match = typeof name === 'string' ? ONCE_PREFIX.exec(name) : null;
+  return match ? { name: name.slice(match[0].length), once: true } : { name, once: false };
+}
+
 export function createScopedInput({
   store, backendFor, roundMovedOn, dispatchRefused, expireInput, saveDispatch, rootTurnFor,
   activeTurnSelection, sendDispatch, pendingIn, negotiateTree, checkHost, observe, ensureWorker,
@@ -377,7 +385,7 @@ export function createScopedInput({
     return resolved;
   }
 
-  function checkRunBinding(existing, { target, baseSha, lifetime, workspaceMode }) {
+  function checkRunBinding(existing, { target, baseSha, workspaceMode }) {
     const wanted = target !== undefined ? normalizeTarget(target) : undefined;
     if (wanted !== undefined && wanted !== targetOf(existing)) {
       throw Object.assign(new Error(`The name “${existing.name}” is already bound to ${hostLabel(existing)}; it cannot run on ${TARGET_LABELS[wanted]}. Omit target to continue this name, or use another name.`), { code: 'target-conflict' });
@@ -387,9 +395,6 @@ export function createScopedInput({
     }
     if (workspaceMode !== undefined && workspaceMode !== (existing.workspaceMode ?? 'inherit')) {
       throw worktreeError('worktree-binding-changed', 'An existing name cannot change its workspace mode.');
-    }
-    if (lifetime !== undefined && lifetime !== existing.lifetime) {
-      throw Object.assign(new Error(`The name “${existing.name}” is already a ${existing.lifetime} subagent; omit lifetime, pass ${existing.lifetime}, or use another name.`), { code: 'lifetime-conflict' });
     }
   }
 
@@ -424,7 +429,7 @@ export function createScopedInput({
       ...(isolation ? { checkout: isolation.checkout, base: isolation.base, subdir: isolation.subdir } : {}) };
   }
 
-  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, presetPrompt, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding,
+  async function entryCreate({ name, priority, lifetime = 'persistent', target, model, effort, presetPrompt, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding,
     [teamFolderBinding]: folderBinding } = {}, extra) {
     const restoration = extra?.[TEAM_RESTORE_CREATION];
     const boardRoute = restoration?.boardRoute;
@@ -1058,8 +1063,29 @@ export function createScopedInput({
     throw worktreeError('name-in-use', MEMBER_NAME_IN_USE_MESSAGE);
   }
 
+  // A one-shot member is reclaimed when its current round ends; "once:" on an existing
+  // member makes the round it is given now its last one.
+  async function setLifetime(record, lifetime) {
+    if (record.lifetime === lifetime) return record;
+    return store.locked(record.agentId, async () => {
+      const fresh = store.get(record.agentId);
+      if (!fresh) return record;
+      if (fresh.lifetime !== lifetime) {
+        fresh.lifetime = lifetime;
+        store.save(fresh);
+      }
+      return fresh;
+    });
+  }
+
   async function run({ tasks, name, message, lifetime, target, model, effort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface, fresh = false } = {}) {
     store.assertIntakeOpen();
+    const oneShot = splitOnceName(name);
+    name = oneShot.name;
+    const wantedLifetime = oneShot.once ? 'once' : lifetime;
+    if (wantedLifetime !== undefined && !['once', 'persistent'].includes(wantedLifetime)) {
+      throw worktreeError('invalid-arguments', 'lifetime must be once or persistent.');
+    }
     const modern = surface === CURRENT_SURFACE || extra?.contract === '2.6';
     const caller = effectiveTrustedCaller(extra);
     const verified = verifyRunCaller(caller);
@@ -1076,7 +1102,7 @@ export function createScopedInput({
       throw worktreeError('surface-upgrade-required', 'workdir requires a v2.5.2 loopback service.');
     }
     if (verified) authorizeManagedTool(store, verified, 'FAC_new_A', {
-      tasks, name, message, lifetime, target, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy,
+      tasks, name, message, lifetime: wantedLifetime, target, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy,
     }, extra);
     if (tasks !== undefined) {
       if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > 20 || name !== undefined || message !== undefined) {
@@ -1095,16 +1121,14 @@ export function createScopedInput({
         validatePriority(explicit.priority);
         normalizeRequestedMode(explicit.mode, surface);
         textMessage(explicit.message);
-        const assignedName = assertMemberPath(item.name);
+        const itemShot = splitOnceName(item.name);
+        const assignedName = assertMemberPath(itemShot.name);
         let existing;
         try { existing = named(owner, assignedName, extra, { extended: modern }); }
         catch (error) { if (error.code !== 'agent-not-found' || assignedName.includes('/')) throw error; }
         const spec = existing ? explicit : newMemberRunSpec(assignedName, explicit);
         if (spec.workspaceMode !== undefined && !['inherit', 'worktree'].includes(spec.workspaceMode)) {
           throw worktreeError('invalid-workspace-mode', 'workspaceMode must be "inherit" or "worktree".');
-        }
-        if (spec.lifetime !== undefined && !['once', 'persistent'].includes(spec.lifetime)) {
-          throw worktreeError('invalid-arguments', 'lifetime must be once or persistent.');
         }
         if (spec.proxy != null && spec.proxy !== '') {
           normalizeProxySpec(spec.proxy);
@@ -1125,7 +1149,7 @@ export function createScopedInput({
             return { name: assignedName, error: safeError(error) };
           }
         }
-        return { ...explicit, name: assignedName };
+        return { ...explicit, name: itemShot.once ? `once:${assignedName}` : assignedName };
       }));
       const items = await Promise.all(prepared.map(async spec => {
         if (spec.error) return spec;
@@ -1157,12 +1181,10 @@ export function createScopedInput({
       try { existing = named(owner, trimmedName, extra, { extended: modern }); }
       catch (error) { if (error.code !== "agent-not-found" || trimmedName.includes("/")) throw error; }
     }
-    const explicit = { lifetime, target, model, effort,
+    const explicit = { target, model, effort,
       workspaceMode: workspaceMode ?? workspace_mode ?? (worktree === true ? 'worktree' : worktree === false ? 'inherit' : undefined) };
     const spec = existing ? explicit : newMemberRunSpec(trimmedName, explicit);
     const wanted = normalizeTarget(spec.target);
-    const createdLifetime = spec.lifetime ?? 'once';
-    if (!['once', 'persistent'].includes(createdLifetime)) throw new Error('lifetime must be once or persistent.');
     const effectiveWorkspaceMode = spec.workspaceMode;
     if (baseSha !== undefined && (effectiveWorkspaceMode !== "worktree" || !fullSha(baseSha))) {
       throw worktreeError("invalid-base-sha", "baseSha requires a worktree and a full hexadecimal commit SHA.");
@@ -1190,9 +1212,10 @@ export function createScopedInput({
           { code: 'name-closing' });
       }
       const boundTarget = targetOf(existing);
-      checkRunBinding(existing, { target, baseSha, lifetime,
+      checkRunBinding(existing, { target, baseSha,
         workspaceMode: modern ? effectiveWorkspaceMode : undefined });
       await preflightRunWorkspace(owner, parent, { workdir, workspaceMode: effectiveWorkspaceMode, baseSha }, existing);
+      if (wantedLifetime !== undefined) existing = await setLifetime(existing, wantedLifetime);
       const result = await callSend({ name: trimmedName, message, model, effort,
         mode: requestedMode, priority: forcedPriority, defaultPriority,
         surface: modern ? CURRENT_SURFACE : surface, requestId }, extra);
@@ -1207,6 +1230,7 @@ export function createScopedInput({
         reused: true,
       };
     }
+    const createdLifetime = wantedLifetime ?? spec.lifetime ?? 'persistent';
     const created = await createNamed(owner, trimmedName, extra, binding => callCreate({
       ...spec,
       name: binding.name,
@@ -1279,7 +1303,8 @@ export function createScopedInput({
     store.assertIntakeOpen();
     textMessage(message);
     const owner = await queryContext(extra);
-    const trimmedName = assertMemberPath(name);
+    const oneShot = splitOnceName(name);
+    const trimmedName = assertMemberPath(oneShot.name);
     const caller = effectiveTrustedCaller(extra);
     const verified = verifyRunCaller(caller);
     if (verified) authorizeManagedTool(store, verified, 'FAC_run', { name: trimmedName, message }, extra);
@@ -1296,6 +1321,7 @@ export function createScopedInput({
         { code: 'name-closing' });
     }
     if (existing.worktreeMerge) throw worktreeError('worktree-busy', 'Finish the worktree merge before assigning another turn.');
+    if (oneShot.once) existing = await setLifetime(existing, 'once');
     const result = await callSend({
       name: trimmedName,
       message,

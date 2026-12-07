@@ -174,7 +174,7 @@ export function createScopedTeam({
   }
 
   function requiresMergeClosure(record, originalKey) {
-    const closeRequired = record.lifetime === 'once' && config.agentAutoCleanup !== false;
+    const closeRequired = record.lifetime === 'once';
     if (closeRequired && (!originalKey || store.childrenOf(record.agentId).length
         || !path.isAbsolute(record.callerWorkspace ?? record.rootWorkspace ?? ''))) {
       throw worktreeError('worktree-record-close-failed', 'The original task, caller directory or child closure is unproven.');
@@ -412,7 +412,7 @@ export function createScopedTeam({
           } else {
             if (phase) await confirmDiscardableMerge(record, root);
             await journal({ ...(phase ?? { key: uid('merge'), path: identity.worktreePath, files: [],
-              before: await workspaceEvidence(root, []), closeRequired: record.lifetime === 'once' && config.agentAutoCleanup !== false }),
+              before: await workspaceEvidence(root, []), closeRequired: record.lifetime === 'once' }),
               stage: 'discarded', discarded: true });
           }
         }

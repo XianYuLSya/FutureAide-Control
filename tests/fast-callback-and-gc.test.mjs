@@ -627,29 +627,29 @@ test('3. headless CLI parent-child chain, three-scope list (team/agent/all), boa
   assert.match(boardRead.messages[0].text, /@白桦1/);
 });
 
-test('4. default agentAutoCleanup=true (respecting explicit false), auto GC, CLI wait wakeup, and fail-closed CLI proxy management', async t => {
+test('4. default agentAutoCleanup=false (respecting explicit true), auto GC, CLI wait wakeup, and fail-closed CLI proxy management', async t => {
   const dir = await withTempDir(t, 'gc-proxy-cli-');
   const workspace = path.join(dir, 'ws');
   await mkdir(workspace, { recursive: true });
 
-  // 4a. Config default is true, while explicit false is strictly respected.
+  // 4a. Config default is false, while explicit true is strictly respected.
   const defaultCfgFile = path.join(dir, 'default-config.json');
   await writeFile(defaultCfgFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh') }), 'utf8');
   const loadedDefault = await loadConfig(defaultCfgFile);
-  assert.equal(loadedDefault.agentAutoCleanup, true);
+  assert.equal(loadedDefault.agentAutoCleanup, false);
 
-  const disabledCfgFile = path.join(dir, 'disabled-config.json');
-  await writeFile(disabledCfgFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), agentAutoCleanup: false }), 'utf8');
-  const loadedDisabled = await loadConfig(disabledCfgFile);
-  assert.equal(loadedDisabled.agentAutoCleanup, false);
+  const enabledCfgFile = path.join(dir, 'enabled-config.json');
+  await writeFile(enabledCfgFile, JSON.stringify({ target: 'dsh', dataRoot: path.join(dir, 'dsh'), agentAutoCleanup: true }), 'utf8');
+  const loadedEnabled = await loadConfig(enabledCfgFile);
+  assert.equal(loadedEnabled.agentAutoCleanup, true);
 
-  // 4b. CleanupService runs in zero-approval auto mode when cleanup-binding.json is absent.
-  const autoCleanupSvc = createCleanupService(loadedDefault, {
+  // 4b. With cleanup turned on, CleanupService runs in zero-approval auto mode when cleanup-binding.json is absent.
+  const autoCleanupSvc = createCleanupService(loadedEnabled, {
     roster: {
       inventory: async () => ({
         complete: true,
         items: [{
-          id: 'stale-1', kind: 'agent-tree', root: loadedDefault.stateDirectory,
+          id: 'stale-1', kind: 'agent-tree', root: loadedEnabled.stateDirectory,
           name: 'zombie', target: 'codex-cli', running: false, eligible: true,
           activityVersion: 'v1', reason: 'expired-once', bytes: 128,
         }],

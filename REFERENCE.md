@@ -12,7 +12,7 @@
 
 - `FAC_new_A({ name, message, target?, model?, effort? })` 新建成员并发首个任务。`target` 取 `codex-cli`/`claude-cli`/`agy-cli`，`model` 为模型名，`effort` 为推理强度（如 `low`/`medium`/`high`/`xhigh`）；传了的覆盖预设，没传的按预设补，都没有走默认。名字在本对话团队树里已被占用、或团队里已有同名目录时自动编号：`worker` 依次取 `worker2`、`worker3`，`worker1` 取 `worker2`。回执 `name` 为实际名字，另带 `result`（`<name> 创建成功`）、`taskKey` 与 `wakeCmd`；并发新建同名成员各得一个编号。
 - `FAC_run({ name, message })` 默认插队（`urgent`）直接发给已有成员：运行中抢占当前轮次优先投递（后端无法确认当前轮次能否安全停止时，可以拒绝请求），空闲/已停/失败成员立即高优续发；成员不存在报 `agent-not-found`，不自动创建。
-- 后端、模型、推理强度、隔离工作树与附带提示词在配置 `presets` 预设；前三项也可在 `FAC_new_A` 直接传。新成员默认 `once`。受管 CLI 底层仍支持 `queue`（将新任务排在当前输入之后）与 `steer`。
+- 后端、模型、推理强度、隔离工作树与附带提示词在配置 `presets` 预设；前三项也可在 `FAC_new_A` 直接传。成员默认常驻（`persistent`），做完保留，可继续用 `FAC_run` 派活；`name` 前加 `once:`（如 `once:worker1`）为一次性：`FAC_new_A` 新建一次性成员，`FAC_run` 把已有成员改为一次性，这一轮做完即回收。预设的 `lifetime` 也可设 `once`。受管 CLI 底层仍支持 `queue`（将新任务排在当前输入之后）与 `steer`。
 - `FAC_answer({ name, message, question_id? })` 答复提问，省略 `question_id` 答最早一条。
 - 派发成功返回 `name`、`taskKey` 与 `wakeCmd`。每个受管 CLI 都须绑定代理端口/URL，支持显式选择 `direct`。
 - 本机代理可按端口在配置 `proxyLaunch` 登记启动命令，如 `"proxyLaunch": { "7890": { "command": "proxy/mihomo.exe", "args": ["-d", "proxy"] } }`（相对路径按配置文件目录解析，`cwd` 默认命令所在目录）。绑定 `127.0.0.1`/`localhost` 的端口没有监听时，FAC 在首次查路由时隐藏拉起它，独立于 FAC 进程，所有派发等它就绪（`startupTimeoutMs`，默认 15000）；端口被别的程序占着则不拉。

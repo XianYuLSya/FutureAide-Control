@@ -39,7 +39,7 @@ export const isBatchDelete = (name, args) => name === 'FAC_team' && args?.action
 export const readOnlyCall = (name, args = {}) => name === 'FAC_team' && TEAM_READ_ACTIONS.includes(resolveTeamAction(args));
 
 export const SERVER_INSTRUCTIONS = `调度子代理。工具前缀 FAC_，直接调用无需读 schema。建团队用 FAC_new_T({ root })，root 为项目根目录绝对路径，只有最上层主控能建，之后本对话及全部下级新建的子代理都归这个团队。
-派发：FAC_new_A({ name, message }) 新建，name 用预设名加可选数字编号（如 worker1）套用预设，可另传 target/model/effort 直接指定执行端、模型、推理强度，同名自动编号，后续用回执里的 name；FAC_run({ name, message }) 续派已有成员，忙时插队打断当前轮。
+派发：FAC_new_A({ name, message }) 新建，name 用预设名加可选数字编号（如 worker1）套用预设，可另传 target/model/effort 直接指定执行端、模型、推理强度，同名自动编号，后续用回执里的 name；FAC_run({ name, message }) 续派已有成员，忙时插队打断当前轮。成员默认常驻，name 前加 once:（如 once:worker1）则这一轮做完即回收。
 等待：派发后关超时，后台跑一次回执里的 wakeCmd。
 查管：FAC_team 默认列成员，传 action 做 inspect/stop/delete/merge/reparent；答问用 FAC_answer。
 子代理：遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。`;
@@ -81,7 +81,7 @@ export const publicNewTeamSchema = z.strictObject({
 });
 
 export const publicNewAgentSchema = z.strictObject({
-  name: memberPath.describe('新成员名（预设名加可选数字编号，如 worker1），同名自动编号，1-160字。'),
+  name: memberPath.describe('新成员名（预设名加可选数字编号，如 worker1），同名自动编号；前加 once: 则做完这一轮即回收，1-160字。'),
   message: text().describe('非空任务内容，1-100000字。'),
   target: z.enum(CLI_TARGETS).optional().describe('执行端 codex-cli/claude-cli/agy-cli，省略按预设。'),
   model: z.string().min(1).max(200).refine(value => value.trim().length > 0, 'Provide a nonempty model.').optional()
@@ -91,7 +91,7 @@ export const publicNewAgentSchema = z.strictObject({
 });
 
 export const publicRunSchema = z.strictObject({
-  name: memberPath.describe('已有成员名/路径，1-160字。'),
+  name: memberPath.describe('已有成员名/路径；前加 once: 则这一轮做完即回收，1-160字。'),
   message: text().describe('非空任务内容，1-100000字。'),
 });
 

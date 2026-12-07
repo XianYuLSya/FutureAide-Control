@@ -684,6 +684,7 @@ export class RosterStore {
       WHERE state='pending' OR coalesce(json_extract(delivery,'$.state'),'pending') NOT IN ('delivered','blocked')`);
     this.migrateHistory();
     this.trimStoredObservationMessages();
+    this.keepMembersByDefault();
     ensureLegacyIndexes(this.db);
     this.#ensureReportBodiesExpiryIndex();
     this.#ensureSupplementsByAgentIndex();
@@ -718,6 +719,21 @@ export class RosterStore {
     } finally {
       this.db.exec('PRAGMA busy_timeout=5000');
     }
+  }
+
+  // Members used to be one-shot unless created persistent. Members listed when the
+  // default changed keep running as persistent; closing ones finish their cleanup.
+  keepMembersByDefault() {
+    if (this.db.prepare("SELECT 1 FROM schema_meta WHERE key='members-persistent-default'").get()) return;
+    this.db.exec(`BEGIN IMMEDIATE;
+      UPDATE agents SET body=json_remove(json_set(body,'$.lifetime','persistent'),
+          '$.task.autoCleanupPending','$.task.autoCleanupHeld')
+      WHERE NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='members-persistent-default')
+        AND coalesce(json_extract(body,'$.lifetime'),'') <> 'persistent'
+        AND coalesce(json_extract(body,'$.closed'),0) = 0
+        AND coalesce(json_extract(body,'$.state'),'') NOT IN ('cleaning','cleanup_failed');
+      INSERT OR IGNORE INTO schema_meta(key,value) VALUES('members-persistent-default','1');
+      COMMIT;`);
   }
 
   trimStoredObservationMessages() {

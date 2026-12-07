@@ -29,7 +29,8 @@ const transportFields = ['reportPort'];
 // transport fields: creating a profile copies only the connection, and a profile that
 // says nothing inherits the base configuration.
 const cleanupDefaults = {
-  agentAutoCleanup: true,
+  // Members are kept until someone deletes them; rule-based cleanup is opt-in.
+  agentAutoCleanup: false,
   codexAutoCleanup: true,
   onceTerminalRetentionMs: 86400000,
   agentIdleRetentionMs: 43200000,

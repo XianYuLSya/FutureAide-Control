@@ -17,11 +17,12 @@ test('the default skill is self-contained and gives only common dispatch and cal
     assert.match(guidance, new RegExp('\\b' + tool + '\\b'));
   }
   assert.match(skill, /description:\s*调度子代理。/);
-  assert.match(skill, /FAC_run\(\{ name, message/);
+  assert.match(skill, /FAC_run\(\{ name, message \}\)/);
   assert.match(skill, /同 `name` 续用，并行换 `name`/);
-  assert.match(skill, /先 `inspect\(view="changes"\)` 审查隔离改动再 `merge`/);
+  assert.match(guidance, /先 `inspect\(view="changes"\)` 审查隔离改动.*合并/);
   assert.match(skill, /FAC_report\(\{ message, final: true \}\)/);
   assert.match(skill, /多批在途时合并成一条覆盖全部的等待命令/);
+  assert.doesNotMatch(skill, /\b(?:target|model|effort|worktree|workdir|baseSha)\b/);
   assert.match(guidance, /每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`/);
   assert.doesNotMatch(skill, /\b(?:role|DSH|role_tier|timeout_minutes)\b|codex_thread_id/i);
 });

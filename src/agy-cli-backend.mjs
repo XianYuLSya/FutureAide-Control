@@ -462,6 +462,7 @@ function createHeadlessStreamBackend(record, deps, profile) {
           directory: dir,
           workspace: current.workspace,
           name: current.name,
+          ...(current.presetPrompt ? { presetPrompt: current.presetPrompt } : {}),
           conversationId: compactSwitchFrom ? undefined : value[sessionKey],
           resume: !compactSwitchFrom && Boolean(value[sessionKey]),
           message,

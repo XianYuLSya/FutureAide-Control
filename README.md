@@ -11,10 +11,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ```js
-FAC_run({ name: "parser", message: "Fix the parser and run its tests.", worktree: true })
+FAC_run({ name: "parser1", message: "Fix the parser and run its tests." })
 ```
 
-Give each helper a name and reuse it to continue work. For parallel helpers, assign distinct names such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member.
+Give each helper a name and reuse it to continue work. Configure reusable presets (`name`, optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`) in `config.json` and dispatch parallel helpers by adding a numeric suffix such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member.
 
 Run the receipt’s `wakeCmd` in the background to collect final reports, questions, and failures. The installer writes `.cmd` and extensionless launchers for `fac` and `fac-wait` under `~/.local/bin` for Windows shells and Git Bash. Add that directory to your shell’s PATH. Existing scripts can keep using `futureaide` and `futureaide-wait` with the same arguments, output, and exit codes.
 

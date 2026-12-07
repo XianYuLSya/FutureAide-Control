@@ -226,7 +226,7 @@ export async function runCodexTurn({
       threadId = null;
       state.threadId = null;
       turn.prompt = codexCallbackPrompt({ serverName: turn.reportConfig?.serverName, name: turn.name,
-        message: turn.rawMessage, isResume: false });
+        message: turn.rawMessage, isResume: false, prompt: turn.presetPrompt });
       await writeFile(promptFile, turn.prompt, 'utf8');
     }
     args = buildCodexCliArgs({ ...turn, turnDir: directory, codexHome: childEnv.CODEX_HOME });

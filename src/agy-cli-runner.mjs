@@ -526,13 +526,15 @@ export async function probeAgyCli({
 // Prompt & argv construction
 // ---------------------------------------------------------------------------
 
-export function agyCallbackPrompt({ name, message, isResume = false } = {}) {
+export function agyCallbackPrompt({ name, message, isResume = false, prompt } = {}) {
   if (isResume) return String(message ?? '');
-  const header = [
+  const lines = [
     `受管子代理${name ? `（${name}）` : ''}。普通回复上级收不到。`,
     '遇阻停步调 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。',
-  ].join('\n');
-  return `${header}\n\n${String(message ?? '')}`;
+  ];
+  if (typeof prompt === 'string' && prompt.trim()) lines.push('', prompt.trim());
+  lines.push('', String(message ?? ''));
+  return lines.join('\n');
 }
 
 export function hasAgyModelTierSuffix(model) {
@@ -939,6 +941,7 @@ async function startAgyTurnWithSlot({
   directory,
   workspace,
   name,
+  presetPrompt,
   conversationId,
   resume = false,
   message,
@@ -978,6 +981,7 @@ async function startAgyTurnWithSlot({
     name,
     message,
     isResume: Boolean(resume && conversationId),
+    prompt: presetPrompt,
   });
   const fingerprint = createHash('sha256').update(JSON.stringify({
     workspace, fullPrompt, model: model ?? null, effort: effort ?? null,

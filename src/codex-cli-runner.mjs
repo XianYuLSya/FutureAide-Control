@@ -2066,15 +2066,16 @@ const isFutureaideRegistration = (scripts, reportScript) => scripts.some(script 
   || /(?:^|[\\/])futureaide-control(?:[\\/][^\\/]+)?[\\/]src[\\/](?:mcp-server|cli-callback-bridge)\.mjs$/i.test(script));
 
 /** Build concise callback instructions prepended to the first managed turn. */
-export function codexCallbackPrompt({ serverName = DEFAULT_CODEX_CALLBACK_SERVER, name, message, isResume = false } = {}) {
+export function codexCallbackPrompt({ serverName = DEFAULT_CODEX_CALLBACK_SERVER, name, message, isResume = false, prompt } = {}) {
   if (isResume) return String(message ?? '');
   const server = String(serverName || DEFAULT_CODEX_CALLBACK_SERVER);
-  return [
+  const lines = [
     name ? '受管子代理（' + name + '）。普通回复上级收不到。' : '受管子代理。普通回复上级收不到。',
     '遇阻停步调 ' + server + ' 的 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。',
-    '',
-    String(message ?? ''),
-  ].join('\n');
+  ];
+  if (typeof prompt === 'string' && prompt.trim()) lines.push('', prompt.trim());
+  lines.push('', String(message ?? ''));
+  return lines.join('\n');
 }
 
 /**
@@ -2731,6 +2732,7 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       turnDir: directory, serviceTier: turn.serviceTier ?? false });
     const prompt = codexCallbackPrompt({
       serverName: reportConfig?.serverName, name: turn.name, message: turn.rawMessage, isResume: resume,
+      prompt: turn.presetPrompt,
     });
     const attemptStarted = Date.now();
     const isRetry = anyLaunched;
@@ -2839,6 +2841,7 @@ async function startCodexTurnWithSlot({
   directory,
   workspace,
   name,
+  presetPrompt,
   resumeThreadId,
   threadId = resumeThreadId,
   resume = Boolean(resumeThreadId),
@@ -2876,6 +2879,7 @@ async function startCodexTurnWithSlot({
     serverName: reportConfig?.serverName ?? DEFAULT_CODEX_CALLBACK_SERVER,
     name,
     message,
+    prompt: presetPrompt,
   };
   const requestedPrompt = codexCallbackPrompt({ ...promptInput, isResume: resume });
   const resolvedCallerEnv = callerEnv ?? reportConfig?.callerEnv ?? null;
@@ -2950,6 +2954,7 @@ async function startCodexTurnWithSlot({
     sessionId: sessionId ?? null,
     workspace,
     name, compactSwitch,
+    ...(typeof presetPrompt === 'string' && presetPrompt.trim() ? { presetPrompt: presetPrompt.trim() } : {}),
     ...(pool ? { codexHomePool: pool } : { preparedCodexHome: codexHome }),
     ...(pool && Object.hasOwn(inputRoute ?? {}, PROBED_CODEX_ACTIVE_HOME)
       ? { probedActiveHome: inputRoute[PROBED_CODEX_ACTIVE_HOME] } : {}),

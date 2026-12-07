@@ -16,6 +16,7 @@ import { TEAM_RESTORE_CREATION, callingThread } from './calling-context.mjs';
 import { authorizeManagedTool, MEMBER_NAME_IN_USE_MESSAGE, mergeRunTaskDefaults,
   resolveRunDirectory, verifyManagedCaller } from './managed-cli-policy.mjs';
 import { DEFAULT_TARGET, hostLabel, isTargetDisabled, TARGET_LABELS } from './agent-backend.mjs';
+import { matchPreset } from './config.mjs';
 import { inputWakeCursor } from './scoped-wait.mjs';
 import { CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId, priorities } from './tool-contract.mjs';
 
@@ -348,17 +349,16 @@ export function createScopedInput({
   }
 
   function newMemberRunSpec(assignedName, spec) {
-    const leaf = assignedName.split('/').pop();
     const presets = config.presets ?? {};
     const prefixes = Object.keys(presets);
-    let match;
-    for (const prefix of prefixes) {
-      if (leaf.startsWith(prefix) && (match === undefined || prefix.length > match.length)) match = prefix;
-    }
-    const preset = match === undefined ? {} : presets[match];
+    const matched = matchPreset(assignedName, presets);
+    const preset = matched?.preset ?? {};
     const resolved = { ...spec };
     for (const field of ['target', 'model', 'effort', 'lifetime']) {
       if (resolved[field] === undefined) resolved[field] = preset[field];
+    }
+    if (resolved.presetPrompt === undefined && typeof preset.prompt === 'string' && preset.prompt.trim()) {
+      resolved.presetPrompt = preset.prompt.trim();
     }
     if (resolved.workspaceMode === undefined && preset.worktree !== undefined) {
       resolved.workspaceMode = preset.worktree ? 'worktree' : 'inherit';
@@ -417,7 +417,7 @@ export function createScopedInput({
       ...(isolation ? { checkout: isolation.checkout, base: isolation.base, subdir: isolation.subdir } : {}) };
   }
 
-  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding } = {}, extra) {
+  async function entryCreate({ name, priority, lifetime = 'once', target, model, effort, presetPrompt, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, _revivedSessionId, _revivedFrom, _revivedSettings, [initialMessage]: dispatchMessage, [preflightBinding]: preparedBinding } = {}, extra) {
     const restoration = extra?.[TEAM_RESTORE_CREATION];
     const boardRoute = restoration?.boardRoute;
     if (!boardRoute) store.assertIntakeOpen();
@@ -496,6 +496,10 @@ export function createScopedInput({
       return withWorktreeLock(isolated.repoRoot, () => removeVerifiedWorktree({ ...isolated, rootWorkspace: isolated.repoRoot }));
     };
 
+    const effectivePresetPrompt = typeof presetPrompt === 'string' && presetPrompt.trim()
+      ? presetPrompt.trim()
+      : (typeof _revivedSettings?.presetPrompt === 'string' && _revivedSettings.presetPrompt.trim()
+        ? _revivedSettings.presetPrompt.trim() : undefined);
     const record = {
       ...(priority === undefined ? {} : { priority }),
       agentId,
@@ -505,6 +509,7 @@ export function createScopedInput({
       lifetime,
       target: backendTarget,
       workspace: isolated?.workspace ?? selectedWorkspace,
+      ...(effectivePresetPrompt ? { presetPrompt: effectivePresetPrompt } : {}),
       ...(isolated ? { ...isolated, workspaceMode: "worktree", rootWorkspace: isolated.repoRoot } : {}),
       ...(workdirBinding ? { workdirBinding } : {}),
       ...(!isolated && inheritedAnchor ? { workspaceAnchor: inheritedAnchor } : {}),

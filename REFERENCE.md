@@ -4,26 +4,27 @@
 
 ## 派发与答复
 
-- `FAC_run({ name, message })` 启动成员或续派给已有成员；批量用 `tasks`（1–20 项，每项必填 `name` 和非空 `message`）。同 `name` 保留绑定，并行换 `name`。
-- 用 `worktree: true` 隔离改动。`workdir` 须在调用方授权工作区内；同时设 `worktree: true` 时可选 `baseSha`（40/64 位完整 SHA）。已有工作树成员不可换 `workdir`。
-- 新成员默认 `once`。成员忙碌时，受管 CLI 支持 `mode`：`queue` 将新任务排在当前输入之后，`urgent` 优先投递，也可用 `steer`（后端无法确认当前轮次能否安全停止时，可以拒绝请求）。
+- `FAC_run({ name, message })` 启动成员或续派给已有成员；批量用 `tasks`（1–20 项，每项仅填 `name` 和非空 `message`）。同 `name` 保留绑定，并行换 `name`（如 `worker1`、`worker2`）。
+- 后端、模型、推理强度、隔离工作树与附带提示词统一在配置 `presets` 预设；新成员默认 `once`。成员忙碌时，受管 CLI 底层兼容 `mode`：`queue` 将新任务排在当前输入之后，`urgent` 优先投递，也可用 `steer`（后端无法确认当前轮次能否安全停止时，可以拒绝请求）。
 - `FAC_answer({ name, message, question_id? })` 答复提问，省略 `question_id` 答最早一条。
 - 派发成功返回 `name`、`taskKey` 与 `wakeCmd`（批量返回 `items` 与统一 `wakeCmd`）。CLI 用 `fac team run NAME --message TEXT`（`--help` 查选项）。每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`。
 
 ## 派发预设
 
-在基础 JSON 配置或命名配置档中设置 `presets`。每个键为区分大小写的非空成员名前缀（不含斜杠或控制字符）。配置档继承基础条目，同前缀整条覆盖，设为 `null` 可删继承条目。
+在基础 JSON 配置或命名配置档中设置 `presets`，支持对象映射或对象数组两种写法。每个预设名称区分大小写、非空（不含斜杠或控制字符）；配置档继承基础条目，同名称整条覆盖，对象写法中设为 `null` 可删继承条目。
 
 ```json
 {
   "presets": {
-    "check": { "target": "codex-cli" },
-    "check-deep": { "target": "claude-cli", "worktree": true }
+    "check": { "target": "codex-cli", "model": "gpt-6.2-sol", "effort": "high", "prompt": "只读核查并给出证据。" },
+    "dev": { "target": "claude-cli", "model": "claude-opus-5-5", "effort": "high" }
   }
 }
 ```
 
-每条至少填一项：`target`（`codex-cli`/`claude-cli`/`agy-cli`）、`model`/`effort`（非空串）、`lifetime`（`once`/`persistent`）或 `worktree`（布尔）。新成员匹配成员名最后一段的最长前缀；显式参数优先，单项优先于批量共享值，显式 `worktree: false` 或 `--no-worktree` 覆盖预设。请求与预设均未指定 `target` 时，默认 `codex-cli`（禁用则要求显式指定）。预设仅作用于新名称，续派可覆盖 `model`/`effort`。
+也可写成数组形式：`[{ "name": "check", "target": "codex-cli", "model": "gpt-6.2-sol", "effort": "high", "prompt": "..." }]`。
+
+常用字段均为可选：`target`（`codex-cli`/`claude-cli`/`agy-cli`）、`model`（非空串）、`effort`（非空串）、`prompt`（非空提示词，首轮或系统提示自动注入）；另兼容可选 `worktree`（布尔）与 `lifetime`（`once`/`persistent`）。派发新成员时按成员名最后一段匹配：精确同名优先，其次「预设名 + 数字编号」（如 `check1`、`check2`、`check-1`、`check_02`），再退回最长前缀匹配。未指定 `target` 时默认 `codex-cli`（禁用则要求显式指定）。预设仅作用于新名称。
 
 ## 可用模型
 
@@ -72,4 +73,4 @@ agy 的 `gemini-4-carbon` 支持 `low`/`medium`/`high`，`gemini-4-neon` 另支�
 
 ## 兼容性
 
-底层静默保留旧工具名调用（不出现在工具目录）：`fac_run`/`fac_wait`/`fac_answer`/`fac_list`/`fac_board`/`fac_team`/`fac_status`/`fac_inspect`、`ask_parent`/`report_parent`/`feedback`，以及 `futureaide_*` v2.5/v2.4 别名；兼容团队操作 `strays`/`sweep`/`proxy`/`feedback`、`detail: true`、旧字段 `timeout`/`timeout_minutes`（静默忽略）与旧选择器 `target`/`task_key`/`taskKey`/`submission_ref`。CLI 保留 `fac-wait`、`fac wait`、`fac board` 等命令（`fac --help` 查看）。
+底层静默保留旧工具名与旧参数调用（不出现在公开工具目录或精简 Schema 中）：`fac_run`/`fac_wait`/`fac_answer`/`fac_list`/`fac_board`/`fac_team`/`fac_status`/`fac_inspect`、`ask_parent`/`report_parent`/`feedback`，以及 `futureaide_*` v2.5/v2.4 别名；兼容 `target`/`model`/`effort`/`worktree`/`workdir`/`baseSha`/`lifetime`/`priority`/`mode` 显式传参、团队操作 `strays`/`sweep`/`proxy`/`feedback`、`detail: true`、旧字段 `timeout`/`timeout_minutes`（静默忽略）与旧选择器 `target`/`task_key`/`taskKey`/`submission_ref`。CLI 保留 `fac-wait`、`fac wait`、`fac board`、`fac team run` 等命令（`fac --help` 查看）。

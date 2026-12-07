@@ -71,10 +71,10 @@ export const RETIRED_TOOLS = Object.freeze(['register_peer', 'list_peers', 'inbo
   'wait_agent', 'connect', 'sessions', 'read', 'watch', 'send', 'cancel', 'models', 'create_session',
   'attach_session', 'select_model', 'capabilities', 'notify_codex', 'profiles', 'profile_create'].map(symbol));
 
-export const SERVER_INSTRUCTIONS = `调度子代理。全部工具前缀 FAC_，直接调用无需读 schema。
-派发：FAC_run({ name, message }) 或 { tasks }；同 name 续用，并行换 name。
+export const SERVER_INSTRUCTIONS = `调度子代理。工具前缀 FAC_，直接调用无需读 schema。
+派发：FAC_run({ name, message }) 或 { tasks }；name 用预设名或预设名+数字套用配置，同 name 续用。
 等待：派发后关超时，后台跑一次回执里的 wakeCmd（多批覆盖全在途）。
-查管：FAC_team 默认 list，传 action 切 status/inspect/stop/kick/merge/resume/reparent/adopt/priority；答问用 FAC_answer。
+查管：FAC_team 默认列成员，传 action 切状态/详情/控队；答问用 FAC_answer。
 子代理：遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。`;
 
 export const MANAGED_CALLBACK_INSTRUCTIONS = '子代理回传。遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。';
@@ -119,7 +119,7 @@ const legacyRunShape = {
 };
 export const legacyRunSchema = z.strictObject(legacyRunShape);
 const selector = memberPath.describe('成员名或路径，1-160字。');
-const dispatchName = selector.describe('成员名或路径，1-160字；单项必填。');
+const dispatchName = selector.describe('成员名（支持预设名或预设名+数字）；单项必填。');
 const dispatchMessage = text().describe('非空任务，1-100000字；单项必填。');
 const dispatchFields = {
   target: currentTarget.describe('后端：codex-cli/claude-cli/agy-cli，省用预设。'),
@@ -162,7 +162,7 @@ const managedDispatchFields = {
   ...dispatchFields, target: z.enum(CLI_TARGETS).optional().describe(dispatchFields.target.description),
 };
 const { mode: _mode, ...publicDispatchFields } = managedDispatchFields;
-const publicRunSchema = dispatchSchema(publicDispatchFields, dispatchName);
+const minimalPublicRunSchema = dispatchSchema({}, dispatchName);
 export const managedRunSchema = dispatchSchema(managedDispatchFields, dispatchName);
 const cachedDispatchFields = { client: currentTarget, role: cachedRole, role_tier, proxy: proxy.optional() };
 const cachedDispatchKeys = ['detail', ...Object.keys(cachedDispatchFields)];
@@ -544,7 +544,7 @@ const v25TeamBaseSchema = z.strictObject({
 });
 
 const publicSchemas = {
-  run: ['派子代理。', publicRunSchema],
+  run: ['派子代理。', minimalPublicRunSchema],
   wait: ['等子代理。', z.strictObject({
     name: waitName.describe('成员名或路径，或1-50个不重复数组。'),
     after: waitShape.after.describe('上次返回游标。'),
@@ -613,10 +613,9 @@ export const PARENT_TOOL_DEFINITIONS = Object.freeze([
   publicTool('FAC_ask', '问上级。', askParentSchema),
   publicTool('FAC_report', '报结果。', reportParentSchema),
 ]);
-const managedRunTool = currentTool('FAC_run', [publicSchemas.run[0], managedRunSchema]);
 export const MANAGED_TOOL_DEFINITIONS = Object.freeze([
   ...PARENT_TOOL_DEFINITIONS,
-  ...PUBLIC_TOOL_DEFINITIONS.map(tool => tool.name === managedRunTool.name ? managedRunTool : tool),
+  ...PUBLIC_TOOL_DEFINITIONS,
 ]);
 
 export function diagnosticTool(name, args) {

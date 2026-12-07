@@ -443,6 +443,7 @@ export function createCodexCliBackend(record, deps = {}) {
           directory: dir,
           workspace: current.workspace,
           name: current.name,
+          ...(current.presetPrompt ? { presetPrompt: current.presetPrompt } : {}),
           threadId: compactSwitchFrom ? undefined : value.threadId,
           resume: !compactSwitchFrom && Boolean(value.threadId),
           message,

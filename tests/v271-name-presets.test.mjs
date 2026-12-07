@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { BACKEND_METHODS } from '../src/agent-backend.mjs';
 import { TRUSTED_CALLER } from '../src/calling-context.mjs';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig, matchPreset } from '../src/config.mjs';
+import { agyCallbackPrompt } from '../src/agy-cli-runner.mjs';
+import { claudeSystemPrompt } from '../src/claude-cli-runner.mjs';
+import { codexCallbackPrompt } from '../src/codex-cli-runner.mjs';
 import { activeManagedRequestId, RosterStore } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { CURRENT_SURFACE } from '../src/tool-contract.mjs';
@@ -227,8 +230,10 @@ test('profile config inherits presets, replaces entries by key, and removes null
 
 test('config rejects malformed preset maps and fields', async t => {
   const { workspace, configFile } = await sandbox(t);
-  for (const value of [[], { sample: false }, { sample: { target: 'unknown' } }, { sample: { model: 3 } },
-    { sample: { effort: 3 } }, { sample: { lifetime: 'forever' } }, { sample: { worktree: 'true' } },
+  for (const value of ['bad', [123], [{}], [{ name: '' }], [{ name: 'dup' }, { name: 'dup' }],
+    { sample: false }, { sample: { target: 'unknown' } }, { sample: { model: 3 } },
+    { sample: { effort: 3 } }, { sample: { prompt: '   ' } }, { sample: { prompt: 7 } },
+    { sample: { lifetime: 'forever' } }, { sample: { worktree: 'true' } },
     { sample: { unsupported: 0 } }]) {
     await writeFile(configFile, JSON.stringify({ workspace, presets: value }));
     await assert.rejects(loadConfig(configFile), /presets|preset/i, JSON.stringify(value));
@@ -315,4 +320,53 @@ test('CLI team run continues an existing member by its 101-character team path',
   const continued = await run(`${parentName}/${childName}`);
   assert.equal(continued.name, childName);
   assert.equal(continued.reused, true);
+});
+
+test('presets accept minimal array/object entries, name+number matching, and prompt injection', async t => {
+  const { workspace, configFile } = await sandbox(t);
+  await writeFile(configFile, JSON.stringify({
+    workspace,
+    presets: [
+      { name: 'dev', target: 'claude-cli', model: 'beta', effort: 'high', prompt: 'Keep diffs minimal.' },
+      { name: 'plain' },
+    ],
+  }));
+  const loaded = await loadConfig(configFile);
+  assert.deepEqual({ ...loaded.presets }, {
+    dev: { target: 'claude-cli', model: 'beta', effort: 'high', prompt: 'Keep diffs minimal.' },
+    plain: {},
+  });
+
+  const table = {
+    worker: { target: 'codex-cli', prompt: 'Base worker rule.' },
+    worker2: { target: 'claude-cli', prompt: 'Exact worker2 rule.' },
+    '样本': { target: 'claude-cli', model: 'beta', effort: 'high', prompt: 'Focus on UI polish.' },
+  };
+  assert.equal(matchPreset('worker', table)?.key, 'worker');
+  assert.equal(matchPreset('worker1', table)?.key, 'worker');
+  assert.equal(matchPreset('worker2', table)?.key, 'worker2');
+  assert.equal(matchPreset('worker2-3', table)?.key, 'worker2');
+  assert.equal(matchPreset('样本1', table)?.key, '样本');
+  assert.equal(matchPreset('样本_02', table)?.key, '样本');
+  assert.equal(matchPreset('team/样本-3', table)?.key, '样本');
+
+  const { run, record } = await fixture(t, { presets: table });
+  const dispatched = await run({ name: '样本1', message });
+  assert.ok(dispatched.taskKey, JSON.stringify(dispatched));
+  const member = record('样本1');
+  assert.equal(member.target, 'claude-cli');
+  assert.equal(member.presetPrompt, 'Focus on UI polish.');
+
+  const codexFirst = codexCallbackPrompt({ name: '样本1', message, prompt: member.presetPrompt });
+  assert.match(codexFirst, /Focus on UI polish\./);
+  assert.match(codexFirst, new RegExp(message));
+  assert.equal(codexCallbackPrompt({ name: '样本1', message, isResume: true, prompt: member.presetPrompt }), message);
+
+  const agyFirst = agyCallbackPrompt({ name: '样本1', message, prompt: member.presetPrompt });
+  assert.match(agyFirst, /Focus on UI polish\./);
+  assert.equal(agyCallbackPrompt({ name: '样本1', message, isResume: true, prompt: member.presetPrompt }), message);
+
+  const claudeSys = claudeSystemPrompt({ name: '样本1', prompt: member.presetPrompt });
+  assert.match(claudeSys, /Focus on UI polish\./);
+  assert.match(claudeSys, /FAC_report/);
 });

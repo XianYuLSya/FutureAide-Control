@@ -210,49 +210,92 @@ const targetFields = ['futureaideSessionId', 'codexThreadId'];
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 export const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-const presetFields = ['target', 'model', 'effort', 'lifetime', 'worktree'];
+const presetFields = ['target', 'model', 'effort', 'prompt', 'lifetime', 'worktree'];
+
+function validatePresetEntry(prefix, entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`${prefix} must be an object.`);
+  }
+  const { timeout, ...preset } = entry;
+  for (const name of Object.keys(preset)) {
+    if (!presetFields.includes(name)) throw new Error(`${prefix}.${name} is not a supported preset field.`);
+  }
+  const { target, model, effort, prompt, lifetime, worktree } = preset;
+  if (target !== undefined && !cliTargets.includes(target)) {
+    throw new Error(`${prefix}.target must be codex-cli, claude-cli, or agy-cli.`);
+  }
+  if (model !== undefined && (typeof model !== 'string' || !model.trim())) {
+    throw new Error(`${prefix}.model must be a non-empty string.`);
+  }
+  if (effort !== undefined && (typeof effort !== 'string' || !effort.trim())) {
+    throw new Error(`${prefix}.effort must be a non-empty string.`);
+  }
+  if (prompt !== undefined && (typeof prompt !== 'string' || !prompt.trim())) {
+    throw new Error(`${prefix}.prompt must be a non-empty string.`);
+  }
+  if (lifetime !== undefined && !['once', 'persistent'].includes(lifetime)) {
+    throw new Error(`${prefix}.lifetime must be once or persistent.`);
+  }
+  if (worktree !== undefined && typeof worktree !== 'boolean') {
+    throw new Error(`${prefix}.worktree must be true or false.`);
+  }
+  return preset;
+}
+
+function validatePresetKey(field, key) {
+  if (typeof key !== 'string' || !key.trim() || /[/\p{Cc}]/u.test(key)) {
+    throw new Error(`${field} key ${JSON.stringify(key)} must be non-empty and contain no slash or control characters.`);
+  }
+}
 
 function validatePresets(value = {}, profile) {
   const field = profile === undefined ? 'presets' : `profiles.${profile}.presets`;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`${field} must be an object mapping name prefixes to presets.`);
+  if (!value || typeof value !== 'object') {
+    throw new Error(`${field} must be an object mapping names to presets or an array of preset objects.`);
   }
   const presets = Object.create(null);
-  for (const [key, entry] of Object.entries(value)) {
-    if (!key || /[/\p{Cc}]/u.test(key)) {
-      throw new Error(`${field} key ${JSON.stringify(key)} must be non-empty and contain no slash or control characters.`);
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const prefix = `${field}[${index}]`;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`${prefix} must be an object with a name field.`);
+      }
+      const { name, ...rest } = item;
+      validatePresetKey(prefix, name);
+      if (Object.hasOwn(presets, name)) {
+        throw new Error(`${field} contains duplicate preset name ${JSON.stringify(name)}.`);
+      }
+      presets[name] = validatePresetEntry(`${field}.${name}`, rest);
     }
+    return presets;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    validatePresetKey(field, key);
     if (entry === null && profile !== undefined) {
       presets[key] = null;
       continue;
     }
-    const prefix = `${field}.${key}`;
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.keys(entry).length) {
-      throw new Error(`${prefix} must be a non-empty object.`);
-    }
-    const { timeout, ...preset } = entry;
-    for (const name of Object.keys(preset)) {
-      if (!presetFields.includes(name)) throw new Error(`${prefix}.${name} is not a supported preset field.`);
-    }
-    const { target, model, effort, lifetime, worktree } = preset;
-    if (target !== undefined && !cliTargets.includes(target)) {
-      throw new Error(`${prefix}.target must be codex-cli, claude-cli, or agy-cli.`);
-    }
-    if (model !== undefined && (typeof model !== 'string' || !model.trim())) {
-      throw new Error(`${prefix}.model must be a non-empty string.`);
-    }
-    if (effort !== undefined && (typeof effort !== 'string' || !effort.trim())) {
-      throw new Error(`${prefix}.effort must be a non-empty string.`);
-    }
-    if (lifetime !== undefined && !['once', 'persistent'].includes(lifetime)) {
-      throw new Error(`${prefix}.lifetime must be once or persistent.`);
-    }
-    if (worktree !== undefined && typeof worktree !== 'boolean') {
-      throw new Error(`${prefix}.worktree must be true or false.`);
-    }
-    presets[key] = preset;
+    presets[key] = validatePresetEntry(`${field}.${key}`, entry);
   }
   return presets;
+}
+
+export function matchPreset(assignedName, presets = {}) {
+  const leaf = String(assignedName ?? '').split('/').pop();
+  if (!leaf || !presets || typeof presets !== 'object') return undefined;
+  if (Object.hasOwn(presets, leaf)) return { key: leaf, preset: presets[leaf] };
+  let numbered;
+  let prefixMatch;
+  for (const key of Object.keys(presets)) {
+    if (!leaf.startsWith(key)) continue;
+    const suffix = leaf.slice(key.length);
+    if (/^(?:[-_])?\d+$/.test(suffix)) {
+      if (numbered === undefined || key.length > numbered.length) numbered = key;
+    }
+    if (prefixMatch === undefined || key.length > prefixMatch.length) prefixMatch = key;
+  }
+  const key = numbered ?? prefixMatch;
+  return key === undefined ? undefined : { key, preset: presets[key] };
 }
 
 function cliConfig(value, filename, profile) {

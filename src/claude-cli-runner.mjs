@@ -240,13 +240,15 @@ export function mcpServerFromConfig(mcpConfig) {
 }
 
 /** System prompt that tells the model which two calls reach its parent. */
-export function claudeSystemPrompt({ serverName = DEFAULT_MCP_SERVER_NAME, name } = {}) {
+export function claudeSystemPrompt({ serverName = DEFAULT_MCP_SERVER_NAME, name, prompt } = {}) {
   const server = String(serverName || DEFAULT_MCP_SERVER_NAME);
-  return [
+  const lines = [
     '受管子代理' + (name ? '（' + name + '）' : '') + '。普通回复上级收不到。',
     `遇阻停步调 ${mcpToolName(server, 'FAC_ask')}({ message })。`,
     `完工调 ${mcpToolName(server, 'FAC_report')}({ message, final: true })。`,
-  ].join('\n');
+  ];
+  if (typeof prompt === 'string' && prompt.trim()) lines.push('', prompt.trim());
+  return lines.join('\n');
 }
 
 /**
@@ -955,7 +957,7 @@ export function startClaudeTurn(input = {}, deps = {}) {
 async function startClaudeTurnWithSlot(input, deps) {
   const {
     directory, cli, workspace, sessionId, resume = false, message, model, effort,
-    mcpConfig, name, requestId: originalRequestId, callerEnv, reportConfig, route: inputRoute, config, compactSwitchFrom,
+    mcpConfig, name, presetPrompt, requestId: originalRequestId, callerEnv, reportConfig, route: inputRoute, config, compactSwitchFrom,
   } = input;
   const explicitRoute = inputRoute ?? deps?.route;
   if (typeof directory !== 'string' || !directory.trim() || !path.isAbsolute(directory)) {
@@ -972,6 +974,7 @@ async function startClaudeTurnWithSlot(input, deps) {
   }
   const modelValue = model === undefined || model === null || model === '' ? undefined : String(model);
   const nameValue = name === undefined || name === null || name === '' ? undefined : String(name);
+  const presetPromptValue = typeof presetPrompt === 'string' && presetPrompt.trim() ? presetPrompt.trim() : undefined;
   const command = cliCommand(cli);
   const serverName = mcpConfig === undefined || mcpConfig === null ? undefined : mcpServerFromConfig(mcpConfig);
 
@@ -986,7 +989,8 @@ async function startClaudeTurnWithSlot(input, deps) {
   const requestId = originalRequestId ?? createHash('sha256').update(JSON.stringify([directory, workspace, sessionId, message])).digest('hex');
   const fingerprint = createHash('sha256').update(JSON.stringify({
     workspace, sessionId, resume: resume === true, message, model: modelValue ?? null,
-    effort: effortValue ?? null, name: nameValue ?? null, command,
+    effort: effortValue ?? null, name: nameValue ?? null,
+    ...(presetPromptValue ? { presetPrompt: presetPromptValue } : {}), command,
     mcp: mcpConfig === undefined || mcpConfig === null ? null : createHash('sha256').update(JSON.stringify(mcpConfig)).digest('hex'),
   })).digest('hex');
 
@@ -1070,7 +1074,7 @@ async function startClaudeTurnWithSlot(input, deps) {
       command: command.command, prefixArgs: command.prefixArgs,
       args: claudeTurnArguments({
         sessionId, resume: resume === true, model: modelValue, effort: effortValue,
-        systemPrompt: claudeSystemPrompt({ serverName, name: nameValue }),
+        systemPrompt: claudeSystemPrompt({ serverName, name: nameValue, prompt: presetPromptValue }),
         mcpFile, allowedTools: mcpFile ? [...allowedCallbackTools(serverName), ...(compactSwitch ? COMPACT_SWITCH_TOOLS.map(tool => mcpToolName(COMPACT_SWITCH_SERVER, tool)) : [])] : undefined,
         name: nameValue,
       }),

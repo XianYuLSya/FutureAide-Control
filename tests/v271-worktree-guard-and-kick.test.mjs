@@ -847,11 +847,11 @@ for (const host of ['antigravity', 'claude']) {
     const sentinel = path.join(f.outside, 'receipt-sentinel');
     await writeFile(sentinel, 'untouched');
     await f.junction(f.outside, path.join(worktree.worktreePath, 'outlink'));
-    const tools = ['fac_team', 'fac_inspect'].map(name => ({ name, inputSchema: { type: 'object' },
-      _meta: { 'futureaide/version': '2.7.1' } }));
+    const tools = [{ name: 'FAC_team', inputSchema: { type: 'object' },
+      _meta: { 'futureaide/version': '3.0.0' } }];
     const log = [];
     const dispatch = async ({ name, arguments: args, _meta }) => {
-      if (name === 'fac_inspect') {
+      if (name === 'FAC_team' && args.action === 'inspect') {
         const id = _meta['futureaide/inspectExitRequestId'];
         log.push(['read', id]);
         const reopened = new RosterStore(f.store.location);
@@ -863,7 +863,8 @@ for (const host of ['antigravity', 'claude']) {
       const id = _meta?.['futureaide/exitRequestId'];
       log.push(['write', id]);
       try {
-        const result = await f.service.manageTeam(args, { ...authenticated, _meta });
+        const result = await f.service.manageTeam({ ...args, keepChildren: args.keep_children, discardWorktree: args.discard_worktree },
+          { ...authenticated, _meta });
         if ((args.name ?? args.target) === 'complete' && result.ok) insertMember('complete', 'replacement');
       } catch (error) {
         if ((args.name ?? args.target) !== 'partial' || error.code !== 'worktree-unverified') throw error;
@@ -885,8 +886,8 @@ for (const host of ['antigravity', 'claude']) {
     try {
       await bridge.server.connect(serverSide);
       await client.connect(clientSide);
-      const kick = async name => JSON.parse((await client.callTool({ name: 'fac_team',
-        arguments: { action: 'kick', name, discard_worktree: true } })).content[0].text);
+      const kick = async name => JSON.parse((await client.callTool({ name: 'FAC_team',
+        arguments: { action: 'delete', name, discard_worktree: true } })).content[0].text);
 
       assert.equal((await kick(before.name)).error.code, 'worktree-retained');
       assert.ok(f.store.get(before.agentId));
@@ -939,18 +940,18 @@ for (const host of ['antigravity', 'claude']) {
       return save(owner, receipt);
     };
     const tools = [
-      { name: 'fac_team', inputSchema: { type: 'object', properties: { name: { anyOf: [{ type: 'string' }, { type: 'array' }] } } } },
-      { name: 'fac_inspect', inputSchema: { type: 'object' } },
+      { name: 'FAC_team', inputSchema: { type: 'object', properties: { name: { anyOf: [{ type: 'string' }, { type: 'array' }] } } } },
     ];
     const log = [];
     const dispatch = async ({ name, arguments: args, _meta }) => {
-      if (name === 'fac_inspect') {
+      if (name === 'FAC_team' && args.action === 'inspect') {
         log.push(['read', _meta['futureaide/inspectExitRequestId']]);
         assert.equal(args.name, 'member');
         return { content: [{ type: 'text', text: JSON.stringify(await f.service.inspect(args, { ...authenticated, _meta })) }] };
       }
       log.push(['write', _meta['futureaide/exitRequestId']]);
-      await assert.rejects(f.service.manageTeam(args, { ...authenticated, _meta }), /fixture lost the batch completion/);
+      await assert.rejects(f.service.manageTeam({ ...args, keepChildren: args.keep_children, discardWorktree: args.discard_worktree },
+        { ...authenticated, _meta }), /fixture lost the batch completion/);
       insert('batch-replacement', finished.name);
       throw Object.assign(new Error('fixture connection lost'), { connected: true });
     };
@@ -969,8 +970,8 @@ for (const host of ['antigravity', 'claude']) {
     try {
       await bridge.server.connect(serverSide);
       await client.connect(clientSide);
-      const response = await client.callTool({ name: 'fac_team', arguments: {
-        action: 'kick', name: [finished.name, pending.name, finished.agentId], discard_worktree: true,
+      const response = await client.callTool({ name: 'FAC_team', arguments: {
+        action: 'delete', name: [finished.name, pending.name, finished.agentId], discard_worktree: true,
       } });
       const { items } = JSON.parse(response.content[0].text);
       assert.deepEqual(items.map(item => [item.ok, item.name, item.error?.code]), [

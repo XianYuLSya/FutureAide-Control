@@ -13,17 +13,20 @@ test('the default skill is self-contained and gives only common dispatch and cal
   const reference = skill.match(/\]\((?:\.\/)?(REFERENCE\.md)\)/)?.[1];
   assert.deepEqual(files, reference ? ['REFERENCE.md', 'SKILL.md'] : ['SKILL.md']);
   const guidance = reference ? skill + '\n' + await read('../skills/futureaide-control/REFERENCE.md') : skill;
-  for (const tool of ['FAC_run', 'FAC_answer', 'FAC_team', 'FAC_ask', 'FAC_report']) {
+  for (const tool of ['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team', 'FAC_ask', 'FAC_report']) {
     assert.match(guidance, new RegExp('\\b' + tool + '\\b'));
   }
   assert.match(skill, /description:\s*调度子代理。/);
   assert.match(skill, /FAC_run\(\{ name, message \}\)/);
-  assert.match(skill, /同 `name` 续用，并行换 `name`/);
+  assert.match(skill, /FAC_say\(\{ name, message \}\)/);
+  assert.match(skill, /同 `name` 续用（含恢复已停成员），并行换 `name`/);
+  assert.doesNotMatch(skill, /或/);
+  assert.doesNotMatch(skill, /\b(?:status|resume|adopt|priority|kick)\b/);
   assert.match(guidance, /先 `inspect\(view="changes"\)` 审查隔离改动.*合并/);
   assert.match(skill, /FAC_report\(\{ message, final: true \}\)/);
   assert.match(skill, /后台跑一次回执里的 `wakeCmd`/);
   assert.doesNotMatch(skill, /\b(?:tasks|target|model|effort|worktree|workdir|baseSha)\b/);
-  assert.match(guidance, /每个受管 CLI 都须绑定代理端口或 URL，或显式选择 `direct`/);
+  assert.match(guidance, /每个受管 CLI 都须绑定代理端口\/URL，支持显式选择 `direct`/);
   assert.doesNotMatch(skill, /\b(?:role|DSH|role_tier|timeout_minutes)\b|codex_thread_id/i);
 });
 
@@ -34,10 +37,12 @@ test('the skill and README explain dispatch, waiting, and recovery', async () =>
   const readme = await read('../README.md');
   assert.match(readme, /^# FutureAide Control v3\.0\.0$/m);
   assert.match(readme, /FAC_run/);
+  assert.match(readme, /FAC_say/);
   assert.match(readme, /FAC_team/);
   assert.match(readme, /FAC_answer/);
   assert.match(readme, /FAC_ask/);
   assert.match(readme, /FAC_report/);
+  assert.match(readme, /delete/);
   assert.match(readme, /\.cmd.*Git Bash/);
   assert.match(readme, /wakeCmd/);
   assert.match(readme, /\(REFERENCE\.md\)/);

@@ -830,7 +830,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
               if (!effectiveTarget || !msg) throw new Error('team answer requires --target <name> and --message <text>.');
               const questionIds = normalizeQuestionIds({ questionIds: values['question-id'] });
               const args = { name: effectiveTarget, message: msg, ...(questionIds ? { questionIds } : {}) };
-              result = { ok: true, action: 'answer', ...(await scoped.answer(args, forTool('fac_answer', args))) };
+              result = { ok: true, action: 'answer', ...(await scoped.answer(args, forTool('FAC_answer', args))) };
             } else if (subAction === 'run') {
               const args = parseInput(runSchema, {
                 name: values.name ?? positionalTarget, target: values.target,
@@ -838,15 +838,15 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 workdir: values.workdir, worktree: values['no-worktree'] ? false : values.worktree, baseSha: values['base-sha'],
               });
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.run(args, forTool('fac_run', args), { surface: CURRENT_SURFACE });
+              result = await scoped.run(args, forTool('FAC_run', args), { surface: CURRENT_SURFACE });
             } else if (subAction === 'delete') {
               const args = { name: effectiveTarget, discardWorktree: values['discard-worktree'] };
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.delete(args, forTool('futureaide_delete_agent', args));
+              result = await scoped.delete(args, forTool('FAC_team', { action: 'delete', name: effectiveTarget }));
             } else if (subAction === 'stop') {
               if (!effectiveTarget) throw invalid('team stop requires a member name.');
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.cancel({ name: effectiveTarget }, forTool('fac_team', { action: 'stop', target: effectiveTarget }), { surface: CURRENT_SURFACE });
+              result = await scoped.cancel({ name: effectiveTarget }, forTool('FAC_team', { action: 'stop', name: effectiveTarget }), { surface: CURRENT_SURFACE });
             } else {
               const args = {
                 action: subAction,
@@ -858,7 +858,9 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 ...(values['task-key'] !== undefined ? { taskKey: parseInput(taskKey, values['task-key']) } : {}),
               };
               scoped.store.assertIntakeOpen?.();
-              result = await scoped.manageTeam(args, forTool('fac_team', args), { surface: args.taskKey ? CURRENT_SURFACE : LEGACY_SURFACE });
+              const authArgs = { ...args, action: subAction === 'kick' ? 'delete' : subAction,
+                ...(effectiveTarget !== undefined ? { name: effectiveTarget } : {}) };
+              result = await scoped.manageTeam(args, forTool('FAC_team', authArgs), { surface: args.taskKey ? CURRENT_SURFACE : LEGACY_SURFACE });
             }
           } else {
             const subAction = command === 'board-post' ? 'post' : (positionals[1] || 'read').toLowerCase();
@@ -870,12 +872,12 @@ if (import.meta.main && (values.help || !positionals.length)) {
                 ...(!managedCaller && values.author ? { author: values.author } : {}),
                 ...(values.urgent === true ? { urgent: true } : {}),
               };
-              result = await scoped.postBoard(args, forTool('fac_board', args));
+              result = await scoped.postBoard(args, callerExtra);
             } else if (subAction === 'read') {
               result = await scoped.readBoard({
                 ...(values.limit !== undefined ? { limit: number('limit') } : {}),
                 ...(values['after-seq'] !== undefined ? { afterSeq: number('after-seq') } : {}),
-              }, forTool('fac_board', {}));
+              }, callerExtra);
             } else {
               throw new Error('Unknown board action. Use: board post <message> | board read');
             }

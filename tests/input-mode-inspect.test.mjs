@@ -93,7 +93,7 @@ async function fixture(options = {}) {
       : { accepted: true }),
     backendAdapters: { 'codex-desktop': codex },
     codexProbeRegistration: async () => ({ ready: true, registered: true,
-      tools: ['ask_parent', 'report_parent'], sessionVerified: false }),
+      tools: ['FAC_ask', 'FAC_report'], sessionVerified: false }),
     startSharedMonitor: () => true,
     removeTree: async () => {},
   });

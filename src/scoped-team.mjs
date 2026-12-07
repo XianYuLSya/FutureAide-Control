@@ -1100,9 +1100,10 @@ export function createScopedTeam({
     surface: parameterSurface,
   } = {}, extra, { surface = parameterSurface } = {}) {
     const normalizedAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    const isDeleteAction = normalizedAction === 'delete' || normalizedAction === 'kick';
     const currentContract = extra?.contract === '2.6';
     const selectors = { name, target, taskKey, task_key };
-    if (!['strays', 'adopt', 'kick', 'merge', 'reparent', 'resume', 'sweep', 'stop', 'priority'].includes(normalizedAction)) {
+    if (!['strays', 'adopt', 'kick', 'delete', 'merge', 'reparent', 'resume', 'sweep', 'stop', 'priority'].includes(normalizedAction)) {
       throw Object.assign(
         new Error('Unknown team action.'),
         { code: 'invalid-team-action' },
@@ -1120,7 +1121,7 @@ export function createScopedTeam({
       return mergeMember({ ...selectors, surface, discard: (discardWorktree ?? discard_worktree) === true }, extra);
     }
     if (normalizedAction === 'stop') return callCancel(currentContract ? selectors : { name: target }, extra, { surface });
-    const locateCurrent = normalizedAction === 'priority' || currentContract && ['kick', 'reparent', 'resume'].includes(normalizedAction);
+    const locateCurrent = normalizedAction === 'priority' || currentContract && (isDeleteAction || ['reparent', 'resume'].includes(normalizedAction));
     const owner = await (locateCurrent || normalizedAction === 'resume' ? queryContext(extra) : context(extra));
     const rootOwnerId = resolveTeamRootOwnerId(owner, extra);
     if (effectiveTrustedCaller(extra)?.source === "managed-cli" && ["strays", "sweep", "adopt"].includes(normalizedAction)) {
@@ -1129,13 +1130,13 @@ export function createScopedTeam({
     const callerWorkspace = owner.workspace ?? config.workspace;
     const normCallerWs = callerWorkspace ? pathKey(callerWorkspace) : null;
     const STRAY_IDLE_MS = 30 * 60 * 1000;
-    const exitRequestId = normalizedAction === 'kick'
+    const exitRequestId = isDeleteAction
       ? extra?._meta?.['futureaide/exitRequestId'] ?? randomUUID() : undefined;
-    const batch = currentContract && normalizedAction === 'kick' && Array.isArray(name);
+    const batch = currentContract && isDeleteAction && Array.isArray(name);
     const readExit = id => store.readExitReceipt(owner.ownerId, id, owner.callerAgentId ?? null);
     const repeatKick = () => readExit(exitRequestId);
     const replayKick = receipt => receipt.status === 'completed' ? receipt.result
-      : { action: 'kick', name: receipt.name, ok: false, error: receipt.error ?? { code: 'write-outcome-unknown',
+      : { action: normalizedAction, name: receipt.name, ok: false, error: receipt.error ?? { code: 'write-outcome-unknown',
         message: 'The original exit has no completed receipt. Inspect its recorded disposition before taking further action.' } };
     if (exitRequestId !== undefined) {
       if (typeof exitRequestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(exitRequestId)) {
@@ -1150,7 +1151,7 @@ export function createScopedTeam({
 
     const effectiveParent = parent !== undefined ? parent : (reparentTo !== undefined ? reparentTo : reparent_to);
     if (batch && (effectiveParent !== undefined || target !== undefined || taskKey !== undefined || task_key !== undefined)) {
-      throw worktreeError('invalid-arguments', 'A batch kick only accepts a member name array and kick options.');
+      throw worktreeError('invalid-arguments', 'A batch delete only accepts a member name array and delete options.');
     }
     const managedCallerId = effectiveTrustedCaller(extra)?.source === "managed-cli" ? owner.callerAgentId : undefined;
     const effectiveKeepChildren = (killTree === true || kill_tree === true)
@@ -1158,13 +1159,13 @@ export function createScopedTeam({
       : (keepChildren !== undefined
         ? keepChildren !== false
         : (keep_children !== undefined ? keep_children !== false : true));
-    const selected = locateCurrent && !batch && (normalizedAction === 'kick'
+    const selected = locateCurrent && !batch && (isDeleteAction
       ? selectKick(owner, selectors, extra, { keepChildren: effectiveKeepChildren })
       : resolveMember(owner, selectors, extra, { write: true, revive: normalizedAction === 'resume' && !managedCallerId }));
     let parentChain = selected?.parentChain;
     if (managedCallerId && locateCurrent && !batch) {
       const caller = effectiveTrustedCaller(extra);
-      authorizeManagedTool(store, caller, 'fac_team', { action: normalizedAction, ...selectors, parent: effectiveParent },
+      authorizeManagedTool(store, caller, 'FAC_team', { action: isDeleteAction ? 'delete' : normalizedAction, ...selectors, parent: effectiveParent },
         extra);
     }
     if (normalizedAction === 'priority') {
@@ -1193,7 +1194,7 @@ export function createScopedTeam({
     const withActionLock = (record, action) => currentContract ? store.locked(record.agentId, async () => {
       await queryContext(extra);
       return action(recheckMember(owner, extra, record, { mapping: selected?.mapping, parentChain }));
-    }) : normalizedAction === 'kick' ? store.locked(record.agentId, () => {
+    }) : isDeleteAction ? store.locked(record.agentId, () => {
       const current = store.get(record.agentId);
       if (exitBindingVersion(current) !== exitBindingVersion(record) || !store.stillCurrentTurn(record)) {
         throw worktreeError('worktree-binding-changed', 'The original exit target changed while waiting.');
@@ -1657,7 +1658,7 @@ export function createScopedTeam({
       });
     }
 
-    if (normalizedAction === 'kick') {
+    if (isDeleteAction) {
       const kickRecord = async (record, { requestId = exitRequestId, proof: checkedProof, authorize,
         promotion, reservation, verifyTopology, checkPromotion } = {}) => {
         const original = readExit(requestId);
@@ -1685,7 +1686,7 @@ export function createScopedTeam({
         if (proof.error) {
           receipt.error = batch ? proof.error : { code: proof.error.code };
           store.saveExitReceipt(exit.ownerId, receipt);
-          return { action: "kick", name: record.name, ok: false, error: proof.error };
+          return { action: normalizedAction, name: record.name, ok: false, error: proof.error };
         }
         if (currentContract && !batch) recheckMember(owner, extra, record, selected);
 
@@ -1710,7 +1711,7 @@ export function createScopedTeam({
             }
           };
           exit.finalResult = () => ({
-            action: 'kick',
+            action: normalizedAction,
             ok: true,
             name: record.name,
             agentId: record.agentId,
@@ -1740,7 +1741,7 @@ export function createScopedTeam({
 
         const removedNames = [...descendants.map(d => d.name), record.name];
         exit.finalResult = () => ({
-          action: 'kick',
+          action: normalizedAction,
           ok: true,
           name: record.name,
           agentId: record.agentId,
@@ -1764,7 +1765,7 @@ export function createScopedTeam({
       };
       if (!batch) {
         if (!selected && (typeof target !== 'string' || !target.trim())) {
-          throw worktreeError('invalid-arguments', 'kick requires target.');
+          throw worktreeError('invalid-arguments', `${normalizedAction} requires target.`);
         }
         const initial = selected?.record ?? named(owner, target.trim(), extra);
         return withActionLock(initial, kickRecord);
@@ -1775,14 +1776,14 @@ export function createScopedTeam({
         if (currentOwner.ownerId !== owner.ownerId || currentOwner.callerAgentId !== owner.callerAgentId
             || resolveTeamRootOwnerId(currentOwner, extra) !== rootOwnerId) throw permissionDenied();
         if (args && caller?.source === 'managed-cli') {
-          authorizeManagedTool(store, caller, 'fac_team', { action: 'kick', ...args }, extra);
+          authorizeManagedTool(store, caller, 'FAC_team', { action: 'delete', ...args }, extra);
         }
       };
       const requireMember = (record, currentOwner = owner) => {
         if (!canAccessMember(currentOwner, extra, record)) throw permissionDenied();
         return requireWritableTarget(record);
       };
-      const itemError = (error, inputName) => ({ action: 'kick', name: inputName, ok: false, error: safeError(error) });
+      const itemError = (error, inputName) => ({ action: normalizedAction, name: inputName, ok: false, error: safeError(error) });
       const itemIds = new Map();
       const freeze = inputName => {
         try {
@@ -1922,7 +1923,7 @@ export function createScopedTeam({
     const authorizeResume = () => {
       if (caller?.source !== 'managed-cli') return;
       if (!managedCallerId) throw permissionDenied();
-      authorizeManagedTool(store, { ...caller, callerAgentId: managedCallerId }, 'fac_team',
+      authorizeManagedTool(store, { ...caller, callerAgentId: managedCallerId }, 'FAC_team',
         { action: 'resume', ...(selected ? { target: selected.record.agentId } : { target: trimmedTarget }), ...selection }, extra);
     };
     authorizeResume();

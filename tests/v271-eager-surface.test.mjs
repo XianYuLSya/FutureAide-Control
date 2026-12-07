@@ -12,9 +12,9 @@ import { makeScopedServer } from '../src/mcp-server.mjs';
 import { CODEX_REPORT_SURFACE_ENV } from '../src/report-contract.mjs';
 import { SERVER_INSTRUCTIONS } from '../src/tool-contract.mjs';
 
-const guidedTools = ['FAC_run', 'FAC_answer', 'FAC_team', 'FAC_ask', 'FAC_report'];
+const guidedTools = ['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team', 'FAC_ask', 'FAC_report'];
 
-test('the Antigravity plugin marks exactly the three public tools and two callbacks eager', async t => {
+test('the Antigravity plugin marks exactly the four public tools and two callbacks eager', async t => {
   const pluginRoot = await mkdtemp(path.join(tmpdir(), 'fa-eager-'));
   t.after(() => rm(pluginRoot, { recursive: true, force: true }));
   await installAntigravityPlugin({ antigravityPluginDir: pluginRoot });

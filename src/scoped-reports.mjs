@@ -292,8 +292,7 @@ export function createScopedReports({
   /** Both tool names, proven by whichever evidence the adapter has. */
   function provenRegistration(value) {
     return value?.registered === true && Array.isArray(value.tools)
-      && (['FAC_ask', 'FAC_report'].every(tool => value.tools.includes(tool))
-        || ['ask_parent', 'report_parent'].every(tool => value.tools.includes(tool)));
+      && ['FAC_ask', 'FAC_report'].every(tool => value.tools.includes(tool));
   }
 
   function codexToolsDiagnostics(value) {

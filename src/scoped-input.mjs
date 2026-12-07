@@ -713,11 +713,9 @@ export function createScopedInput({
       // A delivered final can leave an earlier callback in backoff. Keep that
       // callback on this round until its delivery outcome is recorded.
       const pendingIdleCallback = record.state === 'idle' && pendingReports.some(report => report.id?.startsWith('submission:'));
-      if ((stoppedTask && (record.lifetime === 'once' || pendingReports.length)) || pendingIdleCallback) {
+      if ((stoppedTask && pendingReports.length) || pendingIdleCallback) {
         if (pendingReports.length) await ensureWorker(record, { wake: true });
-        throw new Error(stoppedTask
-          ? 'This task stopped; delete the one-shot agent or wait for its submitted reports before reusing a persistent agent.'
-          : 'Wait for this task’s submitted reports before reusing the name.');
+        throw new Error('Wait for this task’s submitted reports before reusing the name.');
       }
       if (record.state !== 'idle' && !stoppedTask && record.task?.reports?.some(report => report.final)) {
         // A final that is still waiting for its tree is still a sealed final. Its
@@ -1007,7 +1005,7 @@ export function createScopedInput({
     if (surface === LEGACY_SURFACE && (workdir !== undefined || Array.isArray(tasks) && tasks.some(item => item?.workdir !== undefined))) {
       throw worktreeError('surface-upgrade-required', 'workdir requires a v2.5.2 loopback service.');
     }
-    if (verified) authorizeManagedTool(store, verified, modern ? 'fac_run' : 'futureaide_run_agent', {
+    if (verified) authorizeManagedTool(store, verified, 'FAC_run', {
       tasks, name, message, lifetime, target, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy,
     }, extra);
     if (tasks !== undefined) {
@@ -1202,8 +1200,55 @@ export function createScopedInput({
     }, { extended: true });
   }
 
+  async function entrySay({ name, message } = {}, extra) {
+    store.assertIntakeOpen();
+    textMessage(message);
+    const owner = await queryContext(extra);
+    const trimmedName = assertMemberPath(name);
+    const caller = effectiveTrustedCaller(extra);
+    const verified = verifyRunCaller(caller);
+    if (verified) authorizeManagedTool(store, verified, 'FAC_say', { name: trimmedName, message }, extra);
+    const existing = named(owner, trimmedName, extra, { extended: true });
+    requireWritableTarget(existing);
+    if (existing.closed || ['cleaning', 'cleanup_failed'].includes(existing.state)) {
+      throw Object.assign(new Error(`The name “${existing.name}” is still being cleaned up. Wait until it leaves list, or use another name.`),
+        { code: 'name-closing' });
+    }
+    if (existing.worktreeMerge) throw worktreeError('worktree-busy', 'Finish the worktree merge before assigning another turn.');
+    const result = await callSend({
+      name: trimmedName,
+      message,
+      mode: 'urgent',
+      priority: 'high',
+      surface: CURRENT_SURFACE,
+    }, extra);
+    const wakeCmd = result.wakeCmd ?? buildWakeCmd(owner, result.taskKey, { surface: CURRENT_SURFACE, extra });
+    return {
+      name: existing.name,
+      lifetime: existing.lifetime,
+      target: targetOf(existing),
+      state: result.state,
+      accepted: result.accepted === true,
+      ...(result.priority ? { priority: result.priority } : {}),
+      ...(result.requestId ? { requestId: result.requestId } : {}),
+      ...(result.taskKey ? { taskKey: result.taskKey } : {}),
+      ...(result.mode ? { mode: result.mode } : {}),
+      ...(Object.hasOwn(result, 'delivery') ? { delivery: result.delivery } : {}),
+      ...(result.turnId ? { turnId: result.turnId } : {}),
+      ...(result.afterTurnId ? { afterTurnId: result.afterTurnId } : {}),
+      actualModel: result.actualModel ?? null,
+      ...effortReceipt(result, result.actualEffort ?? null, result.effortAdjustment, result.actualEffortSource),
+      ...(result.modelLocked ? { modelLocked: true } : {}),
+      ...(result.queued !== undefined ? { queued: result.queued === true } : {}),
+      ...(result.retrying ? { retrying: true } : {}),
+      ...(result.callbackError ? { callbackError: result.callbackError } : {}),
+      ...(result.error ? { error: result.error } : {}),
+      ...(wakeCmd ? { wakeCmd } : {}),
+    };
+  }
+
   return {
     recoverLegacyAnswer, resolveAnswer, answersMidTurn, dispatchAnswers, buildWakeCmd, entryCreate,
-    entrySendUnkeyed, entrySend, entryRun, entryAnswer,
+    entrySendUnkeyed, entrySend, entryRun, entrySay, entryAnswer,
   };
 }

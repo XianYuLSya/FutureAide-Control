@@ -19,14 +19,12 @@ import { createScopedInput } from '../src/scoped-input.mjs';
 import { forwardCall } from '../src/tool-contract.mjs';
 
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url));
-const operations = ['answer', 'board', 'inspect', 'list', 'run', 'status', 'team', 'wait'];
-const publicOperations = ['answer', 'run', 'team'];
-const names = prefix => operations.map(operation => prefix + '_' + operation);
+const publicOperations = ['answer', 'run', 'say', 'team'];
 const publicNames = () => publicOperations.map(operation => 'FAC_' + operation);
 const identity = '11111111-2222-4333-8444-555555555555';
 const contract = { 'x-futureaide-contract': '2.6' };
 const timeout = { timeout: 5000 };
-const tool = (tools, operation) => tools.find(item => new RegExp('^(?:FAC|fac|futureaide)_' + operation + '$').test(item.name));
+const tool = (tools, operation) => tools.find(item => item.name === 'FAC_' + operation);
 
 function runInstalledShim({ root, env }, binDir, name, args) {
   const options = { env, cwd: root, encoding: 'utf8', timeout: 5000, windowsHide: true };
@@ -46,20 +44,20 @@ async function fixture(t, { listener = true } = {}) {
   const token = path.join(root, 'caller.json');
   const config = { workspace: root, idleSessionCleanup: false, antigravityColdStartMonitor: false,
     antigravityCallerTokenFile: token };
-  const seen = { run: [], team: [], status: 0, wait: [] };
+  const seen = { run: [], say: [], team: [], list: 0 };
   const service = {
-    async status() { seen.status++; return { ready: true, backends: {} }; },
+    async list() { seen.list++; return { scope: 'team', items: [] }; },
     async run(args) {
       seen.run.push(args);
-      return { name: args.name, target: 'codex-cli', state: 'queued', accepted: true, taskKey: 'fixture-key' };
+      return { name: args.name, target: 'codex-cli', state: 'queued', accepted: true, taskKey: 'fixture-key', wakeCmd: 'fac-wait' };
+    },
+    async say(args) {
+      seen.say.push(args);
+      return { name: args.name, target: 'codex-cli', state: 'queued', accepted: true, taskKey: 'say-key', wakeCmd: 'fac-wait' };
     },
     async manageTeam(args) {
       seen.team.push(args);
-      return { action: args.action, name: args.name ?? args.target, state: 'queued', accepted: true };
-    },
-    async wait(args) {
-      seen.wait.push(args);
-      return { items: [], done: true, timedOut: false };
+      return { action: args.action, name: args.name, ok: true };
     },
   };
   const resources = [];
@@ -111,7 +109,13 @@ async function call(client, name, args = {}) {
   return JSON.parse(result.content[0].text);
 }
 
-test('N1 Codex, Claude and Antigravity SDK list and call the same three public operations',
+async function callError(client, name, args = {}) {
+  const result = await client.callTool({ name, arguments: args }, undefined, timeout);
+  assert.equal(result.isError, true, JSON.stringify(result.content));
+  return JSON.parse(result.content[0].text);
+}
+
+test('N1 Codex, Claude and Antigravity SDK list and call the same four public operations',
   { timeout: 15_000 }, async t => {
     const f = await fixture(t);
     const clients = [await f.codex(), await f.stdio('claude-report-bootstrap'),
@@ -120,11 +124,15 @@ test('N1 Codex, Claude and Antigravity SDK list and call the same three public o
     for (const client of clients) {
       const { tools } = await client.listTools({}, timeout);
       const team = tool(tools, 'team');
+      const say = tool(tools, 'say');
       assert.ok(team, 'the advertised team tool must be callable');
-      assert.equal((await call(client, team.name, { action: 'status' })).ready, true);
+      assert.ok(say, 'the advertised say tool must be callable');
+      assert.deepEqual((await call(client, team.name, {})).items, []);
+      assert.equal((await call(client, say.name, { name: 'helper', message: 'urgent' })).taskKey, 'say-key');
       directories.push(tools.map(item => item.name).sort());
     }
-    assert.equal(f.seen.status, 3);
+    assert.equal(f.seen.list, 3);
+    assert.equal(f.seen.say.length, 3);
     assert.deepEqual(directories, clients.map(() => publicNames()));
   });
 
@@ -134,71 +142,50 @@ function taskTimeoutFields(schema) {
   return [...own, ...Object.values(schema).flatMap(taskTimeoutFields)];
 }
 
-test('N1/T1 live run and team schemas drop task time limits while legacy wait retains 0–45 seconds',
+test('N1/T1 live schemas drop task time limits and reject removed MCP wait tool',
   { timeout: 8000 }, async t => {
     const f = await fixture(t, { listener: false });
     const client = await f.codex();
     const { tools } = await client.listTools({}, timeout);
     assert.equal(tool(tools, 'wait'), undefined);
-    await call(client, 'fac_wait', { timeout_seconds: 0 });
-    await call(client, 'fac_wait');
-    assert.deepEqual(f.seen.wait.map(options => options.timeoutSeconds), [0, 45]);
-    assert.deepEqual(Object.fromEntries(['run', 'team'].map(operation =>
-      [operation, [...new Set(taskTimeoutFields(tool(tools, operation)?.inputSchema))].sort()])), { run: [], team: [] });
+    assert.equal((await callError(client, 'fac_wait', { timeout_seconds: 0 })).error.code, 'unknown-tool');
+    assert.deepEqual(Object.fromEntries(['run', 'say', 'team'].map(operation =>
+      [operation, [...new Set(taskTimeoutFields(tool(tools, operation)?.inputSchema))].sort()])), { run: [], say: [], team: [] });
   });
 
-test('N2 the v2.5 worker header preserves the old directory and accepts cached run/team arguments',
+test('N2 all HTTP surfaces serve only the strict four FAC_* tools with zero legacy compatibility',
   { timeout: 8000 }, async t => {
     const f = await fixture(t);
-    const client = await f.http('v2.5');
-    const { tools } = await client.listTools({}, timeout);
-    assert.deepEqual(tools.map(item => item.name).sort(), names('futureaide'));
-    await call(client, 'futureaide_run', { name: 'cached-run', target: 'codex-cli',
-      message: 'Offline dispatch', timeout: 'low', timeout_minutes: 2 });
-    await call(client, 'futureaide_team', { action: 'resume', name: 'cached-run',
-      message: 'Offline resume', timeout: 'medium', timeout_minutes: 3 });
-    assert.equal(f.seen.run[0]?.name, 'cached-run');
-    assert.equal(f.seen.team[0]?.name ?? f.seen.team[0]?.target, 'cached-run');
-    const fields = args => Object.keys(args).filter(key => /^timeout/i.test(key)).sort();
-    assert.deepEqual([fields(f.seen.run[0]), fields(f.seen.team[0])], [[], []]);
+    const actual = [];
+    for (const surface of [undefined, 'fac-v3', 'v2.5']) {
+      const client = await f.http(surface);
+      const { tools } = await client.listTools({}, timeout);
+      assert.deepEqual((await call(client, tool(tools, 'team').name, {})).items, []);
+      assert.equal((await callError(client, 'futureaide_run', { name: 'x', message: 'y' })).error.code, 'unknown-tool');
+      assert.equal((await callError(client, 'FAC_team', { action: 'status' })).error.code, 'invalid-arguments');
+      assert.equal((await callError(client, 'FAC_team', { action: 'kick', name: 'x' })).error.code, 'invalid-arguments');
+      actual.push(tools.map(item => item.name).sort());
+    }
+    assert.deepEqual(actual, [publicNames(), publicNames(), publicNames()]);
   });
 
-test('N2 unmarked SDK and fac-v3 header list and call the new worker surface', { timeout: 8000 }, async t => {
-  const f = await fixture(t);
-  const actual = [];
-  for (const surface of [undefined, 'fac-v3']) {
-    const client = await f.http(surface);
-    const { tools } = await client.listTools({}, timeout);
-    assert.equal((await call(client, tool(tools, 'team').name, { action: 'status' })).ready, true);
-    actual.push(tools.map(item => item.name).sort());
-  }
-  assert.deepEqual(actual, [publicNames(), publicNames()]);
-});
-
-test('B6-01 forwarding requires a boolean unlimited marker on the selected launch tool', () => {
+test('B6-01 forwarding requires a boolean unlimited marker on FAC_run and FAC_say and rejects legacy calls', () => {
   const definition = (name, unlimited) => ({ name, _meta: { 'futureaide/unlimited': unlimited } });
   const task = { name: 'child', message: 'Offline dispatch' };
-  for (const [name, args] of [['fac_run', task], ['futureaide_run_agent', task], ['futureaide_send_agent', task],
-    ['fac_team', { action: 'resume', name: 'child' }], ['fac_team', { action: 'adopt', ...task }]]) {
-    const isTeam = name === 'fac_team';
-    const current = isTeam ? 'fac_team' : 'fac_run';
-    const compatible = isTeam ? 'futureaide_team' : 'futureaide_run';
+  for (const name of ['FAC_run', 'FAC_say']) {
     for (const unlimited of [undefined, false, 'true']) {
-      assert.throws(() => forwardCall(name, args, [definition(current, unlimited), definition(compatible, true)]),
+      assert.throws(() => forwardCall(name, task, [definition(name, unlimited)]),
         { code: 'surface-upgrade-required' });
     }
-    assert.deepEqual(forwardCall(name, args, [definition(current, true), definition(compatible, false)]),
-      { name: current, arguments: args });
-  }
-  for (const name of ['futureaide_run_agent', 'futureaide_send_agent']) {
-    assert.throws(() => forwardCall(name, task, [definition(name, false), definition('fac_status', true)]),
-      { code: 'surface-upgrade-required' });
     assert.deepEqual(forwardCall(name, task, [definition(name, true)]), { name, arguments: task });
   }
-  assert.throws(() => forwardCall('fac_run', task, [definition('futureaide_run_agent', 'true')]),
-    { code: 'surface-upgrade-required' });
-  assert.deepEqual(forwardCall('fac_run', task, [definition('futureaide_run_agent', true)]),
-    { name: 'futureaide_run_agent', arguments: { mode: 'queue', ...task } });
+  for (const legacy of ['fac_run', 'futureaide_run_agent', 'futureaide_send_agent', 'fac_team']) {
+    assert.throws(() => forwardCall(legacy, task, [definition(legacy, true)]), { code: 'unknown-tool' });
+  }
+  for (const removedAction of ['status', 'resume', 'adopt', 'priority', 'kick']) {
+    assert.throws(() => forwardCall('FAC_team', { action: removedAction, name: 'child' }, [definition('FAC_team', true)]),
+      { code: 'invalid-arguments' });
+  }
 });
 
 test('B6-02 Codex plugin description omits configurable task time limits', async () => {

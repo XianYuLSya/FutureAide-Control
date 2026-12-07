@@ -14,14 +14,14 @@ import { createAgyCliBackend } from '../src/agy-cli-backend.mjs';
 import { createCliCallbackServer } from '../src/cli-callback-bridge.mjs';
 import { startReportService } from '../src/claude-report-server.mjs';
 import { registerScopedTools, scopedManagement } from '../src/mcp-server.mjs';
-import { ownerIdForSource } from '../src/calling-context.mjs';
+import { ownerIdForSource, TRUSTED_CALLER } from '../src/calling-context.mjs';
 import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { RosterStore, submissionRef } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
-import { LEGACY_SURFACE, SERVER_INSTRUCTIONS, forwardCall } from '../src/tool-contract.mjs';
+import { CURRENT_CONTRACT, CURRENT_SURFACE, SERVER_INSTRUCTIONS, forwardCall } from '../src/tool-contract.mjs';
 import { compactCurrentWait, compactWait } from '../src/tool-view.mjs';
 
-const publicNames = ['FAC_run', 'FAC_answer', 'FAC_team'];
+const publicNames = ['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team'];
 const parentNames = ['FAC_ask', 'FAC_report'];
 const executionTargets = ['codex-cli', 'claude-cli', 'agy-cli'];
 const sorted = values => [...values].sort();
@@ -96,8 +96,8 @@ test('authenticated MCP inspect reconciles original exit receipts without follow
   const original = f.seed(ownerId, 'member').record;
   const requestId = randomUUID();
   const root = await f.clientFor(caller);
-  const inspect = (client, id, name = 'member') => contents(client, 'fac_inspect',
-    { name, view: 'summary' }, { 'futureaide/inspectExitRequestId': id });
+  const inspect = (client, id, name = 'member') => contents(client, 'FAC_team',
+    { action: 'inspect', name, view: 'summary' }, { 'futureaide/inspectExitRequestId': id });
   const receipt = f.store.beginExitReceipt({ ownerId }, requestId, original, [original], {});
   assert.deepEqual(await inspect(root, requestId), { exitReceipt: receipt });
   receipt.status = 'unknown';
@@ -106,16 +106,16 @@ test('authenticated MCP inspect reconciles original exit receipts without follow
   assert.deepEqual(await inspect(root, requestId), { exitReceipt: receipt });
 
   receipt.status = 'completed';
-  receipt.result = { action: 'kick', name: original.name, ok: true, deleted: true };
+  receipt.result = { action: 'delete', name: original.name, ok: true, deleted: true };
   f.store.remove(original, { exit: { ownerId, receipt } });
-  assert.deepEqual(await contents(root, 'fac_inspect', { name: original.name, view: 'summary' }),
+  assert.deepEqual(await contents(root, 'FAC_team', { action: 'inspect', name: original.name, view: 'summary' }),
     { exitReceipts: [receipt] });
   const replacement = f.seed(ownerId, original.name).record;
   assert.deepEqual(await inspect(root, requestId, 'absent'), { exitReceipt: receipt });
-  const replay = await contents(root, 'fac_team', { action: 'kick', name: original.name },
+  const replay = await contents(root, 'FAC_team', { action: 'delete', name: original.name },
     { 'futureaide/exitRequestId': requestId });
-  assert.deepEqual(replay, { action: 'kick', ok: true, affected: original.name });
-  const summary = await contents(root, 'fac_inspect', { name: replacement.name });
+  assert.deepEqual(replay, { action: 'delete', ok: true, affected: original.name });
+  const summary = await contents(root, 'FAC_team', { action: 'inspect', name: replacement.name });
   assert.equal(summary.state, 'running');
   assert.deepEqual(summary.exitReceipts, [receipt]);
   assert.equal(f.store.get(replacement.agentId).task.taskId, replacement.task.taskId);
@@ -135,17 +135,17 @@ test('authenticated MCP inspect reconciles original exit receipts without follow
   f.store.remove(child);
   const parentClient = await f.clientFor(parent);
   assert.deepEqual(await inspect(parentClient, childId, child.name), { exitReceipt: childReceipt });
-  assert.deepEqual(await contents(parentClient, 'fac_inspect', { name: child.name }),
+  assert.deepEqual(await contents(parentClient, 'FAC_team', { action: 'inspect', name: child.name }),
     { exitReceipts: [childReceipt] });
   assert.deepEqual(await inspect(await f.clientFor(sibling), childId, child.name), { exitReceipt: null });
   assert.deepEqual(await inspect(root, childId, child.name), { exitReceipt: null });
-  assert.equal((await contents(parentClient, 'fac_inspect', { name: 'member' })).error.code, 'permission-denied');
+  assert.equal((await contents(parentClient, 'FAC_team', { action: 'inspect', name: 'member' })).error.code, 'permission-denied');
 });
 
-test('public report task selects the corresponding authorised round and keeps cached references', async t => {
+test('public report task selects the corresponding authorised round and rejects legacy selectors', async t => {
   const f = await rosterFixture(t);
   const { ownerId, caller } = f.owner();
-  const { record, key } = f.seed(ownerId, 'member', { lifetime: 'once', state: 'idle' });
+  const { record } = f.seed(ownerId, 'member', { lifetime: 'once', state: 'idle' });
   const report = (task, message) => ({ id: randomUUID(), taskId: task.taskId, final: true, message,
     createdAt: task.startedAt, delivery: { state: 'delivered', deliveredAt: task.startedAt } });
   const history = message => {
@@ -161,7 +161,7 @@ test('public report task selects the corresponding authorised round and keeps ca
   record.task.reports = [report(record.task, 'NEW')];
   assert.equal(f.store.save(record), true);
   const root = await f.clientFor(caller);
-  const inspect = (args, client = root) => contents(client, 'fac_inspect', { view: 'report', ...args });
+  const inspect = (args, client = root) => contents(client, 'FAC_team', { action: 'inspect', view: 'report', ...args });
   const { tools } = await root.listTools();
   const taskSchema = tools.find(tool => tool.name === 'FAC_team').inputSchema.properties.task;
   assert.equal(taskSchema.type, 'integer');
@@ -176,34 +176,32 @@ test('public report task selects the corresponding authorised round and keeps ca
   assert.equal((await inspect({ name: record.name })).text, 'NEW');
   assert.equal((await inspect({ name: record.name, task: 3 })).error.code, 'report-body-unavailable');
   assert.equal((await inspect({ name: record.name, task: -1 })).error.code, 'invalid-arguments');
-  assert.equal((await contents(root, 'fac_inspect', { name: record.name, task: 1 })).error.code, 'invalid-arguments');
+  assert.equal((await contents(root, 'FAC_team', { action: 'inspect', name: record.name, task: 1 })).error.code, 'invalid-arguments');
   const page = await inspect({ ...selectHistory, offset: 2, limit: 2 });
   assert.deepEqual([page.text, page.offset, page.nextOffset, page.characters], ['\u{1F642}', 1, 3, 6]);
-  const cached = await inspect({ task_key: old.key, submission_ref: old.ref, offset: 3, limit: 3 });
-  assert.equal(cached.text, 'OLD');
-  assert.equal((await inspect({ ...selectHistory, taskKey: old.key, submission_ref: old.ref })).text, 'A\u{1F642}OLD');
-  assert.equal((await inspect({ ...selectHistory, task_key: key })).error.code, 'member-selector-conflict');
-  assert.equal((await inspect({ ...selectHistory, submission_ref: oldest.ref })).error.code, 'report-body-unavailable');
-  assert.equal((await inspect({ name: record.name, task: 0, task_key: old.key })).error.code, 'member-selector-conflict');
+  for (const legacyArgs of [
+    { task_key: old.key, submission_ref: old.ref },
+    { ...selectHistory, taskKey: old.key },
+    { ...selectHistory, submission_ref: oldest.ref },
+  ]) {
+    assert.equal((await inspect(legacyArgs)).error.code, 'invalid-arguments', JSON.stringify(legacyArgs));
+  }
 
   const outsider = f.owner('other-reports');
   f.seed(outsider.ownerId, record.name);
   const other = await f.clientFor(outsider.caller);
   assert.equal((await inspect(selectHistory, other)).error.code, 'report-body-unavailable');
-  assert.equal((await inspect({ ...selectHistory, task_key: old.key }, other)).error.code, 'permission-denied');
   f.store.saveAgentStub({ ...record, rootOwnerId: ownerId, agentPath: record.name });
   f.store.remove(record, { deliveredReceipt: true });
   assert.equal((await inspect({ name: record.name, task: 0 })).text, 'NEW');
-  assert.equal((await inspect({ taskKey: old.key, submission_ref: old.ref })).text, 'A\u{1F642}OLD');
   assert.equal((await inspect(selectHistory)).error.code, 'report-body-unavailable');
-  assert.equal((await inspect({ task_key: old.key, submission_ref: old.ref }, other)).error.code, 'permission-denied');
 });
 
 test('default public list keeps only this reader’s unclaimed failed once rounds', async t => {
   const f = await rosterFixture(t);
   const { ownerId, caller } = f.owner();
   const root = await f.clientFor(caller);
-  const list = (client, args) => contents(client, 'fac_list', args);
+  const list = (client, args = {}) => contents(client, 'FAC_team', args);
   const failure = { code: 'turn-failed', message: 'Fixture worker exited.' };
   const failed = (owner, name, fields = {}) => {
     const { record } = f.seed(owner, name, { state: 'failed', lifetime: 'once', ...fields });
@@ -235,14 +233,14 @@ test('default public list keeps only this reader’s unclaimed failed once round
   assert.deepEqual((await list(parentClient)).items.map(item => item.name), ['child']);
   assert.equal(f.store.waitFailureClaimed(child), false);
 
-  const wait = await contents(root, 'fac_wait', { timeout_seconds: 0 });
+  const wait = compactCurrentWait(await f.service.wait({ timeoutSeconds: 0, surface: CURRENT_SURFACE }, { [TRUSTED_CALLER]: caller, contract: CURRENT_CONTRACT }));
   assert.ok(wait.events.some(event => event.name === waiting.name && event.type === 'failed'));
   assert.equal(f.store.waitFailureClaimed(waiting), true);
   assert.deepEqual((await list(root)).items.map(item => item.name), ['parent']);
   assert.deepEqual((await list(parentClient)).items.map(item => item.name), ['child']);
 });
 
-test('public wait keeps exact final bodies and confirms only actual once reclamation', async t => {
+test('runtime wait keeps exact final bodies and confirms only actual once reclamation', async t => {
   const destroyed = [];
   const adapter = record => ({
     ...createAgyCliBackend(record),
@@ -258,8 +256,10 @@ test('public wait keeps exact final bodies and confirms only actual once reclama
   });
   const f = await rosterFixture(t, { service: { backendAdapters: { 'agy-cli': adapter } } });
   const { ownerId, caller } = f.owner();
-  const root = await f.clientFor(caller);
-  const wait = args => contents(root, 'fac_wait', { timeout_seconds: 0, ...args });
+  const wait = async args => compactCurrentWait(
+    await f.service.wait({ timeoutSeconds: 0, surface: CURRENT_SURFACE, ...args }, { [TRUSTED_CALLER]: caller, contract: CURRENT_CONTRACT }),
+    args,
+  );
   const inlined = 'A\u{1F642}'.repeat(12500);
   const published = inlined + '\n';
   const final = (name, message, lifetime) => {
@@ -281,7 +281,7 @@ test('public wait keeps exact final bodies and confirms only actual once reclama
   await mkdir(agentDir, { recursive: true });
   const marker = path.join(agentDir, 'fixture-file');
   await writeFile(marker, 'fixture');
-  const first = await wait({ name: [inline.record.name, once.record.name], barrier: 'all' });
+  const first = await wait({ names: [inline.record.name, once.record.name], barrier: 'all' });
   const inlineEvent = first.events.find(event => event.taskKey === inline.key);
   const fileEvent = first.events.find(event => event.taskKey === once.key);
   assert.equal(inlineEvent?.message, inlined);
@@ -307,7 +307,7 @@ test('public wait keeps exact final bodies and confirms only actual once reclama
   assert.deepEqual((await wait({ taskKeys: [once.key], after: replay.nextCursor })).events, []);
 
   const retained = final('retained', published, 'once');
-  const retainedFinal = (await wait({ name: retained.record.name })).events.find(event => event.type === 'final');
+  const retainedFinal = (await wait({ names: [retained.record.name] })).events.find(event => event.type === 'final');
   assert.ok(retainedFinal?.reportFile);
   await f.service.flushSettlements();
   assert.equal(f.store.get(retained.record.agentId).state, 'cleanup_failed');
@@ -316,22 +316,17 @@ test('public wait keeps exact final bodies and confirms only actual once reclama
   assert.ok(blocked.events.every(event => event.reclaimed === undefined));
 });
 
-test('the three public tools expose constrained fields and the runtime accepts cached inputs', async t => {
+test('the four public tools enforce strict schemas and reject all legacy tool names, actions, and hidden parameters', async t => {
   const server = new McpServer({ name: 'test', version: '3.0.0' });
   const calls = [];
   registerScopedTools(server, { service: {
-    run(args) {
-      calls.push(['run', args]);
-      return args.tasks ? { items: args.tasks.map(({ name }) => ({ name, taskKey: name, wakeCmd: 'single' })), wakeCmd: 'batch' }
-        : { name: args.name, taskKey: 'receipt', wakeCmd: 'wait', runningCount: 1, target: args.target, timeoutMinutes: 30 };
-    },
-    wait(args) { calls.push(['wait', args]); return { events: [], timedOut: true }; },
-    answer(args) { calls.push(['answer', args]); return { name: 'member', answered: true }; },
+    run(args) { calls.push(['run', args]); return { name: args.name, taskKey: 'receipt', wakeCmd: 'fac-wait' }; },
+    say(args) { calls.push(['say', args]); return { name: args.name, taskKey: 'urgent-receipt', wakeCmd: 'fac-wait' }; },
+    answer(args) { calls.push(['answer', args]); return { name: args.name, answered: true }; },
     list(args) { calls.push(['list', args]); return { scope: 'team', items: [] }; },
     inspect(args) { calls.push(['inspect', args]); return { name: args.name, state: 'running' }; },
+    cancel(args) { calls.push(['stop', args]); return { action: 'stop', name: args.name, state: 'cancelled', accepted: true }; },
     manageTeam(args) { calls.push(['team', args]); return { action: args.action, ok: true, name: args.name }; },
-    status() { return { ready: true, workspace: 'disk', backends: { 'codex-cli': { ready: true, models: ['model'] },
-      'claude-cli': { ready: false } }, runningCount: 1, maxRunning: 2, queuedCount: 1 }; },
   } });
   const client = await connect(t, server);
   const { tools } = await client.listTools();
@@ -342,75 +337,101 @@ test('the three public tools expose constrained fields and the runtime accepts c
     assert.ok(tool.description.length <= 6, tool.name);
     assert.match(tool.description, /\p{Script=Han}/u, tool.name);
     for (const field of Object.values(tool.inputSchema.properties)) assert.match(field.description, /\p{Script=Han}/u, tool.name);
-    for (const hidden of ['detail', 'role', 'role_tier', 'client', 'taskKey', 'task_key', 'timeout_minutes', 'names', 'taskKeys', 'proxy', 'mode']) {
-      assert.equal(Object.hasOwn(tool.inputSchema.properties, hidden), false, `${tool.name} ${hidden}`);
+    for (const hidden of ['detail', 'role', 'role_tier', 'client', 'taskKey', 'task_key', 'timeout', 'timeout_minutes',
+      'names', 'taskKeys', 'proxy', 'mode', 'model', 'effort', 'priority', 'subtree', 'message']) {
+      if (tool.name === 'FAC_team') {
+        assert.equal(Object.hasOwn(tool.inputSchema.properties, hidden), false, `${tool.name} ${hidden}`);
+      }
     }
   }
   assert.deepEqual(Object.keys(schemas.run.properties).sort(), ['message', 'name']);
   assert.deepEqual(schemas.run.required, ['name', 'message']);
-  for (const hidden of ['tasks', 'target', 'model', 'effort', 'worktree', 'workdir', 'baseSha', 'lifetime', 'priority', 'mode']) {
-    assert.equal(Object.hasOwn(schemas.run.properties, hidden), false, `FAC_run ${hidden}`);
+  assert.deepEqual(Object.keys(schemas.say.properties).sort(), ['message', 'name']);
+  assert.deepEqual(schemas.say.required, ['name', 'message']);
+  assert.deepEqual(Object.keys(schemas.answer.properties).sort(), ['message', 'name', 'question_id']);
+  assert.deepEqual(schemas.team.properties.action.enum, ['list', 'inspect', 'stop', 'delete', 'merge', 'reparent']);
+  assert.doesNotMatch(SERVER_INSTRUCTIONS, /或/);
+
+  // Invalid FAC_run / FAC_say / FAC_answer / FAC_team calls
+  for (const [tool, args] of [
+    ['FAC_run', { message: 'task' }],
+    ['FAC_run', { name: 'member' }],
+    ['FAC_run', { name: 'member', message: ' ' }],
+    ['FAC_run', { name: 'member', message: 'task', target: 'claude-cli' }],
+    ['FAC_run', { name: 'member', message: 'task', model: 'm', effort: 'high' }],
+    ['FAC_run', { name: 'member', message: 'task', worktree: true }],
+    ['FAC_run', { name: 'member', message: 'task', timeout: 'fast' }],
+    ['FAC_run', { name: 'member', message: 'task', timeout_minutes: 30 }],
+    ['FAC_run', { name: 'member', message: 'task', client: 'claude-cli' }],
+    ['FAC_run', { tasks: [{ name: 'member', message: 'task' }] }],
+    ['FAC_say', { name: 'member' }],
+    ['FAC_say', { name: 'member', message: ' ' }],
+    ['FAC_say', { name: 'member', message: 'ping', mode: 'queue' }],
+    ['FAC_say', { name: 'member', message: 'ping', priority: 'low' }],
+    ['FAC_answer', { target: 'member', message: 'yes' }],
+    ['FAC_answer', { agent: 'member', message: 'yes' }],
+    ['FAC_answer', { name: 'member', questionId: 'q1', message: 'yes' }],
+    ['FAC_answer', { name: 'member', task_key: 'k', message: 'yes' }],
+    ['FAC_team', { action: 'status' }],
+    ['FAC_team', { action: 'kick', name: 'member' }],
+    ['FAC_team', { action: 'resume', name: 'member' }],
+    ['FAC_team', { action: 'adopt', name: 'member' }],
+    ['FAC_team', { action: 'priority', name: 'member', priority: 'high' }],
+    ['FAC_team', { action: 'strays' }],
+    ['FAC_team', { action: 'sweep' }],
+    ['FAC_team', { action: 'proxy' }],
+    ['FAC_team', { action: 'feedback' }],
+    ['FAC_team', { action: 'delete', name: 'member', timeout: 'fast' }],
+    ['FAC_team', { action: 'merge', name: 'member', taskKey: 'k' }],
+    ['FAC_team', { action: 'list', detail: true }],
+  ]) {
+    assert.equal((await contents(client, tool, args)).error.code, 'invalid-arguments', `${tool} ${JSON.stringify(args)}`);
   }
-  assert.deepEqual(schemas.team.properties.action.enum, ['list', 'status', 'inspect', 'stop', 'kick', 'merge', 'reparent', 'resume', 'adopt', 'priority']);
-  for (const fields of [schemas.team.properties, schemas.run.properties]) {
-    assert.ok(!Object.hasOwn(fields, 'timeout'));
-    assert.ok(!Object.hasOwn(fields, 'timeout_minutes'));
-  }
-  for (const args of [{ message: 'task' }, { name: 'member' }, { name: 'member', message: ' ' },
-    { tasks: [{ message: 'task' }] }, { tasks: [{ name: 'member', message: 'task' }], message: 'top' }]) {
-    assert.equal((await contents(client, 'FAC_run', args)).error.code, 'invalid-arguments');
+
+  // Legacy MCP tool names strictly rejected with unknown-tool
+  for (const legacyTool of [
+    'fac_run', 'fac_team', 'fac_answer', 'fac_wait', 'fac_status', 'fac_list', 'fac_inspect', 'fac_board',
+    'futureaide_run', 'futureaide_team', 'futureaide_status', 'futureaide_wait', 'futureaide_board',
+    'futureaide_run_agent', 'ask_parent', 'report_parent', 'feedback',
+  ]) {
+    assert.equal((await contents(client, legacyTool, {})).error.code, 'unknown-tool', legacyTool);
   }
   assert.deepEqual(calls, []);
-  assert.deepEqual(await contents(client, 'FAC_run', { name: 'member', message: 'task', client: 'claude-cli', timeout_minutes: 57 }),
-    { name: 'member', taskKey: 'receipt', wakeCmd: 'wait' });
-  assert.deepEqual(calls.pop(), ['run', { name: 'member', message: 'task', target: 'claude-cli' }]);
-  const tasks = [{ name: 'first', message: 'task', timeout: 300 }, { name: 'second', message: 'task' }];
-  assert.deepEqual(await contents(client, 'FAC_run', { tasks, timeout: 'max' }), {
-    items: [{ name: 'first', taskKey: 'first' }, { name: 'second', taskKey: 'second' }], wakeCmd: 'batch',
-  });
-  assert.deepEqual(calls.pop(), ['run', { tasks: [{ name: 'first', message: 'task' }, tasks[1]] }]);
+
+  // Valid strict calls
+  assert.deepEqual(await contents(client, 'FAC_run', { name: 'member', message: 'task' }),
+    { name: 'member', taskKey: 'receipt', wakeCmd: 'fac-wait' });
+  assert.deepEqual(calls.pop(), ['run', { name: 'member', message: 'task' }]);
+
+  assert.deepEqual(await contents(client, 'FAC_say', { name: 'member', message: 'pivot now' }),
+    { name: 'member', taskKey: 'urgent-receipt', wakeCmd: 'fac-wait' });
+  assert.deepEqual(calls.pop(), ['say', { name: 'member', message: 'pivot now' }]);
+
+  assert.deepEqual(await contents(client, 'FAC_answer', { name: 'member', message: 'yes', question_id: 'q-1' }),
+    { name: 'member' });
+  assert.deepEqual(calls.pop(), ['answer', { name: 'member', message: 'yes', questionIds: ['q-1'] }]);
+
   assert.deepEqual(await contents(client, 'FAC_team', {}), { scope: 'team', hasHierarchy: false, items: [], total: 0 });
   assert.equal(calls.pop()[0], 'list');
+
   const inspected = await contents(client, 'FAC_team', { name: 'member', view: 'summary' });
   assert.equal(inspected.name, 'member');
   assert.equal(inspected.state, 'running');
   assert.equal(calls.pop()[0], 'inspect');
-  for (const [args, names, taskKeys, seconds] of [[{}, undefined, undefined, 45], [{ name: 'member' }, ['member'], undefined, 45],
-    [{ name: ['first', 'second'] }, ['first', 'second'], undefined, 45], [{ names: ['first'], timeout_seconds: 0 }, ['first'], undefined, 0],
-    [{ taskKeys: ['receipt'] }, undefined, ['receipt'], 45]]) {
-    assert.deepEqual(await contents(client, 'fac_wait', args), { events: [], timedOut: true });
-    const [, options] = calls.pop();
-    assert.deepEqual([options.names, options.taskKeys, options.timeoutSeconds], [names, taskKeys, seconds]);
-  }
-  await contents(client, 'FAC_answer', { target: 'member', task_key: 'receipt', message: 'yes' });
-  assert.deepEqual(calls.pop(), ['answer', { target: 'member', taskKey: 'receipt', message: 'yes' }]);
-  await contents(client, 'fac_answer', { agent: 'member', questionId: 'q-camel', message: 'ok' });
-  assert.deepEqual(calls.pop(), ['answer', { name: 'member', message: 'ok', questionIds: ['q-camel'] }]);
-  assert.deepEqual(await contents(client, 'fac_run', { role: 'cached-reviewer', role_tier: 'review', message: 'audit' }),
-    { name: 'cached-reviewer', taskKey: 'receipt', wakeCmd: 'wait' });
-  assert.deepEqual(calls.pop(), ['run', { name: 'cached-reviewer', message: 'audit' }]);
-  assert.deepEqual(await contents(client, 'fac_run', {
-    role_tier: 'base',
-    tasks: [{ role: 'cached-worker', role_tier: 'base', message: 'build' }],
-  }), { items: [{ name: 'cached-worker', taskKey: 'cached-worker' }], wakeCmd: 'batch' });
-  assert.deepEqual(calls.pop(), ['run', { tasks: [{ name: 'cached-worker', message: 'build' }] }]);
-  const badField = await contents(client, 'FAC_team', { action: 'resume', name: 'member', discard_worktree: true });
-  assert.match(badField.error.message, /discard_worktree.+Use/);
-  await contents(client, 'FAC_team', { action: 'resume', name: 'member', timeout: 'medium' });
-  assert.equal(calls.pop()[1].timeout, undefined);
-  const expectedStatus = { ready: true, backends: ['codex-cli'],
-    capacity: { runningCount: 1, maxRunning: 2, queuedCount: 1 },
-    authReady: { 'codex-cli': null, 'claude-cli': null, 'agy-cli': null } };
-  assert.deepEqual(await contents(client, 'FAC_team', { action: 'status' }), expectedStatus);
-  assert.deepEqual(await contents(client, 'fac_status'), expectedStatus);
+
+  assert.equal((await contents(client, 'FAC_team', { action: 'stop', name: 'member' })).state, 'cancelled');
+  assert.deepEqual(calls.pop(), ['stop', { name: 'member' }]);
+
+  assert.equal((await contents(client, 'FAC_team', { action: 'reparent', name: 'member', parent: null })).ok, true);
+  assert.deepEqual(calls.pop(), ['team', { action: 'reparent', name: 'member', parent: null }]);
 });
 
-test('public batch kick advertises its array only for kick and returns each full receipt', async t => {
-  const server = new McpServer({ name: 'batch-fixture', version: '1.0.0' });
+test('public batch delete advertises its array only for delete and returns each full receipt', async t => {
+  const server = new McpServer({ name: 'batch-fixture', version: '3.0.0' });
   const calls = [];
   const items = [
-    { action: 'kick', name: 'one', ok: true, removedNames: ['child', 'one'], promotedChildren: [] },
-    { action: 'kick', name: 'two', ok: false, error: { code: 'worktree-unverified', message: 'Retained.',
+    { action: 'delete', name: 'one', ok: true, removedNames: ['child', 'one'], promotedChildren: [] },
+    { action: 'delete', name: 'two', ok: false, error: { code: 'worktree-unverified', message: 'Retained.',
       details: { evidence: 'fixture'.repeat(6000) } } },
   ];
   registerScopedTools(server, { service: { manageTeam(args) {
@@ -421,19 +442,20 @@ test('public batch kick advertises its array only for kick and returns each full
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name), publicNames);
   const tool = tools.find(tool => tool.name === 'FAC_team');
-  const kick = args => contents(client, tool.name, { action: 'kick', ...args });
-  const args = { action: 'kick', name: ['one', 'two'], keep_children: false, discard_worktree: true };
-  assert.deepEqual(await kick(args), { items });
+  const del = args => contents(client, tool.name, { action: 'delete', ...args });
+  const args = { action: 'delete', name: ['one', 'two'], keep_children: false, discard_worktree: true };
+  assert.deepEqual(await del(args), { items });
   assert.deepEqual(calls.splice(0).map(({ action, name, keepChildren, discardWorktree }) =>
     ({ action, name, keepChildren, discardWorktree })), [
-    { action: 'kick', name: ['one', 'two'], keepChildren: false, discardWorktree: true },
+    { action: 'delete', name: ['one', 'two'], keepChildren: false, discardWorktree: true },
   ]);
-  assert.deepEqual(await kick({ name: 'one' }), { action: 'kick', ok: true, affected: [] });
+  assert.deepEqual(await del({ name: 'one' }), { action: 'delete', ok: true, affected: [] });
   const { properties } = tool.inputSchema;
   assert.deepEqual(properties.name.anyOf.map(option => option.type), ['string', 'array']);
   assert.equal(properties.name.anyOf[1].minItems, 1);
   assert.match(SERVER_INSTRUCTIONS, /FAC_team/);
   assert.match(SERVER_INSTRUCTIONS, /FAC_run/);
+  assert.match(SERVER_INSTRUCTIONS, /FAC_say/);
   assert.deepEqual(forwardCall(tool.name, args, tools), { name: tool.name, arguments: args });
   const cached = { ...tool, inputSchema: { ...tool.inputSchema, properties: { ...properties, name: { type: 'string' } } } };
   assert.throws(() => forwardCall(tool.name, args, [cached]), { code: 'surface-upgrade-required' });
@@ -441,12 +463,12 @@ test('public batch kick advertises its array only for kick and returns each full
   for (const invalid of [
     { name: [] }, { name: ['one', ''] }, { name: ['one', ' '] }, { name: ['one', 1] },
     { name: ['one'], target: 'one' }, { target: ['one'] },
-    ...['stop', 'merge', 'reparent', 'resume', 'adopt', 'priority'].map(action => ({ action, name: ['one'] })),
-  ]) assert.equal((await kick(invalid)).error.code, 'invalid-arguments', JSON.stringify(invalid));
+    ...['list', 'inspect', 'stop', 'merge', 'reparent'].map(action => ({ action, name: ['one'] })),
+  ]) assert.equal((await del(invalid)).error.code, 'invalid-arguments', JSON.stringify(invalid));
   assert.deepEqual(calls, []);
 });
 
-test('managed stdio batch kick checks each member and returns successes beside denied items', async t => {
+test('managed stdio batch delete checks each member and returns successes beside denied items', async t => {
   const f = await rosterFixture(t);
   const { ownerId } = f.owner();
   const parent = f.seed(ownerId, 'parent').record;
@@ -470,8 +492,8 @@ test('managed stdio batch kick checks each member and returns successes beside d
     assert.deepEqual(sorted(tools.map(tool => tool.name)), sorted([...publicNames, ...parentNames]));
     assertFlatToolSchemas(tools);
     const selected = [children[0].name, outsider.name, children[1].name];
-    const kick = name => contents(client, 'fac_team', { action: 'kick', name });
-    const result = await kick(selected);
+    const del = name => contents(client, 'FAC_team', { action: 'delete', name });
+    const result = await del(selected);
     assert.ok(Array.isArray(result.items), JSON.stringify(result));
     assert.deepEqual(result.items.map(item => item.name), selected);
     assert.deepEqual(result.items.map(item => [item.ok, item.error?.code]), [
@@ -481,98 +503,12 @@ test('managed stdio batch kick checks each member and returns successes beside d
     assert.deepEqual(result.items[2].removedNames, [children[1].name]);
     for (const child of children) assert.equal(f.store.get(child.agentId), undefined);
     assert.equal(f.store.get(outsider.agentId).task.taskId, outsider.task.taskId);
-    assert.equal((await kick(outsider.name)).error.code, 'permission-denied');
-    assert.equal((await contents(client, 'fac_team', { action: 'resume', name: selected })).error.code, 'invalid-arguments');
+    assert.equal((await del(outsider.name)).error.code, 'permission-denied');
+    assert.equal((await contents(client, 'FAC_team', { action: 'kick', name: selected })).error.code, 'invalid-arguments');
+    assert.equal((await contents(client, 'fac_team', { action: 'delete', name: selected })).error.code, 'unknown-tool');
   } finally {
     await client.close();
     await listener.close();
-  }
-});
-
-test('public compact status shows only explicit authentication evidence and keeps cached detail', async t => {
-  const server = new McpServer({ name: 'status-fixture', version: '1.0.0' });
-  const legacy = new McpServer({ name: 'legacy-status-fixture', version: '1.0.0' });
-  const probe = {
-    ready: true,
-    maxRunning: 2,
-    backends: {
-      'codex-cli': { ready: true, authReady: false, configuredModels: ['sample'], defaultModel: 'sample' },
-      'claude-cli': { ready: false, authReady: true, reason: { code: 'unsupported-login' } },
-      'agy-cli': { ready: true, loggedIn: true, version: '1.0.0' },
-    },
-  };
-  const service = { status: () => probe };
-  registerScopedTools(server, { service });
-  registerScopedTools(legacy, { service, surface: LEGACY_SURFACE });
-  const client = await connect(t, server);
-  const old = await connect(t, legacy);
-  const { tools } = await client.listTools();
-  const teamTool = tools.find(tool => tool.name === 'FAC_team');
-  assert.ok(teamTool.inputSchema.properties.action.enum.includes('status'));
-  const original = { ready: true, backends: ['codex-cli', 'agy-cli'], capacity: { maxRunning: 2 },
-    modelCatalog: { 'codex-cli': { models: ['sample'], defaultModel: 'sample' } } };
-  assert.deepEqual(await contents(client, 'FAC_team', { action: 'status' }), { ...original,
-    authReady: { 'codex-cli': false, 'claude-cli': true, 'agy-cli': null } });
-  assert.deepEqual(await contents(client, 'FAC_team', { action: 'status', detail: true }), original);
-  assert.deepEqual(await contents(client, 'fac_status'), { ...original,
-    authReady: { 'codex-cli': false, 'claude-cli': true, 'agy-cli': null } });
-  assert.deepEqual(await contents(old, 'futureaide_status'), original);
-  assert.deepEqual(await contents(old, 'futureaide_status', { detail: true }), original);
-  probe.backends['codex-cli'].authReady = null;
-  probe.backends['claude-cli'].authReady = 'false';
-  probe.backends['agy-cli'].authReady = false;
-  assert.deepEqual((await contents(client, 'FAC_team', { action: 'status' })).authReady, { 'codex-cli': null, 'claude-cli': null, 'agy-cli': false });
-});
-
-test('MCP ignores old task-time fields regardless of value', async t => {
-  const server = new McpServer({ name: 'timeout-fixture', version: '2.7.0' });
-  const invoked = [];
-  registerScopedTools(server, { service: {
-    run: args => { invoked.push(args); return {}; },
-    manageTeam: args => { invoked.push(args); return {}; },
-  } });
-  const client = await connect(t, server);
-  const task = { name: 'member', message: 'work' };
-  const batch = [task, { name: 'other', message: 'work' }];
-  for (const [label, tool, args, field] of [
-    ['single dispatch', 'run', { ...task, timeout: 'fast' }, 'timeout'],
-    ['batch defaults', 'run', { tasks: batch, timeout: 'fast' }, 'timeout'],
-    ['second batch item', 'run', { tasks: [batch[0], { ...batch[1], timeout: 0 }] }, 'tasks[1].timeout'],
-    ['resume', 'team', { action: 'resume', name: 'member', timeout: 'fast' }, 'timeout'],
-    ['adopt', 'team', { action: 'adopt', target: 'member', timeout: 'fast' }, 'timeout'],
-    ['cached minutes', 'run', { ...task, timeout_minutes: -1 }, 'timeout_minutes'],
-    ['cached batch minutes', 'run', { tasks: [batch[0], { ...batch[1], timeout_minutes: 0.5 }] }, 'tasks[1].timeout_minutes'],
-    ['cached resume minutes', 'team', { action: 'resume', target: 'member', timeout_minutes: 'fast' }, 'timeout_minutes'],
-    ['cached adopt minutes', 'team', { action: 'adopt', target: 'member', timeout_minutes: 0 }, 'timeout_minutes'],
-  ]) {
-    await t.test(label, async () => {
-      const response = await client.callTool({ name: `fac_${tool}`, arguments: args });
-      assert.notEqual(response.isError, true, response.content[0].text);
-      const forwarded = invoked.pop();
-      assert.ok(forwarded, field);
-      for (const item of [forwarded, ...(forwarded.tasks ?? [])]) {
-        for (const key of ['timeout', 'timeout_minutes', 'timeoutMinutes']) assert.ok(!Object.hasOwn(item, key), field);
-      }
-    });
-  }
-  assert.deepEqual(invoked, []);
-});
-
-test('MCP adopt keeps current and cached selectors while ignoring old task-time fields', async t => {
-  const server = new McpServer({ name: 'adopt-fixture', version: '2.7.0' });
-  const invoked = [];
-  registerScopedTools(server, { service: {
-    manageTeam: args => { invoked.push(args); return { action: args.action, ok: true, name: args.name ?? args.target }; },
-  } });
-  const client = await connect(t, server);
-  for (const [args, expected] of [
-    [{ name: 'member', timeout: 'max', message: 'continue' }, ['member', undefined, undefined, undefined, 'continue']],
-    [{ target: 'member', timeout_minutes: 71 }, [undefined, 'member', undefined, undefined, undefined]],
-  ]) {
-    const adopted = await contents(client, 'fac_team', { action: 'adopt', ...args });
-    assert.equal(adopted.ok, true, JSON.stringify(adopted));
-    const { name, target, timeout, timeoutMinutes, message } = invoked.pop();
-    assert.deepEqual([name, target, timeout, timeoutMinutes, message], expected);
   }
 });
 
@@ -656,16 +592,10 @@ test('all three managed transports share discovery, verified callbacks and subtr
         return { name: agentId, agentPath: record.parentAgentId ? `${record.parentAgentId}/${agentId}` : agentId, state: 'running' };
       }) };
     },
-    wait(args) { return { events: [{ name: args.names?.[0], type: 'completed', message: String(args.timeoutSeconds) }] }; },
+    say(args) { return { name: args.name, taskKey: 'say-key', wakeCmd: 'fac-wait' }; },
     inspect(args) { return { name: args.name, state: 'running' }; },
-    status() { return { ready: true, backends: {} }; },
+    cancel(args) { return { action: 'stop', name: args.name, state: 'cancelled', accepted: true }; },
     manageTeam(args) { return { action: args.action, ok: true, name: args.name }; },
-    postBoard(args) { return { posted: true, seq: 9, message: { seq: 9, author: 'caller', text: args.message, routed: [] }, routed: [] }; },
-    readBoard() { return { rootOwnerId: ownerId, latestSeq: 3, messages: [
-      { seq: 1, authorAgentId: 'outside', author: 'outside', text: 'sibling', routed: [] },
-      { seq: 2, authorAgentId: 'codex-cli-child', author: 'codex-cli-child', text: 'child', routed: [] },
-      { seq: 3, authorAgentId: 'foreign-leaf', author: 'foreign-leaf', text: 'nephew-private', routed: [] },
-    ] }; },
   } });
   const listener = await startReportService({ store, port: 0, management });
   t.after(async () => { await listener.close(); store.close(); await rm(workspace, { recursive: true, force: true }); });
@@ -679,40 +609,37 @@ test('all three managed transports share discovery, verified callbacks and subtr
       assert.deepEqual(sorted(tools.map(tool => tool.name)), sorted([...publicNames, ...parentNames]), target);
       assertFlatToolSchemas(tools);
       assert.ok(tools.filter(tool => parentNames.includes(tool.name)).every(tool => tool.description.length < 45));
-      assert.equal((await call('fac_status', {})).ready, true);
-      assert.deepEqual((await call('fac_list', {})).items.map(item => item.name), [child.binding.agentId]);
-      assert.equal((await call('fac_inspect', { name: child.binding.agentId })).name, child.binding.agentId);
-      assert.equal((await call('fac_wait', { name: child.binding.agentId })).events[0].message, '45');
-      assert.equal((await call('fac_team', { action: 'resume', name: child.binding.agentId })).ok, true);
-      const board = await call('fac_board', {});
-      assert.deepEqual(board.messages.map(row => row.text), target === 'codex-cli' ? ['sibling', 'child'] : ['sibling']);
-      assert.equal(board.rootOwnerId, undefined);
-      assert.equal((await call('fac_board', { message: '@outside sibling sync' })).posted, true);
-      const outsideDispatch = await call('fac_run', { name: 'helper', message: 'scope', workdir: path.dirname(workspace) });
-      assert.equal(outsideDispatch.error.code, 'permission-denied');
-      assert.match(outsideDispatch.error.message, /ask the parent to dispatch from an authorized checkout/);
-      const childBridge = createCliCallbackServer({ ...child.binding, roster: store.location, token, port: listener.port,
-        env: { FUTUREAIDE_MANAGED_CLI: '1' } });
-      try {
-        const upward = payload(await childBridge.callTool('fac_board', { message: `@${binding.agentId} update` }));
-        assert.equal(upward.error.code, 'permission-denied');
-        assert.match(upward.error.message, /FAC_report\(\{ message, final: false \}\)/);
-      } finally { await childBridge.close(); }
+      assert.deepEqual((await call('FAC_team', {})).items.map(item => item.name), [child.binding.agentId]);
+      assert.equal((await call('FAC_team', { action: 'inspect', name: child.binding.agentId })).name, child.binding.agentId);
+      assert.equal((await call('FAC_say', { name: child.binding.agentId, message: 'urgent check' })).taskKey, 'say-key');
+      assert.equal((await call('FAC_team', { action: 'stop', name: child.binding.agentId })).state, 'cancelled');
+      assert.equal((await call('FAC_report', { message: 'progress' })).accepted, true);
+
+      // Subtree boundary denials
       for (const [name, args] of [
-        ['fac_list', { scope: 'all' }], ['futureaide_list_agents', { name: 'outside' }],
-        ['fac_wait', { name: 'outside' }], ['futureaide_wait_agents', { taskKeys: [outside.taskKey] }],
-        ['fac_inspect', { taskKey: outside.taskKey }], ['futureaide_inspect_agent', { name: 'outside' }],
-        ['futureaide_cancel_agent', { name: 'outside' }], ['futureaide_delete_agent', { name: 'outside' }],
-        ['fac_run', { name: 'outside/foreign-leaf', message: 'scope' }],
-        ['fac_team', { action: 'stop', name: 'outside' }],
-        ['fac_team', { action: 'kick', name: 'outside' }],
-        ['fac_team', { action: 'resume', name: 'outside' }],
-        ['fac_team', { action: 'reparent', name: child.binding.agentId, parent: 'outside' }],
-        ['fac_team', { action: 'strays' }], ['futureaide_cli_proxy', { action: 'bind', proxy: 'direct' }],
-        ['fac_board', { message: '@outside urgent hijack', urgent: true }],
-        ['fac_board', { message: '@foreign-leaf message' }], ['futureaide_board_post', { message: '@foreign-leaf message' }],
-      ]) assert.equal((await call(name, args)).error.code, 'permission-denied', `${target} ${name}`);
-      assert.equal((await call('report_parent', { message: 'progress' })).accepted, true);
+        ['FAC_team', { action: 'list', name: 'outside' }],
+        ['FAC_team', { action: 'inspect', name: 'outside' }],
+        ['FAC_say', { name: 'outside', message: 'hijack' }],
+        ['FAC_say', { name: 'outside/foreign-leaf', message: 'hijack' }],
+        ['FAC_run', { name: 'outside/foreign-leaf', message: 'scope' }],
+        ['FAC_team', { action: 'stop', name: 'outside' }],
+        ['FAC_team', { action: 'delete', name: 'outside' }],
+        ['FAC_team', { action: 'reparent', name: child.binding.agentId, parent: 'outside' }],
+      ]) assert.equal((await call(name, args)).error.code, 'permission-denied', `${target} ${name} ${JSON.stringify(args)}`);
+
+      // Removed legacy tools and actions rejected strictly
+      for (const [name, args, code] of [
+        ['fac_status', {}, 'unknown-tool'],
+        ['fac_list', {}, 'unknown-tool'],
+        ['fac_wait', { name: child.binding.agentId }, 'unknown-tool'],
+        ['fac_board', {}, 'unknown-tool'],
+        ['report_parent', { message: 'legacy' }, 'unknown-tool'],
+        ['FAC_team', { action: 'status' }, 'invalid-arguments'],
+        ['FAC_team', { action: 'kick', name: child.binding.agentId }, 'invalid-arguments'],
+        ['FAC_team', { action: 'resume', name: child.binding.agentId }, 'invalid-arguments'],
+        ['FAC_team', { action: 'strays' }, 'invalid-arguments'],
+      ]) assert.equal((await call(name, args)).error.code, code, `${target} ${name}`);
+
       const client = new Client({ name: 'managed-http', version: '1.0.0' });
       await client.connect(new StreamableHTTPClientTransport(new URL(listener.url), { requestInit: { headers: {
         authorization: `Bearer ${token}`, 'x-futureaide-caller': 'managed-cli', 'x-futureaide-roster-id': store.identity(),
@@ -722,8 +649,8 @@ test('all three managed transports share discovery, verified callbacks and subtr
       } } }));
       try {
         assert.deepEqual((await client.listTools()).tools, tools);
-        assert.equal((await contents(client, 'fac_inspect', { target: 'outside' })).error.code, 'permission-denied');
-        assert.equal((await contents(client, 'fac_wait', { name: child.binding.agentId })).events[0].message, '45');
+        assert.equal((await contents(client, 'FAC_team', { action: 'inspect', name: 'outside' })).error.code, 'permission-denied');
+        assert.equal((await contents(client, 'FAC_say', { name: child.binding.agentId, message: 'hi' })).taskKey, 'say-key');
       } finally { await client.close(); }
       const wrong = createCliCallbackServer({ ...binding, requestId: 'stale', roster: store.location,
         env: { FUTUREAIDE_MANAGED_CLI: '1' } });

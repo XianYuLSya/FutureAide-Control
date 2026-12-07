@@ -31,9 +31,9 @@ import { readRosterIdentity } from './readonly-roster-identity.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import { discoveryBudget, discoveryUnavailable, idleCleanupEnabled, observeDiscovery, pollDiscovery,
   shareDiscovery, untilAborted, verifiedTools } from './bootstrap-discovery.mjs';
-import { currentContractHeaders, v25ContractHeaders, isPublicTool, projectPublicTools, needsV25Directory, forwardCall, isForwardedFeedback,
-  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs,
-  SERVER_INSTRUCTIONS, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
+import { currentContractHeaders, projectPublicTools, forwardCall, isBatchDelete,
+  readOnlyCall, validatePublicToolArgs,
+  SERVER_INSTRUCTIONS, SERVER_VERSION } from './tool-contract.mjs';
 
 export const BOOTSTRAP_NAME = 'futureaide-report';
 export const BOOTSTRAP_VERSION = SERVER_VERSION;
@@ -100,8 +100,7 @@ const failure = (code, message, extra = {}) => ({ isError: true,
  * and a field that merely looks like one would be neither guaranteed to reach the
  * service nor honoured by it.
  */
-export const READ_ONLY_TOOLS = Object.freeze(['futureaide_status', 'futureaide_list_agents',
-  'futureaide_agent_changes', 'futureaide_inspect_agent']);
+export const READ_ONLY_TOOLS = Object.freeze(['FAC_team']);
 
 // The only health causes this bridge may copy into a tool answer. Other errors—
 // for example a transport failure from connectClient—may carry an arbitrary
@@ -115,7 +114,7 @@ const HEALTH_REASON_CODES = new Set([
 ]);
 
 export function mayRetry(name, args = {}) {
-  return !isWaitTool(name) && readOnlyCall(name, args);
+  return readOnlyCall(name, args);
 }
 
 /**
@@ -150,18 +149,12 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
   waitMs = DEFAULT_DISCOVERY_WAIT_MS, pollMs = 250, toolCheckMs = 45000, log = message => process.stderr.write(`[futureaide-report] ${message}\n`),
   load = loadConfig, status = readReportStatus, ensure = ensureBootstrapMonitor,
   storeFor,
-  connect = async (url, { signal, onStreamEnd, headers = currentContractHeaders } = {}) => {
+  connect = async (url, { signal, headers = currentContractHeaders } = {}) => {
     const client = new Client({ name: 'futureaide-report-bootstrap', version: '1.0.0' });
     const transport = new StreamableHTTPClientTransport(new URL(url), {
       requestInit: { headers },
-      ...(signal ? { fetch: async (input, init = {}) => {
-        const response = await fetch(input, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
-        let isWait = false;
-        try { const body = JSON.parse(init.body); isWait = body?.method === 'tools/call' && isWaitTool(body?.params?.name); } catch { /* not a wait */ }
-        if (!isWait || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) return response;
-        const body = response.body.pipeThrough(new TransformStream({ flush() { setTimeout(() => onStreamEnd?.(), 0); } }));
-        return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-      } } : {}),
+      ...(signal ? { fetch: async (input, init = {}) =>
+        fetch(input, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal }) } : {}),
     });
     try {
       await client.connect(transport, { signal });
@@ -275,14 +268,9 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
     }
   };
   const listAt = async budget => {
-    let tools = await listWithHeaders(budget, currentContractHeaders);
-    let headers;
-    if (tools && needsV25Directory(tools)) {
-      headers = v25ContractHeaders;
-      tools = await listWithHeaders(budget, headers);
-    }
+    const tools = await listWithHeaders(budget, currentContractHeaders);
     const published = tools && verifiedTools(projectPublicTools(tools));
-    if (published) return { tools, published, headers };
+    if (published) return { tools, published };
   };
   let signature;
   const publish = list => {
@@ -362,51 +350,14 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
   };
   const activeWaits = new Set();
   const routeCall = async (name, args, signal) => {
-    if ((isPublicTool(name) && !state.advertised) || requiresContractDiscovery(name, args)) await fetchTools(signal);
+    if (!state.advertised || ['FAC_run', 'FAC_say'].includes(name) || isBatchDelete(name, args)) await fetchTools(signal);
     const directory = state.advertised;
-    return { input: forwardCall(name, args, directory?.tools), headers: directory?.headers };
+    return { input: forwardCall(name, args, directory?.tools) };
   };
-  const invoke = async ({ input, headers }, options) => {
-    if (!headers) return state.client.callTool(input, undefined, options);
-    const client = await connect(state.url, { signal: lifetime.signal, headers });
-    try { return await client.callTool(input, undefined, options); }
-    finally { await client.close(); }
-  };
+  const invoke = async ({ input }, options) => state.client.callTool(input, undefined, options);
   const callTool = async (name, args = {}, extra = {}) => {
-    try { args = validateCurrentToolArgs(name, args); }
+    try { args = validatePublicToolArgs(name, args); }
     catch (error) { return failure(error.code, error.message, { operation: name }); }
-    if (isForwardedFeedback(name, args)) {
-      let sent = false;
-      let expired = false;
-      let timer;
-      const unknown = () => failure('write-outcome-unknown',
-        'This feedback may already have been saved. Ask the secretary to check the local feedback inbox; do not resend.',
-        { operation: name });
-      const unavailable = () => ({ content: [{ type: 'text', text: JSON.stringify({
-        saved: false, code: 'feedback-unavailable',
-      }) }] });
-      const timeout = new Promise(resolve => {
-        timer = setTimeout(() => {
-          expired = true;
-          resolve(sent ? unknown() : unavailable());
-        }, 2000);
-      });
-      const work = (async () => {
-        try {
-          await prepare();
-          const input = await routeCall(name, args, extra.signal);
-          if (expired) return;
-          sent = true;
-          return await invoke(input);
-        } catch (error) {
-          if (error?.code === 'invalid-arguments' || error?.code === 'surface-upgrade-required') return failure(error.code, error.message, { operation: name });
-          return sent ? unknown() : unavailable();
-        }
-      })();
-      const result = await Promise.race([work, timeout]);
-      clearTimeout(timer);
-      return result;
-    }
     try { await prepare(); }
     catch (error) {
       const cause = HEALTH_REASON_CODES.has(error?.cause) ? error.cause : undefined;
@@ -415,47 +366,8 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         cause ? { cause } : {});
     }
     let routed;
-    const callerSignal = AbortSignal.any([extra.signal, isWaitTool(name) ? inputSignal : undefined].filter(Boolean));
-    try { routed = await routeCall(name, args, callerSignal); }
+    try { routed = await routeCall(name, args, extra.signal); }
     catch (error) { return failure(error.code ?? 'report-service-unavailable', error.message, { operation: name }); }
-    if (isWaitTool(name)) {
-      const controller = new AbortController();
-      activeWaits.add(controller);
-      const abort = () => controller.abort(callerSignal.reason);
-      if (callerSignal.aborted) abort();
-      else callerSignal.addEventListener('abort', abort, { once: true });
-      let client;
-      try {
-        if (controller.signal.aborted) throw controller.signal.reason ?? new Error('Cancelled');
-        let streamEnded;
-        const ended = new Promise((_, reject) => { streamEnded = () => reject(new Error('Loopback response stream ended')); });
-        client = await connect(state.url, { signal: controller.signal, onStreamEnd: streamEnded, headers: routed.headers });
-        const lost = new Promise((_, reject) => {
-          client.onerror = error => reject(error);
-          client.onclose = () => reject(new Error('Loopback transport closed'));
-        });
-        const token = extra._meta?.progressToken;
-        return await Promise.race([client.callTool(routed.input, undefined, {
-          signal: controller.signal, timeout: MCP_WAIT_TRANSPORT_MS, maxTotalTimeout: MCP_WAIT_TRANSPORT_MS,
-          resetTimeoutOnProgress: true,
-          onprogress: progress => {
-            if (token !== undefined && !controller.signal.aborted) {
-              void extra.sendNotification?.({ method: 'notifications/progress', params: { ...progress, progressToken: token } }).catch(() => {});
-            }
-          },
-        }), lost, ended]);
-      } catch (error) {
-        if (callerSignal.aborted) throw error;
-        if (error?.code === -32001) throw error;
-        return failure('transport-lost', 'The wait transport was lost. Do not resend the task; check the original task reference.',
-          { operation: name, taskKeys: args.taskKeys, names: args.names, cause: error?.message ?? String(error) });
-      } finally {
-        callerSignal.removeEventListener('abort', abort);
-        controller.abort();
-        activeWaits.delete(controller);
-        try { await client?.close(); } catch { /* already closed */ }
-      }
-    }
     const exitRequestId = exitRequestFor(name, args);
     try {
       if (exitRequestId) routed.input._meta = { 'futureaide/exitRequestId': exitRequestId };
@@ -474,7 +386,7 @@ export async function startColdStartBridge({ configPath = process.env.DSH_CONTRO
         });
         return recovered ?? failure('write-outcome-unknown',
           'This call may already have been applied and its answer was lost. Do not resend it; '
-          + 'check the operation with status, list or inspect first.', { operation: name });
+          + 'check the operation with FAC_team (list or inspect) first.', { operation: name });
       }
       try {
         await prepare();

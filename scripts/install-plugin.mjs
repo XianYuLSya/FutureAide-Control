@@ -444,7 +444,7 @@ export async function installPlugin({
     installed: true, pluginId, packageRoot: sourceRoot, configFile,
     codex: { registered: true, cacheRoot, currentChatLoaded: false }, claude, antigravity, shims,
     ...(compactSwitch ? { compactSwitch } : {}),
-    next: 'Reload plugins or start a new Codex/Antigravity chat, then call FAC_team({ action: "status" }) or FAC_team({}). Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
+    next: 'Reload plugins or start a new Codex/Antigravity chat, then call FAC_team({}). Current chat loading and callback delivery are verified separately. In Claude, start a new chat: sessions that are already open do not load the new plugin.',
   };
 }
 

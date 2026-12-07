@@ -1059,7 +1059,7 @@ compactCurrentList.detail = (result, args = {}) => publicMemberDetail((result.sc
 
 export function compactCurrentTeam(result, args = {}) {
   const action = result.action ?? args.action;
-  if (action === 'kick' && Array.isArray(result.items)) return publicMemberDetail(result);
+  if ((action === 'delete' || action === 'kick') && Array.isArray(result.items)) return publicMemberDetail(result);
   if (action === 'stop') return { action, name: result.name, state: result.state, accepted: result.accepted,
     ...(result.queued ? { queued: true } : {}), ...errorFields(result) };
   if (action === 'priority') return { action, name: result.name, priority: result.priority, updated: result.updated, ...errorFields(result) };

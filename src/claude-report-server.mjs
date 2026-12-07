@@ -1,7 +1,7 @@
 import { activeManagedRequestId } from './roster-store.mjs';
 import { managedTokenFile, verifyManagedCaller, callableNames } from './managed-cli-policy.mjs';
-import { CONTRACT_HEADER, CURRENT_CONTRACT, CURRENT_SURFACE, FAC_SURFACE, LEGACY_SURFACE, SERVER_INSTRUCTIONS, SERVER_VERSION, SURFACE_HEADER,
-  canonicalToolName, isWaitTool, isWakeConversationId, V25_SERVER_INSTRUCTIONS } from './tool-contract.mjs';
+import { CURRENT_CONTRACT, FAC_SURFACE, SERVER_INSTRUCTIONS, SERVER_VERSION,
+  isWakeConversationId } from './tool-contract.mjs';
 // Loopback management tool surface for Claude Desktop sessions.
 //
 // One narrow job: serve the shared name-addressed management tools (`fac_*`)
@@ -579,7 +579,7 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
     try { body = await readBody(req); }
     catch (error) { sendJson(res, 400, { error: { code: error.code ?? 'invalid-request', message: error.message } }); return; }
     if (isManagedCliRequest) {
-      const allowFinal = body?.method === 'tools/call' && canonicalToolName(body.params?.name) === 'report_parent'
+      const allowFinal = body?.method === 'tools/call' && body.params?.name === 'FAC_report'
         && body.params.arguments?.final === true;
       try { caller = verifyManagedCaller(store, managedBinding, { allowFinal }); }
       catch (error) {
@@ -598,19 +598,12 @@ export async function startHttpService({ port = DEFAULT_PORT, host = '127.0.0.1'
         }) }] } });
       return;
     }
-    const requestedSurface = headerString(req.headers, SURFACE_HEADER);
-    const surface = requestedSurface === CURRENT_SURFACE ? CURRENT_SURFACE
-      : requestedSurface === LEGACY_SURFACE || (!requestedSurface && isManagedCliRequest) ? LEGACY_SURFACE : FAC_SURFACE;
-    const contract = surface === FAC_SURFACE || headerString(req.headers, CONTRACT_HEADER) === CURRENT_CONTRACT
-      ? CURRENT_CONTRACT : null;
-    const isWait = body?.method === 'tools/call' && isWaitTool(body?.params?.name);
     const waitController = new AbortController();
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !isWait });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     // Only a verified caller gets a surface; an unidentified peer gets nothing.
     const mcp = caller
       ? createClaudeReportServer({ resolveCaller: async () => caller,
-        instructions: surface === FAC_SURFACE ? instructions : V25_SERVER_INSTRUCTIONS,
-        management, surface, contract, waitSignal: waitController.signal,
+        instructions, management, surface: FAC_SURFACE, contract: CURRENT_CONTRACT, waitSignal: waitController.signal,
         ...(isManagedCliRequest ? { managedCaller: caller } : {}) })
       : createUnavailableReportServer();
     const close = () => { if (!res.writableFinished) waitController.abort(); void transport.close().catch(() => {}); void mcp.close().catch(() => {}); };

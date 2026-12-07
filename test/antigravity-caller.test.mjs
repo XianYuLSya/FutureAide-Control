@@ -275,7 +275,7 @@ test('antigravity-caller-bootstrap respects --no-cold-start and never spawns mon
   assert.equal(bridge.ready, false);
   assert.equal(ensureCalled, 0);
 
-  const result = await bridge.callTool('fac_status', {}, {
+  const result = await bridge.callTool('FAC_team', {}, {
     params: { _meta: { 'antigravity.google/conversation_id': 'conv-offline' } },
   }, {});
   assert.equal(result.isError, true);
@@ -315,7 +315,7 @@ test('antigravity-caller-bootstrap wakes shared monitor on demand when coldStart
         runtimeDir: stateDir,
         antigravityCallerTokenFile: tokenFile,
         management: ({ server }) => {
-          server.registerTool('futureaide_status', { description: 'Status', inputSchema: {} }, async () => ({
+          server.registerTool('FAC_team', { description: '查管成员。', inputSchema: {} }, async () => ({
             content: [{ type: 'text', text: JSON.stringify({ ok: true, woken: true }) }],
           }));
         },
@@ -333,7 +333,7 @@ test('antigravity-caller-bootstrap wakes shared monitor on demand when coldStart
   assert.equal(bridge.ready, true);
   assert.equal(bridge.tools, 1);
 
-  const res = await bridge.callTool('fac_status', {}, {
+  const res = await bridge.callTool('FAC_team', {}, {
     params: { _meta: { 'antigravity.google/conversation_id': 'conv-woken' } },
   }, {});
   assert.equal(res.isError, undefined);
@@ -356,7 +356,7 @@ test('antigravity-caller-bootstrap resolves workspace via MCP roots/list and str
     antigravityCallerTokenFile: tokenFile,
     resolveCaller: async () => { throw Object.assign(new Error('not claude'), { code: 'caller-unresolved' }); },
     management: ({ server, trusted }) => {
-      server.registerTool('futureaide_wait_agents', { description: 'Wait', inputSchema: {} }, async (_args, extra) => {
+      server.registerTool('FAC_team', { description: '查管成员。', inputSchema: {} }, async (_args, extra) => {
         const ctx = await trusted();
         seenWorkspace = ctx.workspace;
         const progressToken = extra?._meta?.progressToken;
@@ -396,7 +396,7 @@ test('antigravity-caller-bootstrap resolves workspace via MCP roots/list and str
 
   const progressUpdates = [];
   const callRes = await client.callTool(
-    { name: 'futureaide_wait_agents', arguments: {} },
+    { name: 'FAC_team', arguments: {} },
     undefined,
     { onprogress: p => progressUpdates.push(p) },
   );
@@ -471,20 +471,26 @@ test('Antigravity caller works end-to-end against createScopedAgents status & li
   const metaReq = { params: { _meta: { 'antigravity.google/conversation_id': 'conv-live-001' } } };
   assert.equal((await bridge.listRemoteTools(metaReq)).ok, true);
   assert.equal(bridge.ready, true);
-  assert.equal(bridge.tools, 3);
-  const currentStatusRes = await bridge.callTool('FAC_team', { action: 'status', detail: true }, metaReq, {});
-  const currentStatusBody = JSON.parse(currentStatusRes.content[0].text);
-  assert.deepEqual(Object.keys(currentStatusBody).sort(), ['backends', 'capacity', 'ready']);
-  const statusRes = await bridge.callTool('fac_status', { detail: true }, metaReq, {});
-  const statusBody = JSON.parse(statusRes.content[0].text);
-  assert.deepEqual(Object.keys(statusBody).sort(), ['backends', 'capacity', 'ready']);
-  assert.ok(Array.isArray(statusBody.backends));
-  assert.equal(typeof statusBody.ready, 'boolean');
+  assert.equal(bridge.tools, 4);
 
-  const listRes = await bridge.callTool('futureaide_list_agents', {}, metaReq, {});
+  const listRes = await bridge.callTool('FAC_team', {}, metaReq, {});
   assert.equal(listRes.isError, undefined);
   const listBody = JSON.parse(listRes.content[0].text);
   assert.deepEqual(listBody.items, []);
+
+  const missingSay = await bridge.callTool('FAC_say', { name: 'absent-member', message: 'ping' }, metaReq, {});
+  assert.equal(missingSay.isError, true);
+  assert.equal(JSON.parse(missingSay.content[0].text).error.code, 'agent-not-found');
+
+  const removedStatus = await bridge.callTool('FAC_team', { action: 'status' }, metaReq, {});
+  assert.equal(removedStatus.isError, true);
+  assert.equal(JSON.parse(removedStatus.content[0].text).error.code, 'invalid-arguments');
+
+  for (const legacy of ['fac_status', 'futureaide_list_agents']) {
+    const rejected = await bridge.callTool(legacy, {}, metaReq, {});
+    assert.equal(rejected.isError, true);
+    assert.equal(JSON.parse(rejected.content[0].text).error.code, 'unknown-tool');
+  }
 });
 
 test('installAntigravityPlugin stages plugin.json, mcp_config.json, and skills without touching config.json', async t => {

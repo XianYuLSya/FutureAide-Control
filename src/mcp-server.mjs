@@ -1,154 +1,58 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { z } from 'zod';
 import { loadConfig, maintenanceConfigPath } from './config.mjs';
 import { boundedOutput } from './control-errors.mjs';
 import { createScopedAgents } from './scoped-agents.mjs';
 import { createMcpDiagnostics } from './mcp-diagnostics.mjs';
-import { TRUSTED_CALLER, trustedCaller, callingThread } from './calling-context.mjs';
-import { feedbackRecordError, submitFeedback } from './feedback-client.mjs';
+import { TRUSTED_CALLER } from './calling-context.mjs';
 import { monitorAlive } from './shared-monitor.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import {
   compactAnswer,
-  compactBoardPost,
-  compactBoardRead,
   compactChanges,
-  compactCreate,
-  compactInspect,
-  compactList,
+  compactCurrentInspectMessages,
   compactCurrentList,
   compactCurrentTeam,
-  compactCurrentWait,
-  compactInspectSummary,
   compactInspectReport,
-  compactCurrentInspectMessages,
+  compactInspectSummary,
   compactRun,
-  compactBatchReceipts,
-  compactSend,
-  compactStatus,
-  compactTeamManage,
-  compactWait,
   publicMemberDetail,
 } from './tool-view.mjs';
 import { CODEX_REPORT_SURFACE_ENV, PARENT_CALLBACKS } from './report-contract.mjs';
 import { createCliCallbackServer, ReleasingStdioServerTransport, runCliCallbackBridge } from './cli-callback-bridge.mjs';
-import { authorizeManagedTool, callableNames, discoverable, managedBindingFromEnv, restrictManagedBoard,
-  restrictManagedRoster, verifyManagedCaller } from './managed-cli-policy.mjs';
-import { normalizeQuestionIds } from './cli-question-selection.mjs';
-import { bareReportId } from './scoped-projections.mjs';
-import { CURRENT_SURFACE, FAC_SURFACE, LEGACY_SURFACE, PUBLIC_TOOLS, V25_TOOLS, LEGACY_TOOLS, RETIRED_TOOLS,
-  canonicalToolName, publicToolName, resolveTeamAction, v25ToolDefinition,
-  CURRENT_CONTRACT, SERVER_INSTRUCTIONS, SERVER_VERSION, currentAnswerSchema, currentInspectSchema, currentTeamSchema, memberSelection,
-  MCP_WAIT_SECONDS, PUBLIC_TOOL_DEFINITIONS, MANAGED_TOOL_DEFINITIONS, PARENT_TOOL_DEFINITIONS,
-  askParentSchema, reportParentSchema, managedFeedbackSchema,
-  answerSchema, boardSchema, changesSchema, createSchema, deleteSchema, diagnosticTool, inspectSchema,
-  legacyBoardPostSchema, legacyBoardReadSchema, legacyFeedbackSchema, legacyInspectSchema, legacyRunSchema,
-  legacyTeamSchema, legacyWaitSchema, listSchema, managedRunSchema, normalizeForwardedAliases, proxySchema, publicAnswerSchema,
-  isBatchKick, publicTool, readOnlyCall, reportSchema,
-  runSchema, sendSchema, statusSchema, stopSchema, teamSchema, validateToolArgs, waitNames, waitSchema } from './tool-contract.mjs';
-
-const recentErrors = new Map();
-
+import { authorizeManagedTool, callableNames, discoverable, managedBindingFromEnv, restrictManagedRoster,
+  verifyManagedCaller } from './managed-cli-policy.mjs';
+import {
+  CURRENT_CONTRACT,
+  CURRENT_SURFACE,
+  MANAGED_TOOL_DEFINITIONS,
+  PARENT_TOOL_DEFINITIONS,
+  PUBLIC_TOOLS,
+  PUBLIC_TOOL_DEFINITIONS,
+  SERVER_INSTRUCTIONS,
+  SERVER_VERSION,
+  askParentSchema,
+  isBatchDelete,
+  isParentCallbackTool,
+  parseInput,
+  publicAnswerSchema,
+  publicRunSchema,
+  publicSaySchema,
+  publicTeamSchema,
+  readOnlyCall,
+  reportParentSchema,
+  resolveTeamAction,
+} from './tool-contract.mjs';
 
 const publicDefinitions = new Map([...PUBLIC_TOOL_DEFINITIONS, ...PARENT_TOOL_DEFINITIONS].map(tool => [tool.name, tool]));
 const managedDefinitions = new Map(MANAGED_TOOL_DEFINITIONS.map(tool => [tool.name, tool]));
-const feedbackTools = new Set(['feedback', 'futureaide_feedback']);
-const dispatchScope = Symbol.for('futureaide.feedbackDispatchScope');
-
-function errorScope(extra, name) {
-  const caller = trustedCaller(extra);
-  const identity = caller ? caller.source + ':' + (caller.conversationId ?? caller.nativeSessionId) : 'codex:' + callingThread(extra);
-  return identity + ':' + (name ?? '') + ':' + (extra.feedbackScope ?? '');
-}
-
-function rememberError(extra, name, tool, error) {
-  if (typeof error?.code !== 'string') return;
-  try {
-    const key = errorScope(extra, name);
-    recentErrors.delete(key);
-    recentErrors.set(key, {
-      tool, code: error.code,
-      ...(Number.isInteger(error.httpStatus) ? { httpStatus: error.httpStatus } : {}),
-      at: new Date().toISOString(),
-    });
-    while (recentErrors.size > 500) recentErrors.delete(recentErrors.keys().next().value);
-  } catch { /* No trusted identity means there is no safe cache key. */ }
-}
-
-function recentError(extra, name) {
-  try {
-    const value = recentErrors.get(errorScope(extra, name));
-    return value && Date.now() - Date.parse(value.at) <= 900000 ? value : null;
-  } catch { return null; }
-}
-
-function applyDispatchScope(extra) {
-  const binding = extra[dispatchScope];
-  if (binding) extra.feedbackScope = [binding.agentId, binding.taskId ?? ''].join(':');
-}
-function forwardCreationArgs({
-  detail: _detail, role: cachedRole, role_tier: _roleTier, name: explicitName,
-  worktree: wt, workspace_mode, client, target = client, tasks, ...rest
-}) {
-  const effectiveName = explicitName?.trim() ? explicitName : !tasks ? cachedRole?.trim() : undefined;
-  return {
-    ...rest,
-    ...(effectiveName !== undefined ? { name: effectiveName } : {}),
-    ...(target === undefined ? {} : { target }),
-    ...(wt !== undefined
-      ? { worktree: wt, workspaceMode: wt ? 'worktree' : 'inherit' }
-      : (workspace_mode !== undefined ? { workspaceMode: workspace_mode } : {})),
-    ...(tasks ? { tasks: tasks.map(forwardCreationArgs) } : {}),
-  };
-}
-
-function runSingleOrBatch(service, args, extra, surface) {
-  if ((args.tasks ?? [args]).some(item => !(item.name?.trim() || item.role?.trim()) || !item.message?.trim())) {
-    throw Object.assign(new Error('Provide name and message for each dispatch.'), { code: 'invalid-arguments' });
-  }
-  return service.run(forwardCreationArgs(args), extra, { surface });
-}
 
 // Compact views are small by construction; this keeps boundedOutput's guarantee that
 // one answer can never exceed the transport-sized limit, without paying for indentation.
 // A view may offer a smaller answer still (a roster reduced to its size), which beats
 // collapsing every entry into one unreadable preview.
 const COMPACT_MAXIMUM = 40000;
-
-async function waitForAgents(service, args, extra, surface) {
-  const options = {
-    names: waitNames(args),
-    taskKeys: args.taskKeys,
-    after: args.after,
-    timeoutSeconds: args.timeout_seconds ?? MCP_WAIT_SECONDS,
-    ...(surface === CURRENT_SURFACE ? { surface, followChain: args.followChain } : {}),
-    ...(args.barrier !== undefined ? { barrier: args.barrier } : {}),
-    ...(extra.contract === CURRENT_CONTRACT && args.barrier === undefined ? { barrier: 'all' } : {}),
-  };
-  const token = extra?._meta?.progressToken;
-  if (options.timeoutSeconds === 0 || token == null || !extra.sendNotification) return service.wait(options, extra);
-
-  const started = performance.now();
-  let pending = false;
-  const heartbeat = () => {
-    if (pending || extra.signal?.aborted) return;
-    pending = true;
-    const elapsed = (performance.now() - started) / 1000;
-    void extra.sendNotification({ method: 'notifications/progress', params: {
-      progressToken: token, progress: elapsed, message: 'Waiting for a subagent report or question.',
-    } }).catch(() => {}).finally(() => { pending = false; });
-  };
-  heartbeat();
-  const idleMs = Number(process.env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT);
-  const intervalMs = Number.isFinite(idleMs) && idleMs > 0
-    ? Math.max(1, Math.min(30000, Math.floor(idleMs / 2))) : 30000;
-  const timer = setInterval(heartbeat, intervalMs);
-  timer.unref();
-  try { return await service.wait(options, extra); }
-  finally { clearInterval(timer); }
-}
 
 const toolRegistries = new WeakMap();
 const replyError = (code, message) => ({
@@ -163,30 +67,19 @@ function registryFor(mcp) {
   toolRegistries.set(mcp, registry);
   mcp.server.registerCapabilities({ tools: { listChanged: true } });
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: registry.visible().map(name => tools.get(canonicalToolName(name))?.definition).filter(Boolean),
+    tools: registry.visible().map(name => tools.get(name)?.definition).filter(Boolean),
   }));
   mcp.server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
-    const { name: requestedName, arguments: rawArgs = {} } = request.params;
-    const name = canonicalToolName(requestedName);
-    const retired = retiredCall(requestedName, rawArgs, registry.retired);
-    if (retired) return replyError(retired, 'This legacy target or tool surface has been retired.');
+    const { name, arguments: rawArgs = {} } = request.params;
     const tool = tools.get(name);
     if (!tool) return replyError('unknown-tool', `Unknown tool: ${name}`);
     try {
-      return tool.handle(validateToolArgs(name, rawArgs, tool.schema), extra);
+      return tool.handle(parseInput(tool.schema, rawArgs), extra);
     } catch (error) {
       return replyError(error.code ?? 'invalid-arguments', error.message);
     }
   });
   return registry;
-}
-
-function retiredCall(tool, args, retiredSurface) {
-  if (['futureaide_list_agents', 'futureaide_cancel_agent'].includes(tool)
-      && (retiredSurface || Object.hasOwn(args, 'workspace') || Object.hasOwn(args, 'agent_id'))) return 'target-retired';
-  if (tool === 'futureaide_wait' && (retiredSurface || ['session_id', 'request_id', 'after_seq'].some(key => Object.hasOwn(args, key)))) return 'target-retired';
-  if (RETIRED_TOOLS.includes(tool) || (retiredSurface && tool.startsWith('futureaide_'))) return 'legacy-surface-retired';
-  return undefined;
 }
 
 function compactOutput(value, smaller) {
@@ -198,61 +91,28 @@ function compactOutput(value, smaller) {
     hint: 'Request fewer messages or fewer names.' });
 }
 
-/**
- * Wrap one tool registration: resolve the service, hand the handler a trusted
- * caller context, and keep the existing result/error shape on every surface.
- * @param {object} server MCP server to register on.
- * @param {{service: Function|object, extraFor?: Function, diagnostics?: object}} options
- */
-function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics, toolNames, contract, managed, surface = FAC_SURFACE } = {}) {
+function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics, toolNames, managed } = {}) {
   const resolve = typeof service === 'function' ? service : async () => service;
   const { tools } = registryFor(server);
   const definitions = managed ? managedDefinitions : publicDefinitions;
-  return (tool, description, inputSchema, action, readOnly = false, destructive = false, view) => {
+  return (tool, schema, action, view) => {
     if (toolNames && !toolNames.includes(tool)) return;
-    const schema = inputSchema instanceof z.ZodObject ? inputSchema : z.strictObject(inputSchema);
-    const current = contract === CURRENT_CONTRACT && V25_TOOLS.includes(tool);
-    const publicDefinition = definitions.get(publicToolName(tool));
-    const definition = (surface === CURRENT_SURFACE && (current || !tool.startsWith('futureaide_'))
-      ? v25ToolDefinition(publicDefinition ?? { name: tool }, managed)
-      : (publicDefinition && (current || !tool.startsWith('futureaide_')) ? publicDefinition : undefined))
-      ?? publicTool(tool, description, ['futureaide_answer', 'futureaide_answer_agent'].includes(tool) ? publicAnswerSchema : schema,
-        { readOnly, destructive });
+    const definition = definitions.get(tool);
+    if (!definition) throw new Error(`Missing tool definition for ${tool}`);
     const handle = async (args, extra) => {
       const finished = diagnostics?.tool(tool, extra);
-      const effectiveTool = diagnosticTool(tool, args);
-      const isFeedback = feedbackTools.has(effectiveTool);
-      const deadline = isFeedback ? Date.now() + 2000 : undefined;
-      let trusted;
       try {
-        if (isFeedback) {
-          let timer;
-          let identity;
-          try {
-            identity = await Promise.race([
-              Promise.resolve().then(() => extraFor(extra)),
-              new Promise(resolve => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())); }),
-            ]);
-          } finally { clearTimeout(timer); }
-          if (!identity || Date.now() >= deadline) {
-            return { content: [{ type: 'text', text: JSON.stringify({ saved: false, code: 'feedback-unavailable' }) }] };
-          }
-          trusted = { ...identity, feedbackDeadline: deadline };
-        } else {
-          trusted = { ...((await extraFor(extra)) ?? extra) };
-        }
-        if (current) trusted.contract = CURRENT_CONTRACT;
-
-        const teamAction = current && tool === 'futureaide_team' ? resolveTeamAction(args) : undefined;
-        const isInspectCall = tool === 'futureaide_inspect' || teamAction === 'inspect';
-        const isListCall = ['futureaide_list', 'futureaide_list_agents'].includes(tool) || teamAction === 'list';
-        const exitSummary = current && isInspectCall && (args.view ?? 'summary') === 'summary';
+        const trusted = { ...((await extraFor(extra)) ?? extra), contract: CURRENT_CONTRACT };
+        const teamAction = tool === 'FAC_team' ? resolveTeamAction(args) : undefined;
+        const isInspectCall = teamAction === 'inspect';
+        const isListCall = teamAction === 'list';
+        const exitSummary = isInspectCall && (args.view ?? 'summary') === 'summary';
         const originalExit = exitSummary && trusted._meta?.['futureaide/inspectExitRequestId'] !== undefined;
-        const batchKick = current && isBatchKick(tool, args);
+        const batchDelete = isBatchDelete(tool, args);
+
         const authorize = resolved => {
           const caller = trusted[TRUSTED_CALLER];
-          if (caller?.source === 'managed-cli' && batchKick) {
-            // The team service applies the original scalar policy to each batch item.
+          if (caller?.source === 'managed-cli' && batchDelete) {
             if (!caller.ownerId || !caller.workspace) {
               throw Object.assign(new Error('The managed caller binding is incomplete. Reopen the active dispatch.'), { code: 'permission-denied' });
             }
@@ -266,250 +126,137 @@ function toolRegistrar(server, { service, extraFor = extra => extra, diagnostics
             trusted[TRUSTED_CALLER] = verified;
           } else if (caller?.source === 'managed-cli') {
             const store = resolved.store;
-            const emptyInspectArgs = tool === 'futureaide_team' ? { action: 'inspect' } : {};
+            const emptyInspectArgs = { action: 'inspect' };
             try {
-              // The original request can outlive its member. The service verifies its receipt owner.
               trusted[TRUSTED_CALLER] = authorizeManagedTool(store, caller, tool, originalExit ? emptyInspectArgs : args, trusted);
             } catch (error) {
-              const { name, target, taskKey } = exitSummary ? memberSelection(args) : {};
-              if (error.code !== 'permission-denied' || taskKey || (name && target && name !== target)
-                  || !(name || target)) throw error;
+              if (error.code !== 'permission-denied' || !exitSummary || typeof args.name !== 'string' || !args.name) throw error;
               const verified = authorizeManagedTool(store, caller, tool, emptyInspectArgs, trusted);
-              if (!store.listExitReceipts?.(verified.ownerId, name ?? target, verified.callerAgentId).length) throw error;
+              if (!store.listExitReceipts?.(verified.ownerId, args.name, verified.callerAgentId).length) throw error;
               trusted[TRUSTED_CALLER] = verified;
             }
           }
-          if (!readOnlyCall(tool, args) && !['ask_parent', 'report_parent', 'feedback', 'futureaide_answer', 'futureaide_answer_agent'].includes(tool)) {
+          if (!readOnlyCall(tool, args) && !isParentCallbackTool(tool) && tool !== 'FAC_answer') {
             resolved.store?.assertIntakeOpen?.();
           }
         };
-        let result;
-        if (isFeedback) {
-          let timer;
-          let started = false;
-          const work = (async () => {
-            const resolved = await resolve();
-            if (Date.now() >= deadline) return { saved: false, code: 'feedback-unavailable' };
-            authorize(resolved);
-            trusted.feedbackScope = resolved.feedbackScope?.(effectiveTool, args, trusted) ?? '';
-            started = true;
-            return action(resolved, args, trusted);
-          })();
-          const timeout = new Promise(done => {
-            timer = setTimeout(() => done(started
-              ? { saved: null, code: 'feedback-outcome-unknown' }
-              : { saved: false, code: 'feedback-unavailable' }), Math.max(0, deadline - Date.now()));
-          });
-          try { result = await Promise.race([work, timeout]); }
-          finally { clearTimeout(timer); }
-        } else {
-          const resolved = await resolve();
-          authorize(resolved);
-          trusted.feedbackScope = resolved.feedbackScope?.(tool, args, trusted) ?? '';
-          result = await action(resolved, args, trusted);
-          const caller = trusted[TRUSTED_CALLER];
-          if (caller?.source === 'managed-cli') {
-            if (isListCall) result = restrictManagedRoster(resolved.store, caller, result);
-            if (tool === 'futureaide_board_read' || (tool === 'futureaide_board' && args.message === undefined)) {
-              result = restrictManagedBoard(resolved.store, caller, result);
-            }
-          }
+
+        const resolved = await resolve();
+        authorize(resolved);
+        let result = await action(resolved, args, trusted);
+        const caller = trusted[TRUSTED_CALLER];
+        if (caller?.source === 'managed-cli' && isListCall) {
+          result = restrictManagedRoster(resolved.store, caller, result);
         }
-        if (!isFeedback && result?.error) {
-          applyDispatchScope(trusted);
-          rememberError(trusted, args?.name ?? result?.name, effectiveTool, result.error);
-        }
-        // isError is read from the full result: a compact view must never hide a real failure.
-        // A view may also shape the detail answer (inspect's node filter lives there),
-        // so both paths receive the arguments.
-        const fullReport = current && isInspectCall
+
+        const fullReport = isInspectCall
           && (args.view === 'report' || (!args.view && (result?.archived === true || result?.report)));
-        const waitResult = tool === 'futureaide_wait' || tool === 'futureaide_wait_agents';
-        const detailed = !current && args?.detail === true;
-        const payload = () => detailed
-          ? publicMemberDetail(view?.detail ? view.detail(result, args) : result)
-          : (view ? view(result, args) : publicMemberDetail(result));
+        const payload = () => (view ? view(result, args) : publicMemberDetail(result));
         const text = fullReport ? JSON.stringify(compactInspectReport(result))
-          : originalExit ? JSON.stringify(payload())
-          : waitResult || (batchKick && Array.isArray(result?.items)) ? JSON.stringify(payload())
-          : result?.batch === true && Array.isArray(result.items)
-          && ['futureaide_run', 'futureaide_run_agent'].includes(tool)
-          ? compactOutput(payload(), () => compactBatchReceipts(result, { current }))
-          : !view || detailed ? boundedOutput(payload())
+          : originalExit || (batchDelete && Array.isArray(result?.items)) ? JSON.stringify(payload())
+          : !view ? boundedOutput(payload())
           : compactOutput(payload(), view.reduced ? () => view.reduced(result, args) : undefined);
-        const memberError = current && isInspectCall && result?.state === 'failed' && result?.name;
-        return { content: [{ type: 'text', text }],
-          ...((result?.error && !memberError) || result?.ok === false || result?.ready === false || result?.created === false || (result?.deleted === false && result?.queued !== true) ? { isError: true } : {}) };
+        const memberError = isInspectCall && result?.state === 'failed' && result?.name;
+        return {
+          content: [{ type: 'text', text }],
+          ...((result?.error && !memberError) || result?.ok === false || result?.ready === false
+            || result?.created === false || (result?.deleted === false && result?.queued !== true) ? { isError: true } : {}),
+        };
       } catch (error) {
-        if (trusted && !isFeedback) {
-          applyDispatchScope(trusted);
-          rememberError(trusted, args?.name, effectiveTool, {
-            code: error?.code ?? 'operation-failed', httpStatus: error?.httpStatus,
-          });
-        }
-        const failure = { code: error.code ?? 'operation-failed',
-          message: isFeedback ? 'Feedback could not be submitted.' : error.message };
-        if (['futureaide_wait_agents', 'futureaide_wait'].includes(tool) && error.requestId) failure.requestId = error.requestId;
-        if (tool === 'futureaide_wait' && error.code === 'wait-use-cli') failure.wakeCmd = error.wakeCmd;
-        return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: failure }) }] };
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: { code: error.code ?? 'operation-failed', message: error.message } }) }],
+        };
       } finally { finished?.(); }
     };
     tools.set(tool, { schema, definition, handle });
   };
 }
 
-/**
- * Install the scoped calls on the verified stdio or loopback connection. Listing
- * projects the negotiated names while authorized cached aliases stay callable.
- * @param {object} server MCP server to register on.
- * @param {{service: Function|object, extraFor?: Function, diagnostics?: object}} options
- */
 export function registerScopedTools(server, options = {}) {
-  const surface = options.surface ?? FAC_SURFACE;
-  const contract = Object.hasOwn(options, 'contract') ? options.contract : CURRENT_CONTRACT;
-  const current = surface !== LEGACY_SURFACE && contract === CURRENT_CONTRACT;
-  const register = toolRegistrar(server, { ...options, surface, contract: current ? CURRENT_CONTRACT : undefined });
+  const register = toolRegistrar(server, options);
   const registry = registryFor(server);
-  registry.visible = () => options.visibleTools ?? (surface === FAC_SURFACE ? PUBLIC_TOOLS : surface === LEGACY_SURFACE ? LEGACY_TOOLS : V25_TOOLS);
-  // Only genuinely read-only tools use this: a creation or dispatch must keep its
-  // own annotations, or a host might auto-approve a write as a read.
-  const registerView = (tool, description, inputSchema, action, view) =>
-    register(tool, description, inputSchema, action, true, false, view);
-  register('futureaide_feedback', '在本地记录插件故障或使用问题。', legacyFeedbackSchema, (s, a, e) => s.submitCallerFeedback(a, e, recentError(e, a.name), e.feedbackDeadline));
-  registerView('futureaide_status', '查看调用方验证状态、后端就绪状态、代理路由和可用模型 ID。',
-    statusSchema, (s, _a, e) => s.status(e),
-    current ? (result, args) => compactStatus(result, { authSummary: args.detail !== true }) : compactStatus);
-  register('futureaide_cli_proxy', '查看或绑定无头 codex-cli、claude-cli 和 agy-cli 的代理路由。', proxySchema, (s, a, e) => s.manageCliProxy({
-    action: a.action ?? 'status',
-    target: a.target ?? 'all',
-    ...(a.proxy !== undefined ? { proxy: a.proxy } : {}),
-  }, e));
-  register('futureaide_run_agent', '向指定子代理派发任务。', legacyRunSchema,
-    (s, a, e) => runSingleOrBatch(s, a, e, LEGACY_SURFACE), false, false, compactRun);
-  register('futureaide_run', '向子代理派发任务。', options.managed ? managedRunSchema : runSchema,
-    (s, a, e) => runSingleOrBatch(s, a, e, CURRENT_SURFACE),
-    false, false, result => compactRun(result, { current }));
-  register('futureaide_create_agent', '预留指定名称的子代理。', createSchema, (s, a, e) => {
-    if (!a.name?.trim() && !a.role?.trim()) throw Object.assign(new Error('Provide a member name.'), { code: 'invalid-arguments' });
-    return s.create(forwardCreationArgs(a), e);
-  }, false, false, compactCreate);
-  register('futureaide_send_agent', '向现有子代理发送任务或补充信息。', sendSchema, (s, a, e) => s.send({ name: a.name, message: a.message, ...(a.model !== undefined ? { model: a.model } : {}), ...(a.effort !== undefined ? { effort: a.effort } : {}), ...(a.mode !== undefined ? { mode: a.mode } : {}) }, e, { surface: LEGACY_SURFACE }), false, false, compactSend);
-  const answer = (s, args, e) => {
-    const a = normalizeForwardedAliases('futureaide_answer', args);
-    const questionIds = normalizeQuestionIds({ questionId: a.question_id, questionIds: a.questionIds });
-    return s.answer({ ...memberSelection(a), message: a.message, ...(questionIds ? { questionIds } : {}) }, e);
-  };
-  for (const tool of ['futureaide_answer_agent', 'futureaide_answer']) {
-    const modern = current && tool === 'futureaide_answer';
-    register(tool, '回答指定成员的待答问题。',
-      modern ? currentAnswerSchema : answerSchema, answer, false, false, result => compactAnswer(result, { current: modern }));
-  }
-  const list = (s, a, e, selectedSurface) => {
-    const selectedName = a.name ?? a.agent;
-    return s.list(e, {
-      ...(selectedSurface === CURRENT_SURFACE ? { surface: selectedSurface } : {}),
-      ...(a.scope !== undefined ? { scope: a.scope } : {}),
-      ...(selectedName !== undefined ? { name: selectedName } : {}),
-      ...(a.state !== undefined ? { state: a.state } : {}),
-    });
-  };
-  registerView('futureaide_list_agents', '按团队、成员或调用方列出子代理。', listSchema, list, compactList);
-  registerView('futureaide_list', '列出团队成员及其活动。', listSchema,
-    (s, a, e) => list(s, a, e, CURRENT_SURFACE), compactCurrentList);
-  const wait = (service, args, extra, selectedSurface) => waitForAgents(service, args, options.inputSignal ? {
-    ...extra, signal: AbortSignal.any([extra.signal, options.inputSignal].filter(Boolean)),
-  } : extra, selectedSurface);
-  registerView('futureaide_wait_agents', '等待指定任务或成员提问、汇报或结束任务。', legacyWaitSchema, wait, compactWait);
-  registerView('futureaide_wait', '等待成员提问、汇报或结束任务。', waitSchema,
-    (s, a, e) => wait(s, a, { ...e, mcpWait: true }, CURRENT_SURFACE), compactCurrentWait);
-  const post = (s, { message, mentions, urgent }, e) => s.postBoard({ message, mentions, urgent }, e);
-  const read = (s, a, e) => s.readBoard({ limit: a.limit, afterSeq: a.after_seq }, e);
-  const board = (s, a, e) => Object.hasOwn(a, 'message') ? post(s, a, e) : read(s, a, e);
-  const boardView = (result, args) => Object.hasOwn(args, 'message') ? compactBoardPost(result) : compactBoardRead(result);
-  register('futureaide_board_post', '在团队公告板发帖。', legacyBoardPostSchema, post, false, false, compactBoardPost);
-  registerView('futureaide_board_read', '读取团队公告板的近期消息。', legacyBoardReadSchema, read, compactBoardRead);
-  register('futureaide_board', '读写团队公告板。', boardSchema, board, false, false, boardView);
+  registry.visible = () => options.visibleTools ?? PUBLIC_TOOLS;
+
+  register('FAC_run', publicRunSchema,
+    (s, a, e) => s.run({ name: a.name, message: a.message }, e, { surface: CURRENT_SURFACE }),
+    result => compactRun(result, { current: true }));
+
+  register('FAC_say', publicSaySchema,
+    (s, a, e) => s.say({ name: a.name, message: a.message }, e),
+    result => compactRun(result, { current: true }));
+
+  register('FAC_answer', publicAnswerSchema,
+    (s, a, e) => s.answer({
+      name: a.name,
+      message: a.message,
+      ...(a.question_id !== undefined ? { questionIds: [a.question_id] } : {}),
+    }, e),
+    result => compactAnswer(result, { current: true }));
+
   const inspect = (s, a, e) => {
-    const selection = memberSelection(a);
-    if (a.view === 'changes') return s.changes({ ...selection, task: a.task }, e);
+    if (a.view === 'changes') return s.changes({ name: a.name, task: a.task }, e);
     if (a.view === 'report') {
-      const reportArgs = { ...selection, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit,
-        ...(a.task !== undefined ? { task: a.task } : {}) };
-      if (current && (selection.name || selection.target || !a.submission_ref || a.task !== undefined)) {
-        return s.inspect({ ...reportArgs, view: 'report' }, e);
-      }
-      return s.readReport(reportArgs, e);
+      return s.inspect({
+        name: a.name,
+        view: 'report',
+        offset: a.offset,
+        limit: a.limit,
+        ...(a.task !== undefined ? { task: a.task } : {}),
+      }, e);
     }
-    return s.inspect({ ...selection, maxMessages: a.max_messages ?? 20, node: a.node,
-      view: a.view ?? 'summary', ...(current && a.view === undefined ? { defaultView: true } : {}) }, e);
+    return s.inspect({
+      name: a.name,
+      maxMessages: a.max_messages ?? 20,
+      view: a.view ?? 'summary',
+      ...(a.view === undefined ? { defaultView: true } : {}),
+    }, e);
   };
-  const inspectView = (result, args) => args.view === 'changes' ? compactChanges(result, { current })
-    : args.view === 'report' ? compactInspectReport(result) : args.view === 'messages'
-      ? (current ? compactCurrentInspectMessages(result, args) : compactInspect(result, args)) : compactInspectSummary(result, { ...args, current });
-  inspectView.detail = (result, args) => args.view === 'messages' ? compactInspect.detail(result, args)
-    : !args.view || args.view === 'summary' ? compactInspectSummary(result, { ...args, current }) : result;
-  const govern = (s, a, e) => s.manageTeam({
-    action: a.action,
-    target: a.target,
-    ...(e.contract === CURRENT_CONTRACT ? memberSelection(a) : {}),
-    parent: a.parent,
-    keepChildren: a.keep_children,
-    ...(a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}),
-    message: a.message,
-    ...(a.model !== undefined ? { model: a.model } : {}),
-    ...(a.effort !== undefined ? { effort: a.effort } : {}),
-    ...(a.priority !== undefined ? { priority: a.priority } : {}),
-    ...(a.subtree !== undefined ? { subtree: a.subtree } : {}),
-    ...(a.taskKey ? { taskKey: a.taskKey } : {}),
-  }, e, { surface });
+
+  const inspectView = (result, args) => args.view === 'changes' ? compactChanges(result, { current: true })
+    : args.view === 'report' ? compactInspectReport(result)
+    : args.view === 'messages' ? compactCurrentInspectMessages(result, args)
+    : compactInspectSummary(result, { ...args, current: true });
+
   const team = (s, a, e) => {
     const act = resolveTeamAction(a);
-    if (act === 'list') return list(s, a, e, CURRENT_SURFACE);
-    if (act === 'status') return s.status(e);
-    if (act === 'inspect') return inspect(s, a, e);
-    if (act === 'stop') return s.cancel(e.contract === CURRENT_CONTRACT ? memberSelection(a) : { name: a.target }, e, { surface: CURRENT_SURFACE });
-    if (act === 'proxy') return s.manageCliProxy({ action: 'bind', proxy: a.proxy, target: a.target ?? 'all' }, e);
-    if (act === 'feedback') {
-      const { action, ...input } = a;
-      return s.submitCallerFeedback(input, e, recentError(e, a.name), e.feedbackDeadline);
+    if (act === 'list') {
+      return s.list(e, {
+        surface: CURRENT_SURFACE,
+        ...(a.name !== undefined ? { name: a.name } : {}),
+        ...(a.state !== undefined ? { state: a.state } : {}),
+      });
     }
-    return govern(s, { ...a, action: act }, e);
+    if (act === 'inspect') return inspect(s, a, e);
+    if (act === 'stop') return s.cancel({ name: a.name }, e, { surface: CURRENT_SURFACE });
+    return s.manageTeam({
+      action: act,
+      name: a.name,
+      ...(act === 'reparent' ? { parent: a.parent } : {}),
+      ...(act === 'delete' && a.keep_children !== undefined ? { keepChildren: a.keep_children } : {}),
+      ...(act === 'delete' && a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}),
+    }, e, { surface: CURRENT_SURFACE });
   };
+
   const teamView = (result, args) => {
     const act = resolveTeamAction(args);
     if (act === 'list') return compactCurrentList(result, args);
-    if (act === 'status') return compactStatus(result, { authSummary: args.detail !== true });
     if (act === 'inspect') return inspectView(result, args);
-    return ['proxy', 'feedback'].includes(act) ? result : compactCurrentTeam(result, args);
+    return compactCurrentTeam(result, args);
   };
   teamView.reduced = (result, args) => resolveTeamAction(args) === 'list' && compactCurrentList.reduced
     ? compactCurrentList.reduced(result, args) : undefined;
-  teamView.detail = (result, args) => {
-    const act = resolveTeamAction(args);
-    if (act === 'list' && compactCurrentList.detail) return compactCurrentList.detail(result, args);
-    if (act === 'inspect') return inspectView.detail(result, args);
-    return result;
-  };
-  register('futureaide_team', surface === LEGACY_SURFACE ? '管理成员。' : '查管成员。',
-    surface === LEGACY_SURFACE ? legacyTeamSchema : current ? currentTeamSchema : teamSchema, surface === LEGACY_SURFACE ? govern : team,
-    false, false, surface === LEGACY_SURFACE ? compactTeamManage : teamView);
-  const report = (s, a, e) => s.readReport({ taskKey: a.task_key, submissionId: bareReportId(a.submission_ref), offset: a.offset, limit: a.limit }, e);
-  registerView('futureaide_read_report', '分页读取指定任务的汇报正文。', reportSchema, report, compactInspectReport);
-  registerView('futureaide_agent_changes', '列出子代理及其后代成员的文件改动。', changesSchema,
-    (s, a, e) => s.changes(a, e), compactChanges);
-  registerView('futureaide_inspect_agent', '查看成员或团队节点的对话消息、输入回执和任务历史。', legacyInspectSchema, (s, a, e) => s.inspect({ name: a.name, maxMessages: a.max_messages ?? 20 }, e), compactInspect);
-  registerView('futureaide_inspect', '查详情。', current ? currentInspectSchema : inspectSchema, inspect, inspectView);
-  register('futureaide_cancel_agent', '停止指定子代理及其后代成员的当前任务，保留会话上下文。', stopSchema, (s, a, e) => s.cancel(a, e), false, true);
-  register('futureaide_delete_agent', '关闭并移除指定子代理及其所属后代成员，保留项目文件。', deleteSchema,
-  (s, a, e) => s.delete({ name: a.name, ...(a.discard_worktree !== undefined ? { discardWorktree: a.discard_worktree } : {}) }, e), false, true);
+
+  register('FAC_team', publicTeamSchema, team, teamView);
   return server;
 }
 
-/**
- * Default installed surface: each request is bound to its native calling chat.
- * The stdio entry can supply its configuration read so the service and transport
- * use the same settings.
- */
+function registerParentTools(server, options) {
+  const register = toolRegistrar(server, options);
+  register('FAC_ask', askParentSchema, (s, a, e) => s.submitToParent({ kind: 'ask', message: a.message }, e));
+  register('FAC_report', reportParentSchema, (s, a, e) => s.submitToParent({ kind: 'report', message: a.message, final: a.final === true }, e));
+}
+
 export function makeScopedServer({ configPath, scopedFactory = createScopedAgents, diagnostics,
   configReady, inputSignal, env = process.env } = {}) {
   const reportSurface = env[CODEX_REPORT_SURFACE_ENV];
@@ -543,8 +290,6 @@ export function makeScopedServer({ configPath, scopedFactory = createScopedAgent
     destruction = Promise.resolve().then(async () => {
       try { await closeTransport(); }
       finally {
-        // Configuration may still be pending. Wait only if it already handed off
-        // to a factory or to startup code that can be using the service.
         if (initializationStarted) await servicePromise.catch(() => {});
         await monitorCheck;
         await releaseService();
@@ -570,7 +315,6 @@ export function makeScopedServer({ configPath, scopedFactory = createScopedAgent
         await value.ensureIdleMonitor?.();
         assertOpen();
         const checkHealth = async () => {
-          // The shared listener owns routine roster sweeps. Retry only when it is unavailable.
           try {
             if (config.idleSessionCleanup !== false) {
               const store = value.store;
@@ -595,25 +339,10 @@ export function makeScopedServer({ configPath, scopedFactory = createScopedAgent
     ...(reportSurface === 'managed' ? { visibleTools: [...PUBLIC_TOOLS, ...PARENT_CALLBACKS] } : {}),
   });
   registerParentTools(server, { service, diagnostics });
-  // Restore the shared listener on connection even before the first tool call.
   void service().catch(() => {});
   return server;
 }
 
-// Both child transports supply their own trusted identity. The model can only
-// submit the message and, for a report, tell its parent when it is final.
-function registerParentTools(server, options) {
-  const register = toolRegistrar(server, options);
-  register('feedback', '', managedFeedbackSchema, (s, a, e) => s.submitManagedFeedback(a, e, recentError(e), e.feedbackDeadline));
-  register('ask_parent', '', askParentSchema, (s, a, e) => s.submitToParent({ kind: 'ask', message: a.message }, e));
-  register('report_parent', '', reportParentSchema, (s, a, e) => s.submitToParent({ kind: 'report', message: a.message, final: a.final === true }, e));
-}
-
-/**
- * The trusted caller context a verified Claude or Antigravity session becomes.
- * The report surface resolves the transport identity itself and hands the answer
- * here through its hook; nothing in it ever comes from a tool argument.
- */
 export async function claudeTrustedCaller({ trusted, caller, extra } = {}) {
   const value = (typeof trusted === 'function' ? await trusted(extra) : undefined)
     ?? (typeof caller === 'function' ? await caller(extra) : undefined);
@@ -647,14 +376,8 @@ export async function claudeTrustedCaller({ trusted, caller, extra } = {}) {
     ...(value.pid ? { pid: value.pid } : {}), ...(value.label ? { label: value.label } : {}) };
 }
 
-/**
- * Hook the loopback report service calls to mount the management tools on its own
- * MCP server: same names, schemas and errors as the chat surface, with the caller
- * taken from the verified connection. It adds no service, database or process.
- * @param {{service: object}} options The monitor's existing service instance.
- */
 export function scopedManagement({ service } = {}) {
-  return ({ server, caller, trusted, waitSignal, managedCaller, surface, contract = CURRENT_CONTRACT } = {}) => {
+  return ({ server, caller, trusted, waitSignal, managedCaller } = {}) => {
     const extraFor = async extra => ({
       [TRUSTED_CALLER]: await claudeTrustedCaller({ trusted, caller, extra }),
       signal: waitSignal && extra.signal ? AbortSignal.any([extra.signal, waitSignal]) : waitSignal ?? extra.signal,
@@ -665,47 +388,31 @@ export function scopedManagement({ service } = {}) {
       },
       sendNotification: extra.sendNotification,
     });
-    registerScopedTools(server, { service, extraFor, surface, contract,
+    registerScopedTools(server, {
+      service,
+      extraFor,
       ...(managedCaller ? {
-        surface: surface === LEGACY_SURFACE ? CURRENT_SURFACE : surface, contract: CURRENT_CONTRACT,
         managed: true,
         toolNames: callableNames(),
-        visibleTools: discoverable(surface),
-      } : {}) });
+        visibleTools: discoverable(),
+      } : {}),
+    });
     if (managedCaller) {
       const store = service.store;
       const { callerAgentId: agentId, callerTaskId: taskId, callerRequestId: requestId, target } = managedCaller;
-      registerParentTools(server, { extraFor, surface: surface === LEGACY_SURFACE ? CURRENT_SURFACE : surface, service: {
-        store,
-        submitToParent: payload => store.submitParentMessage(agentId, payload, { taskId, requestId, target }),
-        submitManagedFeedback: (input, _extra, error, deadline) => {
-          const record = store.get(agentId);
-          return submitFeedback(input, {
-            source: target, caller: store.owner(record.ownerId)?.source ?? null,
-            target, name: record.name, error: feedbackRecordError(record, error),
-          }, { deadline });
+      registerParentTools(server, {
+        extraFor,
+        managed: true,
+        service: {
+          store,
+          submitToParent: payload => store.submitParentMessage(agentId, payload, { taskId, requestId, target }),
         },
-      } });
+      });
     }
     return server;
   };
 }
 
-// Retain the opt-in compatibility entry point without loading retired hosts.
-export function makeServer() {
-  const server = new McpServer({ name: 'futureaide-control', version: SERVER_VERSION });
-  registryFor(server).retired = true;
-  return server;
-}
-
-/**
- * The host closes this pipe when it unloads the thread, and that is the only signal
- * the plugin gets that nobody is waiting any more. An MCP SDK 1.30.0 stdio transport
- * has no 'end' handler of its own, so without this the process lives on whatever the
- * rest of the event loop still holds: a poll retry timer or a keep-alive socket is
- * enough to keep an unloaded thread's server alive indefinitely. The wait for answers
- * is shared by every stdio entry point: see src/stdio-exit.mjs.
- */
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const managed = managedBindingFromEnv();
   if (process.env[CODEX_REPORT_SURFACE_ENV] === 'probe') {
@@ -720,15 +427,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.env.FUTUREAIDE_ROSTER_PATH, managed.agentId, managed.taskId, managed.requestId, process.env.FUTUREAIDE_CONFIG]);
   } else {
     const diagnostics = createMcpDiagnostics();
-    const legacy = process.env.FUTUREAIDE_LEGACY_TOOLS === '1';
-    const configReady = legacy ? undefined : maintenanceConfigPath(process.env.FUTUREAIDE_CONFIG,
+    const configReady = maintenanceConfigPath(process.env.FUTUREAIDE_CONFIG,
       fileURLToPath(new URL('../', import.meta.url))).catch(error => {
       if (!error.message.startsWith('Installed runtime configuration not found.')) throw error;
       return undefined;
     }).then(filename => loadConfig(filename));
-    const server = legacy ? makeServer() : makeScopedServer({ diagnostics, configReady, inputSignal: stdioWaitSignal() });
-    // Decide before connecting stdin. An early EOF must never install or enter
-    // the new shutdown path on an installation with cleanup disabled.
+    const server = makeScopedServer({ diagnostics, configReady, inputSignal: stdioWaitSignal() });
     const cleanup = await configReady?.then(config => config.idleSessionCleanup !== false, () => false);
     const transport = new ReleasingStdioServerTransport();
     diagnostics?.attach(transport);

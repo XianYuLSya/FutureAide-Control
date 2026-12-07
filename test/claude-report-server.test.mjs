@@ -38,7 +38,7 @@ test('the surface carries the management tools and no reporting tools of its own
   const { client, close } = await inMemory(undefined, scopedManagement({ service: {} }));
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name), ['FAC_run', 'FAC_answer', 'FAC_team']);
+    assert.deepEqual(tools.map(tool => tool.name), ['FAC_run', 'FAC_say', 'FAC_answer', 'FAC_team']);
     for (const { inputSchema } of tools) {
       assert.equal(inputSchema.additionalProperties, false);
       for (const field of ['session_id', 'sessionId', 'chatId', 'ownerId']) assert.equal(inputSchema.properties[field], undefined);
@@ -76,6 +76,7 @@ test('the service instructions stay short and name no session argument', () => {
   assert.doesNotMatch(INSTRUCTIONS, /session id|chat id|会话 ID|聊天 ID/i);
   assert.match(INSTRUCTIONS, /^调度子代理。/);
   assert.match(INSTRUCTIONS, /FAC_run/);
+  assert.match(INSTRUCTIONS, /FAC_say/);
   assert.match(INSTRUCTIONS, /FAC_answer/);
   assert.match(INSTRUCTIONS, /FAC_team/);
   assert.match(INSTRUCTIONS, /FAC_ask/);
@@ -83,21 +84,20 @@ test('the service instructions stay short and name no session argument', () => {
   assert.match(INSTRUCTIONS, /wakeCmd/);
 });
 
-test('current and cached status calls expose configured models while their backend is unavailable', async () => {
-  const management = scopedManagement({ service: { status: async () => ({ ready: false, backends: {
-    'codex-cli': { ready: true, models: ['internal-one'] },
-    'agy-cli': { ready: false, configuredModels: ['second', 'first'], defaultModel: 'first', models: ['internal-two'] },
-  } }) } });
-  for (const options of [{}, { surface: 'v2.4', contract: null }]) {
-    const { client, close } = await inMemory(undefined, management, options);
-    try {
-      const response = await client.callTool({ name: 'fac_status', arguments: { detail: true } });
-      assert.deepEqual(JSON.parse(response.content[0].text), {
-        ready: false, backends: ['codex-cli'], capacity: {},
-        modelCatalog: { 'agy-cli': { models: ['second', 'first'], defaultModel: 'first' } },
-      });
-    } finally { await close(); }
-  }
+test('the surface serves strict FAC_team list and rejects legacy tools and removed actions', async () => {
+  const management = scopedManagement({ service: { list: async () => ({ scope: 'team', items: [] }) } });
+  const { client, close } = await inMemory(undefined, management);
+  try {
+    const listed = await client.callTool({ name: 'FAC_team', arguments: {} });
+    assert.notEqual(listed.isError, true);
+    assert.deepEqual(JSON.parse(listed.content[0].text), { scope: 'team', hasHierarchy: false, items: [], total: 0 });
+    const legacy = await client.callTool({ name: 'fac_status', arguments: {} });
+    assert.equal(legacy.isError, true);
+    assert.equal(JSON.parse(legacy.content[0].text).error.code, 'unknown-tool');
+    const removed = await client.callTool({ name: 'FAC_team', arguments: { action: 'status' } });
+    assert.equal(removed.isError, true);
+    assert.equal(JSON.parse(removed.content[0].text).error.code, 'invalid-arguments');
+  } finally { await close(); }
 });
 
 test('a second binder on the same port is refused while the first keeps serving', async () => {

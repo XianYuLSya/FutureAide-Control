@@ -301,6 +301,7 @@ export function createScopedAgents(config, {
     sendUnkeyed: input.entrySendUnkeyed,
     send: input.entrySend,
     run: input.entryRun,
+    say: input.entrySay,
     answer: (args, extra) => input.entryAnswer(args, extra?.contract === '2.6'
       ? { ...extra, [memberWriteSelector]: args } : extra),
     list: projections.entryList,

@@ -205,7 +205,7 @@ test('D1-01 managed Antigravity connects over stdio before config or discovery a
     const stale = { ...record, task: { ...record.task, dispatches: [{ requestId: 'replacement-request' }] } };
     assert.equal(store.db.prepare('UPDATE agents SET body=? WHERE id=?').run(JSON.stringify(stale), binding.agentId).changes, 1);
     assert.deepEqual((await client.listTools()).tools, []);
-    const denied = await client.callTool({ name: 'report_parent', arguments: { message: 'stale', final: true } });
+    const denied = await client.callTool({ name: 'FAC_report', arguments: { message: 'stale', final: true } });
     assert.equal(JSON.parse(denied.content[0].text).error.code, 'permission-denied');
   });
 
@@ -490,7 +490,7 @@ test('#1 D2 cancelling an SDK waiter does not cancel another waiter or duplicate
 
 test('#1 D2 distinct Antigravity conversations share one wake without sharing tool permissions',
   { timeout: 5000 }, async t => {
-    const limited = { ...advertised, name: 'fixture_limited' };
+    const limited = { ...advertised, name: 'FAC_run' };
     const box = await fixture(t, { waitMs: 1500,
       tools: req => [req.headers['x-antigravity-conversation-id'] === 'limited' ? limited : advertised] });
     const client = await box.connect();

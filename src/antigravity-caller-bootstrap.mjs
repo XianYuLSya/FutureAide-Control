@@ -33,9 +33,9 @@ import { loadConfig } from './config.mjs';
 import { DEFAULT_DISCOVERY_WAIT_MS, ensureBootstrapMonitor } from './claude-report-bootstrap.mjs';
 import { createCliCallbackServer, createSseRpcReader, exitRequestFor, inspectLostExit,
   ReleasingStdioServerTransport, rosterIdentityFromPath } from './cli-callback-bridge.mjs';
-import { currentContractHeaders, v25ContractHeaders, isPublicTool, projectPublicTools, needsV25Directory, forwardCall, isForwardedFeedback,
-  isWaitTool, readOnlyCall, requiresContractDiscovery, validateCurrentToolArgs, PARENT_TOOL_DEFINITIONS,
-  SERVER_INSTRUCTIONS, MANAGED_CALLBACK_INSTRUCTIONS, SERVER_VERSION, MCP_WAIT_TRANSPORT_MS } from './tool-contract.mjs';
+import { currentContractHeaders, projectPublicTools, forwardCall, isBatchDelete,
+  readOnlyCall, validatePublicToolArgs, PARENT_TOOL_DEFINITIONS,
+  SERVER_INSTRUCTIONS, MANAGED_CALLBACK_INSTRUCTIONS, SERVER_VERSION } from './tool-contract.mjs';
 import { reportPort, rosterIdentity } from './report-endpoint.mjs';
 import { exitWhenInputCloses, stdioWaitSignal } from './stdio-exit.mjs';
 import { discoveryBudget, discoveryUnavailable, idleCleanupEnabled, observeDiscovery, pollDiscovery,
@@ -48,7 +48,7 @@ export const HTTP_PATH = '/mcp';
 export const TOKEN_FILENAME = 'antigravity-caller.json';
 export const INSTRUCTIONS = SERVER_INSTRUCTIONS;
 
-export const MANAGED_PARENT_TOOLS = Object.freeze(PARENT_TOOL_DEFINITIONS.filter(tool => tool.name !== 'feedback'));
+export const MANAGED_PARENT_TOOLS = Object.freeze([...PARENT_TOOL_DEFINITIONS]);
 
 export function resolveManagedCliBinding(env = process.env) {
   if (env?.FUTUREAIDE_MANAGED_CLI !== '1') return null;
@@ -75,17 +75,10 @@ export function resolveManagedCliBinding(env = process.env) {
   return { agentId, taskId, requestId, ownerId, workspace, roster, target };
 }
 
-export const READ_ONLY_TOOLS = Object.freeze([
-  'futureaide_status',
-  'futureaide_list_agents',
-  'futureaide_agent_changes',
-  'futureaide_inspect_agent',
-  'futureaide_read_report',
-  'futureaide_board_read',
-]);
+export const READ_ONLY_TOOLS = Object.freeze(['FAC_team']);
 
 export function mayRetry(name, args = {}) {
-  return !isWaitTool(name) && readOnlyCall(name, args);
+  return readOnlyCall(name, args);
 }
 
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -793,18 +786,10 @@ export async function startAntigravityCallerBridge({
     if (changed) await server.sendToolListChanged();
   } });
   const readDirectory = async (endpoint, conversationId, workspace, options) => {
-    const read = contractHeaders => sendRpc(endpoint, conversationId, workspace, 'tools/list', {}, { ...options, contractHeaders });
-    const valid = response => response.status >= 200 && response.status < 300 && !response.body?.error
+    const response = await sendRpc(endpoint, conversationId, workspace, 'tools/list', {}, { ...options, contractHeaders: currentContractHeaders });
+    const tools = response.status >= 200 && response.status < 300 && !response.body?.error
       && verifiedTools(response.body?.result?.tools);
-    let contractHeaders = currentContractHeaders;
-    let response = await read(contractHeaders);
-    let tools = valid(response);
-    if (tools && needsV25Directory(tools)) {
-      contractHeaders = v25ContractHeaders;
-      response = await read(contractHeaders);
-      tools = valid(response);
-    }
-    return { status: response.status, tools, contractHeaders };
+    return { status: response.status, tools, contractHeaders: currentContractHeaders };
   };
   const listAt = async (endpoint, conversationId, workspace, budget, cached) => {
     if (!endpoint.token) return;
@@ -907,8 +892,7 @@ export async function startAntigravityCallerBridge({
 
   const routeCall = async (name, args, endpoint, conversationId, workspace, signal) => {
     const { key } = scopeFor(endpoint, conversationId, workspace);
-    const refresh = requiresContractDiscovery(name, args);
-    if (key !== discovery?.key && !isPublicTool(name) && !refresh) return { input: forwardCall(name, args) };
+    const refresh = ['FAC_run', 'FAC_say'].includes(name) || isBatchDelete(name, args);
     if (key !== discovery?.key || refresh) {
       const budget = discoveryBudget(waitMs, lifetime.signal, signal);
       try {
@@ -921,7 +905,7 @@ export async function startAntigravityCallerBridge({
   };
 
   const callTool = async (name, args = {}, req, extra) => {
-    try { args = validateCurrentToolArgs(name, args); }
+    try { args = validatePublicToolArgs(name, args); }
     catch (error) { return failure(error.code, error.message, { operation: name }); }
     const conversationId = resolveConversationId(req, extra, env);
     if (!conversationId) {
@@ -932,45 +916,6 @@ export async function startAntigravityCallerBridge({
       );
     }
 
-    if (isForwardedFeedback(name, args)) {
-      let sent = false;
-      let expired = false;
-      let timer;
-      const unknown = () => failure(
-        'write-outcome-unknown',
-        'This feedback may already have been saved. Ask the secretary to check the local feedback inbox; do not resend.',
-        { operation: name },
-      );
-      const unavailable = () => ({
-        content: [{ type: 'text', text: JSON.stringify({ saved: false, code: 'feedback-unavailable' }) }],
-      });
-      const timeout = new Promise(resolve => {
-        timer = setTimeout(() => {
-          expired = true;
-          resolve(sent ? unknown() : unavailable());
-        }, 2000);
-      });
-      const work = (async () => {
-        try {
-          const prepared = await prepareEndpoint();
-          if (!prepared.ok || expired) return unavailable();
-          const workspace = await resolveWorkspace(conversationId);
-          const { input, contractHeaders } = await routeCall(name, args, prepared.endpoint, conversationId, workspace, extra?.signal);
-          if (expired) return unavailable();
-          sent = true;
-          const response = await sendRpc(prepared.endpoint, conversationId, workspace, 'tools/call',
-            input, { requestTimeoutMs: 2000, contractHeaders });
-          return response.body?.result ?? (response.status === 401 ? unavailable() : unknown());
-        } catch (error) {
-          if (error?.code === 'invalid-arguments' || error?.code === 'surface-upgrade-required') return failure(error.code, error.message, { operation: name });
-          return sent ? unknown() : unavailable();
-        }
-      })();
-      const result = await Promise.race([work, timeout]);
-      clearTimeout(timer);
-      return result;
-    }
-
     const prepared = await prepareEndpoint();
     if (!prepared.ok) {
       return failure(prepared.code, prepared.message, { operation: name });
@@ -979,89 +924,8 @@ export async function startAntigravityCallerBridge({
     const canWake = allowColdStart(endpoint.config);
     const workspace = await resolveWorkspace(conversationId);
     let routed;
-    const callerSignal = AbortSignal.any([extra?.signal, isWaitTool(name) ? inputSignal : undefined].filter(Boolean));
-    try { routed = await routeCall(name, args, endpoint, conversationId, workspace, callerSignal); }
+    try { routed = await routeCall(name, args, endpoint, conversationId, workspace, extra?.signal); }
     catch (error) { return failure(error.code ?? 'report-service-unavailable', error.message, { operation: name }); }
-
-    if (isWaitTool(name)) {
-      const controller = new AbortController();
-      activeWaits.add(controller);
-      const abort = () => controller.abort(callerSignal.reason);
-      if (callerSignal.aborted) abort();
-      else callerSignal.addEventListener('abort', abort, { once: true });
-      const token = req?.params?._meta?.progressToken ?? extra?._meta?.progressToken;
-      const rpcParams = () => ({
-        ...routed.input,
-        ...(token !== undefined ? { _meta: { progressToken: token } } : {}),
-      });
-      const onProgress = token !== undefined
-        ? progress => {
-          if (!controller.signal.aborted) {
-            return extra?.sendNotification?.({
-              method: 'notifications/progress',
-              params: { ...progress, progressToken: token },
-            });
-          }
-        }
-        : undefined;
-      try {
-        let response = await sendRpc(endpoint, conversationId, workspace, 'tools/call', rpcParams(), {
-          contractHeaders: routed.contractHeaders,
-          requestTimeoutMs: MCP_WAIT_TRANSPORT_MS,
-          signal: controller.signal,
-          onProgress,
-          useAgent: false,
-        });
-        if (response.status === 401) {
-          const refreshed = await currentEndpoint();
-          if (refreshed.token && refreshed.token !== endpoint.token) {
-            endpoint = refreshed;
-            routed = await routeCall(name, args, endpoint, conversationId, workspace, controller.signal);
-            response = await sendRpc(endpoint, conversationId, workspace, 'tools/call', rpcParams(), {
-              contractHeaders: routed.contractHeaders,
-              requestTimeoutMs: MCP_WAIT_TRANSPORT_MS,
-              signal: controller.signal,
-              onProgress,
-              useAgent: false,
-            });
-          }
-        }
-        if (response.status === 401) {
-          return failure('report-service-unavailable',
-            unavailableMessage(endpoint.port, 'caller token rejected with HTTP 401', canWake),
-            { operation: name, httpStatus: 401 });
-        }
-        if (response.status === 400) {
-          return failure(response.body?.error?.data?.code ?? 'invalid-request',
-            response.body?.error?.message ?? 'Report service rejected request with HTTP 400.',
-            { operation: name, httpStatus: 400 });
-        }
-        if (response.status < 200 || response.status >= 300) {
-          return failure('report-service-unavailable',
-            unavailableMessage(endpoint.port, response.body?.error?.message ?? `HTTP ${response.status}`, canWake),
-            { operation: name, httpStatus: response.status });
-        }
-        if (response.body?.error) {
-          return failure(response.body.error.data?.code ?? 'mcp-error',
-            response.body.error.message ?? 'Remote MCP error.', { operation: name });
-        }
-        if (!response.body?.result || typeof response.body.result !== 'object') {
-          return failure('transport-lost',
-            'The wait transport ended without a result. Do not resend the task; check the original task reference.',
-            { operation: name, taskKeys: args?.taskKeys, names: args?.names });
-        }
-        return response.body.result;
-      } catch (error) {
-        if (callerSignal.aborted) throw error;
-        return failure('transport-lost',
-          'The wait transport was lost. Do not resend the task; check the original task reference.',
-          { operation: name, taskKeys: args?.taskKeys, names: args?.names, cause: error?.message ?? String(error) });
-      } finally {
-        callerSignal.removeEventListener('abort', abort);
-        controller.abort();
-        activeWaits.delete(controller);
-      }
-    }
 
     const exitRequestId = exitRequestFor(name, args);
     const invokeOnce = targetEndpoint => sendRpc(targetEndpoint, conversationId, workspace, 'tools/call', exitRequestId

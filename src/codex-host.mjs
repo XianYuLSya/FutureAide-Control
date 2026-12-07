@@ -91,8 +91,8 @@ export async function probeCodexReportRegistration({ workspace, configPath, serv
       const catalog = await client.listTools();
       const tools = catalog.tools.filter(tool => (!registration.enabled_tools || registration.enabled_tools.includes(tool.name))
         && !registration.disabled_tools?.includes(tool.name));
-      const askTool = tools.find(tool => ['FAC_ask', 'ask_parent'].includes(tool.name));
-      const reportTool = tools.find(tool => ['FAC_report', 'report_parent'].includes(tool.name));
+      const askTool = tools.find(tool => tool.name === 'FAC_ask');
+      const reportTool = tools.find(tool => tool.name === 'FAC_report');
       if (!askTool || !reportTool
         || askTool.inputSchema?.properties?.message?.type !== 'string'
         || reportTool.inputSchema?.properties?.message?.type !== 'string'

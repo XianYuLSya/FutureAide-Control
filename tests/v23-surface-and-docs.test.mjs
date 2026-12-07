@@ -39,27 +39,27 @@ async function connectMcp(service) {
   };
 }
 
-test('MCP v2.7 advertises unlimited named dispatch and preserves hidden proxy and keyed merge calls', async (t) => {
+test('MCP v3.0 advertises the strict four FAC_* tools and rejects legacy names and hidden fields', async (t) => {
   const calls = [];
   const mockService = {
     async resume() {},
-    async manageCliProxy(args) {
-      calls.push({ op: 'cliProxy', args });
-      return { ok: true, action: args.action, target: args.target, proxy: args.proxy ?? null };
-    },
     async run(args) {
       calls.push({ op: 'run', args });
-      const receipt = (name, taskKey) => ({
-        name, taskKey, target: 'agy-cli', actualModel: 'probe-model', timeoutMinutes: 45,
-        wakeCmd: 'fac-wait --keys ' + taskKey,
-      });
-      if (args.tasks) return { batch: true, items: args.tasks.map(task => receipt(task.name, 'key-' + task.name)),
-        wakeCmd: 'fac-wait --keys key-one,key-two' };
-      return receipt(args.name, 'key-' + args.name);
+      return {
+        name: args.name, taskKey: 'key-' + args.name, target: 'agy-cli', actualModel: 'probe-model',
+        wakeCmd: 'fac-wait --keys key-' + args.name,
+      };
+    },
+    async say(args) {
+      calls.push({ op: 'say', args });
+      return {
+        name: args.name, taskKey: 'say-' + args.name, target: 'agy-cli', actualModel: 'probe-model',
+        wakeCmd: 'fac-wait --keys say-' + args.name,
+      };
     },
     async manageTeam(args) {
       calls.push({ op: 'team', args });
-      return { action: args.action, ok: true, name: args.name ?? args.target,
+      return { action: args.action, ok: true, name: args.name,
         mergedFiles: [{ path: 'src/auth.mjs', operation: 'update' }], worktreeRemoved: true };
     },
   };
@@ -69,55 +69,61 @@ test('MCP v2.7 advertises unlimited named dispatch and preserves hidden proxy an
   assert.equal(mcp.client.getServerVersion().version, '3.0.0');
 
   const { tools } = await mcp.client.listTools();
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['FAC_answer', 'FAC_run', 'FAC_team']);
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['FAC_answer', 'FAC_run', 'FAC_say', 'FAC_team']);
   const run = tools.find(tool => tool.name === 'FAC_run').inputSchema;
   assert.deepEqual(Object.keys(run.properties).sort(), ['message', 'name']);
   assert.deepEqual(run.required, ['name', 'message']);
   for (const field of ['tasks', 'role', 'role_tier', 'timeout', 'timeout_minutes', 'proxy', 'detail']) {
-    assert.ok(!Object.hasOwn(run.properties, field), field + ' is hidden from discovery');
+    assert.ok(!Object.hasOwn(run.properties, field), field + ' is excluded from FAC_run');
   }
+  const say = tools.find(tool => tool.name === 'FAC_say').inputSchema;
+  assert.deepEqual(Object.keys(say.properties).sort(), ['message', 'name']);
+  assert.deepEqual(say.required, ['name', 'message']);
   const team = tools.find(tool => tool.name === 'FAC_team').inputSchema;
   assert.ok(team.properties.name);
+  assert.deepEqual(team.properties.action.enum, ['list', 'inspect', 'stop', 'delete', 'merge', 'reparent']);
   for (const field of ['target', 'task_key', 'taskKey', 'detail', 'timeout', 'timeout_minutes']) {
-    assert.ok(!Object.hasOwn(team.properties, field), field + ' is hidden from discovery');
+    assert.ok(!Object.hasOwn(team.properties, field), field + ' is excluded from FAC_team');
   }
 
-  const call = (name, args) => mcp.client.callTool({ name: name === 'cli_proxy' ? 'futureaide_cli_proxy' : 'fac_' + name, arguments: args });
-  const proxy = await call('cli_proxy', { action: 'bind', target: 'agy-cli', proxy: 17913 });
-  assert.notEqual(proxy.isError, true);
-  assert.deepEqual(calls.at(-1), { op: 'cliProxy', args: { action: 'bind', target: 'agy-cli', proxy: 17913 } });
+  // Legacy tools are strictly rejected
+  for (const legacy of ['futureaide_cli_proxy', 'fac_run', 'fac_team', 'futureaide_run']) {
+    const res = await mcp.client.callTool({ name: legacy, arguments: {} });
+    assert.equal(res.isError, true, legacy);
+    assert.equal(JSON.parse(res.content[0].text).error.code, 'unknown-tool');
+  }
 
-  const single = await call('run', { name: 'one', message: 'execute', timeout_minutes: 45 });
+  const single = await mcp.client.callTool({ name: 'FAC_run', arguments: { name: 'one', message: 'execute' } });
   assert.notEqual(single.isError, true, single.content[0].text);
-  assert.equal(calls.at(-1).args.timeoutMinutes ?? calls.at(-1).args.timeout, undefined);
-  assert.ok(!Object.hasOwn(calls.at(-1).args, 'timeout_minutes'));
   assert.deepEqual(JSON.parse(single.content[0].text), {
     name: 'one', taskKey: 'key-one', wakeCmd: 'fac-wait --keys key-one',
   });
 
-  const batch = await call('run', { tasks: [
-    { name: 'one', message: 'first', timeout_minutes: 20 },
-    { name: 'two', message: 'second', timeout: 'max' },
-  ] });
-  assert.notEqual(batch.isError, true, batch.content[0].text);
-  const [first, second] = calls.at(-1).args.tasks;
-  assert.equal(first.timeoutMinutes ?? first.timeout, undefined);
-  assert.equal(second.timeout, undefined);
-  const batchResult = JSON.parse(batch.content[0].text);
-  assert.deepEqual(Object.keys(batchResult).sort(), ['items', 'wakeCmd']);
-  assert.deepEqual(batchResult.items.map(item => item.name), ['one', 'two']);
+  const urgent = await mcp.client.callTool({ name: 'FAC_say', arguments: { name: 'one', message: 'urgent' } });
+  assert.notEqual(urgent.isError, true, urgent.content[0].text);
+  assert.deepEqual(JSON.parse(urgent.content[0].text), {
+    name: 'one', taskKey: 'say-one', wakeCmd: 'fac-wait --keys say-one',
+  });
 
   const dispatched = calls.length;
-  for (const invalid of [{ message: 'no name' }, { name: 'no-message' },
-    { tasks: [{ message: 'no name' }] }]) {
-    assert.equal((await call('run', invalid)).isError, true);
+  for (const [tool, invalid] of [
+    ['FAC_run', { message: 'no name' }],
+    ['FAC_run', { name: 'no-message' }],
+    ['FAC_run', { name: 'one', message: 'x', timeout_minutes: 45 }],
+    ['FAC_run', { tasks: [{ name: 'one', message: 'first' }] }],
+    ['FAC_team', { action: 'merge', name: 'one', taskKey: 'key-one' }],
+    ['FAC_team', { action: 'status' }],
+    ['FAC_team', { action: 'kick', name: 'one' }],
+  ]) {
+    const res = await mcp.client.callTool({ name: tool, arguments: invalid });
+    assert.equal(res.isError, true);
+    assert.equal(JSON.parse(res.content[0].text).error.code, 'invalid-arguments');
   }
   assert.equal(calls.length, dispatched, 'invalid inputs did not reach the service');
 
-  const keyed = await call('team', { action: 'merge', name: 'one', taskKey: 'key-one' });
-  assert.notEqual(keyed.isError, true, keyed.content[0].text);
-  assert.equal(calls.at(-1).args.taskKey ?? calls.at(-1).args.task_key, 'key-one');
-  const merge = JSON.parse(keyed.content[0].text);
+  const merged = await mcp.client.callTool({ name: 'FAC_team', arguments: { action: 'merge', name: 'one' } });
+  assert.notEqual(merged.isError, true, merged.content[0].text);
+  const merge = JSON.parse(merged.content[0].text);
   assert.deepEqual(merge.mergedFiles, ['src/auth.mjs']);
   assert.equal(merge.worktreeRemoved, true);
 });
@@ -229,9 +235,11 @@ test('release metadata is aligned at 3.0.0 and public files respect standalone o
     'worktree',
     'wakeCmd',
     'FAC_run',
+    'FAC_say',
     'FAC_answer',
     'FAC_team',
     'merge',
+    'delete',
     'Git Bash',
   ]) {
     assert.ok(readme.includes(feature), `README.md is missing a highlight: ${feature}`);
@@ -240,11 +248,13 @@ test('release metadata is aligned at 3.0.0 and public files respect standalone o
   assert.equal(changelog.match(/^## (\S+)/m)?.[1], pkg.version);
   assert.match(reference, /^# FutureAide Control 参考$/m);
   assert.match(reference, /codex-cli.*claude-cli.*agy-cli/);
-  assert.match(reference, /timeout.*timeout_minutes.*静默忽略/);
-  assert.match(reference, /merge.*`taskKey`/);
+  assert.match(reference, /FAC_say/);
+  assert.match(reference, /`delete`/);
+  assert.match(reference, /`merge`/);
 
   assert.match(skill, /^调度子代理。/m);
   assert.match(skill, /FAC_run/);
+  assert.match(skill, /FAC_say/);
   assert.match(skill, /FAC_team/);
 
   // Standalone open-source hygiene: public docs & manifests must not leak external private canvas or workflow names

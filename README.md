@@ -14,7 +14,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 FAC_run({ name: "parser1", message: "Fix the parser and run its tests." })
 ```
 
-Give each helper a name and reuse it to continue work. Configure reusable presets under `presets` in `config.json` (each key is the preset name, with optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`) and dispatch parallel helpers by adding a numeric suffix such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member.
+Give each helper a name and reuse it with `FAC_run` to continue or resume stopped/failed work. Use `FAC_say({ name, message })` to send an urgent, preemptive message directly to an existing helper. Configure reusable presets under `presets` in `config.json` (each key is the preset name, with optional `target`, `model`, `effort`, `prompt`, `worktree`, `lifetime`) and dispatch parallel helpers by adding a numeric suffix such as `parser1` and `parser2`. Tasks run until they finish or are stopped. Use `FAC_team({ action: "stop", name })` to stop a member or `FAC_team({ action: "delete", name })` to remove it.
 
 Run the receipt’s `wakeCmd` in the background to collect final reports, questions, and failures. The installer writes `.cmd` and extensionless launchers for `fac` and `fac-wait` under `~/.local/bin` for Windows shells and Git Bash. Add that directory to your shell’s PATH. Existing scripts can keep using `futureaide` and `futureaide-wait` with the same arguments, output, and exit codes.
 
@@ -26,7 +26,7 @@ After review, merge an isolated worktree.
 FAC_team({ action: "merge", name: "parser" })
 ```
 
-Use the original dispatch `taskKey` to select the reviewed round if that member has several eligible worktrees. Check the receipt for applied files and any retained tree or recovery path.
+Check the receipt for applied files and any retained tree or recovery path.
 
 ### Managed CLI accounts and proxy routes
 
@@ -61,15 +61,14 @@ A finished worker's bound v1 request can schedule up to five fresh native sessio
 
 | Tool | Use |
 | --- | --- |
-| `FAC_run` | Dispatch or continue a named helper (`name`, `message`). |
+| `FAC_run` | Dispatch, continue, or resume a named helper (`name`, `message`). |
+| `FAC_say` | Send an urgent, preemptive message directly to an existing helper (`name`, `message`). |
 | `FAC_answer` | Reply to a member’s question. |
-| `FAC_team` | Query (`list`, `status`, `inspect`) and manage (`stop`, `kick`, `merge`, `reparent`, `resume`, `adopt`, `priority`) team members. |
+| `FAC_team` | Query (`list`, `inspect`) and manage (`stop`, `delete`, `merge`, `reparent`) team members. |
 | `FAC_ask` | (Managed helpers) Ask the direct parent when blocked. |
 | `FAC_report` | (Managed helpers) Send progress (`final: false`) or final result (`final: true`) to the parent. |
 
-Legacy tool names (`fac_*`, `ask_parent`, `report_parent`, `feedback`, and `futureaide_*`) remain silently callable for backward compatibility.
-
-See the [reference](REFERENCE.md) for configuration, arguments, and compatibility. Release history is in the [change log](CHANGELOG.md).
+See the [reference](REFERENCE.md) for configuration and arguments. Release history is in the [change log](CHANGELOG.md).
 
 ## Development checks
 

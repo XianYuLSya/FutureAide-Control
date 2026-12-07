@@ -192,10 +192,13 @@ test('adopt ignores archived time limits on immediate and later dispatch', async
   ]) {
     store.saveAgentStub({ agentId: name, ownerId, rootOwnerId: ownerId, name, target: 'claude-cli', workspace,
       resumeSessionId: `session-${name}`, timeout: 'max', turnTimeoutMs: 0 });
-    const response = await client.callTool({ name: 'fac_team', arguments: { action: 'adopt', ...options } });
-    const adopted = JSON.parse(response.content[0].text);
+    const rejectedAction = JSON.parse((await client.callTool({ name: 'FAC_team', arguments: { action: 'adopt', name } })).content[0].text);
+    assert.equal(rejectedAction.error.code, 'invalid-arguments');
+    const rejectedTool = JSON.parse((await client.callTool({ name: 'fac_team', arguments: { action: 'adopt', name } })).content[0].text);
+    assert.equal(rejectedTool.error.code, 'unknown-tool');
+    const adopted = await service.manageTeam({ action: 'adopt', ...options }, extra);
     assert.equal(adopted.ok, true, JSON.stringify(adopted));
-    assert.equal(adopted.affected, name);
+    assert.equal(adopted.name, name);
     const member = store.named(ownerId, name);
     assert.equal(store.agentStub(name), undefined);
     assert.equal(member.turnTimeoutMs, undefined);

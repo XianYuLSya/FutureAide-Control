@@ -124,7 +124,7 @@ export async function runClaudeTurn({ directory, spawn: spawnImpl = spawn, sleep
     onReadError: () => addWarning(state, 'claude-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
   });
   const reportTools = turn.mcpServer
-    ? new Set(['FAC_report', 'report_parent'].map(tool => mcpToolName(turn.mcpServer, tool)))
+    ? new Set([mcpToolName(turn.mcpServer, 'FAC_report')])
     : undefined;
   let nativeSessionId;
   const businessStarted = () => !turn.stagedControl || state.businessSubmitted;

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createClaudeCliBackend } from '../src/claude-cli-backend.mjs';
+import { homeKey, resolveClaudeHome } from '../src/claude-homes.mjs';
 import { CLAUDE_TURN_FILES, applyClaudeLine, claudeTurnOutcome, createClaudeTurnState,
   probeClaudeCli, readClaudeTurn, startClaudeTurn } from '../src/claude-cli-runner.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
@@ -62,7 +63,7 @@ async function setup(t, ...scenarios) {
   };
   const probe = (options = {}) => probeClaudeCli({ config, env, claudeHomesStatePath: statePath,
     findCli: async () => cli, checkProxy: async url => ({ ok: url === healthyProxy }), ...options });
-  return { homes, workspace, config, statePath, prepare, execute, run, inputs, probe };
+  return { homes, workspace, config, env, statePath, prepare, execute, run, inputs, probe };
 }
 
 async function transcript(home, id) {
@@ -100,17 +101,68 @@ test('quota after a read replays the exact prompt in a fresh session and persist
   assert.equal(state.activeHome, second);
   assert.equal(state.hasSwitched, true);
   assert.equal(state.sessionHomes[attempts[1].sessionId], second);
-  assert.equal(state.exhaustedHomes[first].cooldownUntil - state.exhaustedHomes[first].exhaustedAt, 1800000);
+  const exhausted = state.exhaustedHomes[homeKey(first)];
+  assert.equal(exhausted.cooldownUntil - exhausted.exhaustedAt, 1800000);
 });
 
-for (const tool of ['Bash', 'Write', 'mcp__service__publish']) {
-  test('quota after tool_use does not replay ' + tool, async t => {
-    const pool = await setup(t, { tool, error: 'out of extra usage' }, {});
+for (const [toolType, tool] of [
+  ['tool_use', 'Bash'], ['tool_use', 'Write'], ['tool_use', 'mcp__service__publish'],
+  ['mcp_tool_use', 'publish'], ['server_tool_use', 'code_execution'],
+]) {
+  test('quota after ' + toolType + ' does not replay ' + tool, async t => {
+    const pool = await setup(t, { toolType, tool, error: 'out of extra usage' }, {});
     const native = await pool.run('side-effect');
     assert.equal(native.error?.code, 'insufficient_quota');
     assert.deepEqual((await pool.inputs()).map(item => item.home), [pool.homes[0]]);
   });
 }
+
+test('an assistant rate limit followed by a successful result completes on the original home', async t => {
+  const pool = await setup(t, { assistantError: 'rate_limit_error' }, {});
+  const native = await pool.run('internal-recovery');
+  assert.equal(native.state, 'ended', JSON.stringify(native.error));
+  assert.deepEqual((await pool.inputs()).map(input => input.home), [pool.homes[0]]);
+  assert.deepEqual((await readJson(pool.statePath)).exhaustedHomes, {});
+});
+
+test('an unconfigured CLI uses its implicit Home without setting CLAUDE_CONFIG_DIR', async t => {
+  const pool = await setup(t, {});
+  const defaultHome = path.join(pool.workspace, '.claude');
+  await rename(pool.homes[0], defaultHome);
+  delete pool.config.claudeFallbackHomes;
+  delete pool.config.claudeConfigDir;
+  delete pool.env.CLAUDE_CONFIG_DIR;
+  const native = await pool.run('default');
+  assert.equal(native.state, 'ended', JSON.stringify(native.error));
+  assert.equal(native.claudeConfigDir, resolveClaudeHome({ config: pool.config, env: pool.env }));
+  assert.deepEqual((await pool.inputs()).map(input => [input.home, input.configDirEnv]), [[defaultHome, null]]);
+});
+
+test('preemption saves the resumable native session and its home together or clears both', async () => {
+  const sessionId = randomUUID();
+  const workspace = path.resolve('fixture-workspace');
+  const first = path.join(workspace, 'first');
+  const second = path.join(workspace, 'second');
+  const record = { agentId: 'member', ownerId: 'owner', name: 'member', sessionId: 'logical-session',
+    workspace, target: 'claude-cli', task: { taskId: 'task' } };
+  for (const resumable of [true, false]) {
+    let saved = { active: 'request', sessionId: randomUUID(), started: resumable, claudeConfigDir: first,
+      requests: { request: { taskId: 'task', status: 'accepted' } } };
+    const backend = createClaudeCliBackend(record, {
+      load: () => record, requestDirectory: () => workspace, readNativeState: () => saved,
+      writeNativeState: value => { saved = structuredClone(value); return true; },
+      runner: {
+        cancelClaudeTurn: async () => ({ ok: true, stopped: true }),
+        readClaudeTurn: async () => ({ cliSessionId: resumable ? sessionId : null,
+          sessionStarted: resumable, claudeConfigDir: second }),
+      },
+    });
+    assert.equal((await backend.preemptTurn(record, { expectedRequestId: 'request' })).sessionResumable, resumable);
+    assert.equal(saved.sessionId, resumable ? sessionId : undefined);
+    assert.equal(saved.claudeConfigDir, resumable ? second : undefined);
+    assert.equal(saved.started, resumable ? true : undefined);
+  }
+});
 
 test('each exhausted home is tried once and the final error retains insufficient_quota', async t => {
   const pool = await setup(t, { error: 'Claude AI usage limit reached' }, { stderr: 'rate_limit_exceeded' });
@@ -118,7 +170,7 @@ test('each exhausted home is tried once and the final error retains insufficient
   assert.equal(native.state, 'failed');
   assert.equal(native.error?.code, 'insufficient_quota');
   assert.deepEqual((await pool.inputs()).map(item => item.home), pool.homes);
-  assert.deepEqual(Object.keys((await readJson(pool.statePath)).exhaustedHomes).sort(), [...pool.homes].sort());
+  assert.deepEqual(Object.keys((await readJson(pool.statePath)).exhaustedHomes).sort(), pool.homes.map(homeKey).sort());
   await assert.rejects(pool.probe(), { code: 'insufficient_quota' });
 });
 
@@ -205,7 +257,7 @@ test('a refused per-home proxy fails over before sending and the backup CLI rece
   const native = await pool.run('proxy');
   assert.equal(native.state, 'ended', JSON.stringify(native.error));
   assert.deepEqual((await pool.inputs()).map(item => [item.home, item.proxy]), [[pool.homes[1], healthyProxy]]);
-  assert.equal((await readJson(pool.statePath)).exhaustedHomes[pool.homes[0]].code, 'proxy-unavailable');
+  assert.equal((await readJson(pool.statePath)).exhaustedHomes[homeKey(pool.homes[0])].code, 'proxy-unavailable');
 });
 
 test('success clears an expired mark but an older successful worker preserves a later worker’s quota mark', async t => {
@@ -216,7 +268,7 @@ test('success clears an expired mark but an older successful worker preserves a 
     [first]: { exhaustedAt: past, cooldownUntil: past + 1800000, code: 'insufficient_quota' },
   } });
   assert.equal((await pool.run('recovered')).state, 'ended');
-  assert.equal((await readJson(pool.statePath)).exhaustedHomes[first], undefined);
+  assert.equal((await readJson(pool.statePath)).exhaustedHomes[homeKey(first)], undefined);
   const scenario = path.join(first, 'fixture-scenario.json');
   await writeJson(scenario, { waitForRelease: true });
   const original = pool.run('older');
@@ -233,7 +285,7 @@ test('success clears an expired mark but an older successful worker preserves a 
   const earlier = await original;
   assert.equal(earlier.state, 'ended', JSON.stringify(earlier.error));
   const state = await readJson(pool.statePath);
-  assert.equal(state.exhaustedHomes[first].code, 'insufficient_quota');
+  assert.equal(state.exhaustedHomes[homeKey(first)].code, 'insufficient_quota');
   assert.equal(state.sessionHomes[earlier.cliSessionId], first);
   assert.equal(state.sessionHomes[later.cliSessionId], second);
 });
@@ -247,6 +299,7 @@ test('overloaded and successful text that quotes a usage error leave the busines
 
   const state = createClaudeTurnState({ sessionId: randomUUID() });
   applyClaudeLine(state, JSON.stringify({ type: 'system', subtype: 'init', session_id: state.sessionId, permissionMode: 'auto' }));
+  applyClaudeLine(state, JSON.stringify({ type: 'assistant', error: 'rate_limit', message: { content: [] } }));
   applyClaudeLine(state, JSON.stringify({ type: 'assistant', message: { role: 'assistant',
     content: [{ type: 'text', text: 'The manual mentions "out of extra usage".' }] } }));
   applyClaudeLine(state, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: "You've hit your limit" }));
@@ -258,6 +311,9 @@ test('overloaded and successful text that quotes a usage error leave the busines
 test('raw output, structured assistant error and stderr on a non-zero exit preserve the quota code', () => {
   const samples = [
     ["Claude AI usage limit reached", ''],
+    ['5-hour limit reached', ''], ['', 'Weekly limit reached'],
+    [JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true,
+      result: "You've reached your usage limit." }), ''],
     [JSON.stringify({ type: 'assistant', error: 'rate_limit_error', message: { content: [] } }), ''],
     [JSON.stringify({ type: 'assistant', error: 'rate_limit', message: { content: [{ type: 'text', text: 'Try again later.' }] } }), ''],
     ['', 'insufficient_quota'],

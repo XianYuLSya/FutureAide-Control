@@ -1,11 +1,12 @@
 import { existsSync } from 'node:fs';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const args = process.argv.slice(2);
-const home = process.env.CLAUDE_CONFIG_DIR;
+const home = process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude');
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 
 if (args[0] === '--run-worker') {
@@ -60,12 +61,16 @@ async function printTurn() {
     if (event.type !== 'user') throw new Error('Expected a business input');
     const prompt = event.message.content;
     await appendFile(transcript, JSON.stringify(event) + '\n');
-    await appendFile('business-inputs.jsonl', JSON.stringify({ home, sessionId, resumed, prompt,
+    await appendFile('business-inputs.jsonl', JSON.stringify({ home, configDirEnv: process.env.CLAUDE_CONFIG_DIR ?? null,
+      sessionId, resumed, prompt,
       requestId: process.env.FUTUREAIDE_RUN_ID, proxy: process.env.HTTPS_PROXY ?? null }) + '\n');
     emit(event);
     if (scenario.tool) {
       emit({ type: 'assistant', session_id: sessionId, message: { role: 'assistant',
-        content: [{ type: 'tool_use', id: 'tool-1', name: scenario.tool, input: {} }] } });
+        content: [{ type: scenario.toolType ?? 'tool_use', id: 'tool-1', name: scenario.tool, input: {} }] } });
+    }
+    if (scenario.assistantError) {
+      emit({ type: 'assistant', session_id: sessionId, error: scenario.assistantError, message: { content: [] } });
     }
     if (scenario.waitForRelease) {
       const deadline = Date.now() + 30000;

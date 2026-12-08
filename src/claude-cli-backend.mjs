@@ -407,9 +407,11 @@ export function createClaudeCliBackend(record, deps = {}) {
       if (sessionResumable) {
         value["sessionId"] = sessionId;
         value.started = true;
+        value.claudeConfigDir = native?.claudeConfigDir ?? value.claudeConfigDir;
       } else {
         delete value["sessionId"];
         delete value.started;
+        delete value.claudeConfigDir;
       }
       value.sessionCwd = sessionResumable ? (native?.sessionCwd ?? value.sessionCwd ?? load().workspace) : undefined;
       request.preempted = { ok: true, stopped: true, sessionId, sessionResumable, sessionCwd: value.sessionCwd ?? null };

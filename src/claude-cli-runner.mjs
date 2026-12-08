@@ -785,8 +785,14 @@ function applyResultEvent(state, value) {
   state.resultSeen = true;
   state.resultSubtype = subtype;
   state.resultIsError = isError;
-  if (isError) state.failureQuota ??= quotaTurnError(value.error?.code ?? value.error?.type ?? value.error_code ?? subtype,
-    [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' '));
+  if (isError) {
+    state.failureQuota ??= quotaTurnError(value.error?.code ?? value.error?.type ?? value.error_code ?? subtype,
+      [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' '));
+  } else {
+    // Claude can recover from a rejected request inside the same process.
+    delete state.failureQuota;
+    state.rateLimitRejected = false;
+  }
   state.lastStep = state.resultIsError
     ? clipLastStep(`错误: ${state.resultSubtype || '执行失败'}`)
     : '回合已完成';
@@ -846,7 +852,8 @@ export function applyClaudeLine(state, line) {
       && value.uuid === state.inputUuid && value.session_id === businessSession) state.businessAccepted = true;
   if (value.type === 'assistant') {
     if (value.isReplay !== true && Array.isArray(value.message?.content)
-        && value.message.content.some(part => part?.type === 'tool_use' && !['Read', 'Glob', 'Grep'].includes(part.name))) {
+        && value.message.content.some(part => part?.type === 'mcp_tool_use' || part?.type === 'server_tool_use'
+          || (part?.type === 'tool_use' && !['Read', 'Glob', 'Grep'].includes(part.name)))) {
       state.toolMayHaveSideEffects = true;
     }
     const error = value.error ?? value.message?.error;
@@ -952,7 +959,7 @@ export function claudeTurnOutcome({ state, exitCode = null, cancelled = false, s
   const reported = state.resultIsError
     ? [state.resultText, ...(state.resultErrors ?? [])].filter(Boolean).join(' ')
     : '';
-  if (state.failureQuota || exitCode !== 0 || state.resultIsError || !state.resultSeen) {
+  if (exitCode !== 0 || state.resultIsError || !state.resultSeen) {
     const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, [
       stderrTail, ...(state.rawTail ?? []), reported,
     ].filter(Boolean).join(' '));
@@ -1102,6 +1109,7 @@ async function startClaudeTurnWithSlot(input, deps) {
     boundResume = false;
   }
   const state = createClaudeTurnState({ requestId, sessionId: boundSession, workspace, message, mcpRequired: serverName });
+  state.claudeConfigDir = currentHome;
   let turn;
   try {
     if (mcpFile) {
@@ -1150,7 +1158,8 @@ async function startClaudeTurnWithSlot(input, deps) {
       inputUuid: input.stagedControl === true ? randomUUID() : null,
       mcpServer: serverName ?? null,
       route: resolvedRoute, routeConfig,
-      claudeConfigDir: currentHome,
+      // An implicit default selects Claude's default Keychain service on macOS.
+      ...(pool || launchConfig?.claudeConfigDir || baseEnv.CLAUDE_CONFIG_DIR ? { claudeConfigDir: currentHome } : {}),
       ...(pool ? { claudeHomePool: pool } : {}),
       ...(resolvedCallerEnv ? { callerEnv: resolvedCallerEnv } : {}),
       ...(resolvedReportConfig ? { reportConfig: resolvedReportConfig } : {}),

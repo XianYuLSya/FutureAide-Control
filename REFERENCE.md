@@ -17,6 +17,23 @@
 - 派发成功返回 `name`、`taskKey` 与 `wakeCmd`。每个受管 CLI 都须绑定代理端口/URL，支持显式选择 `direct`。
 - 本机代理可按端口在配置 `proxyLaunch` 登记启动命令，如 `"proxyLaunch": { "7890": { "command": "proxy/mihomo.exe", "args": ["-d", "proxy"] } }`（相对路径按配置文件目录解析，`cwd` 默认命令所在目录）。绑定 `127.0.0.1`/`localhost` 的端口没有监听时，FAC 在首次查路由时隐藏拉起它，独立于 FAC 进程，所有派发等它就绪（`startupTimeoutMs`，默认 15000）；端口被别的程序占着则不拉。
 
+## Claude CLI 订阅目录
+
+`claudeConfigDir` 指定主号目录，省略时取 `CLAUDE_CONFIG_DIR` 或 `~/.claude`。在基础配置或命名配置档中设置 `claudeFallbackHomes`，即可在主号之后按顺序使用备用订阅。要显式列出整个池，使用 `claudeHomes`。配置档可覆盖基础配置的列表和冷却时间。
+
+```json
+{
+  "claudeFallbackHomes": [
+    { "claudeConfigDir": "accounts/backup", "label": "backup", "proxyPort": 8080 }
+  ],
+  "claudeHomeCooldownMs": 1800000
+}
+```
+
+每项可以是目录字符串，也可以是对象。目录字段兼容 `home` 和 `path`，相对路径以配置文件所在目录为准。`enabled: false` 停用条目。`proxy`（代理 URL）或 `proxyPort` 可覆盖该订阅的代理。`FUTUREAIDE_CLAUDE_FALLBACK_HOMES` 可用 JSON 数组或分号分隔路径覆盖配置中的列表。
+
+首次登录备用目录可运行 `fac auth login claude-cli --claude-home backup`。选择器接受标签或目录路径。启用了多个目录时，请显式选择登录目标。某个订阅额度耗尽时，尚未发起可能产生副作用的工具调用且未取消的回合可切到健康订阅重试。耗尽目录默认冷却 30 分钟，后续回合优先使用当前健康目录。目标目录没有原生会话时，FAC 分配新的 Claude 会话 ID。
+
 ## 派发预设
 
 在基础 JSON 配置与命名配置档中设置 `presets` 对象，键即预设名称（区分大小写、非空，不含斜杠与控制字符）；配置档继承基础条目，同名称整条覆盖，设为 `null` 可删继承条目。

@@ -36,7 +36,7 @@ const fakeCli = `
   import { appendFileSync } from 'node:fs';
   const args = process.argv.slice(2);
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    /^(?:(?:http|https|all|no)_proxy|CODEX_HOME|FIXTURE_MARKER|FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE)$/i.test(key)));
+    /^(?:(?:http|https|all|no)_proxy|CODEX_HOME|CLAUDE_CONFIG_DIR|FIXTURE_MARKER|FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE)$/i.test(key)));
   appendFileSync(process.env.FIXTURE_CAPTURE, JSON.stringify({ args, env }) + '\\n');
   if (args.join(' ') === 'auth status') {
     console.log(JSON.stringify({ loggedIn: process.env.FIXTURE_LOGGED_OUT !== '1', authMethod: 'oauth' }));
@@ -336,6 +336,45 @@ test('managed auth refuses missing or unreachable routes without locating or spa
   await assert.rejects(exec(process.execPath, [cliEntry, 'auth', 'login', 'agy', '--config', configFile],
     { env, timeout: 10000 }), { code: 1, stderr: /"code": "agy-cli-login-unsupported"/ });
   await assert.rejects(f.calls(), { code: 'ENOENT' });
+});
+
+test('Claude login chooses a configured path or label and its proxy before the first sign-in', async t => {
+  const f = await fixture(t);
+  const primary = path.join(f.root, 'primary');
+  const backup = path.join(f.root, 'backup');
+  const off = path.join(f.root, 'disabled');
+  const shared = await localProxy(t);
+  const dedicated = await localProxy(t);
+  const configFile = path.join(f.root, 'config.json');
+  const config = { claudeConfigDir: primary, claudeCliPath: f.cli, cliRoutes: { 'claude-cli': shared.port } };
+  const entry = { home: backup, label: 'backup account', proxyPort: dedicated.port };
+  await writeFile(configFile, JSON.stringify({ ...config, claudeFallbackHomes: [
+    entry, path.join(backup, '..', 'backup'), { path: off, enabled: false },
+  ] }));
+  const options = { env: { ...f.env, FUTUREAIDE_CLAUDE_CLI_PROXY_PORT: String(shared.port) }, timeout: 10000 };
+  const login = (...args) => exec(process.execPath, [cliEntry, 'auth', 'login', 'claude-cli', '--config', configFile, ...args], options);
+  await assert.rejects(login(), { code: 1, stderr: /--claude-home <path\|label>/ });
+  await assert.rejects(login('--claude-home', off), { code: 1, stderr: /must match an enabled Claude Home/ });
+  await assert.rejects(f.calls(), { code: 'ENOENT' });
+  await login('--claude-home', entry.label, '--', '--flag', 'literal value');
+  await login('--claude-home', backup);
+  await login('--claude-home', primary);
+  const calls = await f.calls();
+  assert.deepEqual(calls.map(call => call.env.CLAUDE_CONFIG_DIR), [backup, backup, primary]);
+  assert.deepEqual(calls[0].args, ['auth', 'login', '--flag', 'literal value']);
+  assertLocked(calls[0].env, dedicated.url);
+  assertLocked(calls[1].env, dedicated.url);
+  assertLocked(calls[2].env, shared.url);
+
+  await writeFile(configFile, JSON.stringify({ ...config, claudeHomes: [entry] }));
+  await assert.rejects(login('--claude-home', primary), { code: 1, stderr: /must match an enabled Claude Home/ });
+  await login();
+  assert.equal((await f.calls()).at(-1).env.CLAUDE_CONFIG_DIR, backup);
+  await writeFile(configFile, JSON.stringify({ ...config, claudeHomes: [entry, { home: primary, label: entry.label }] }));
+  await assert.rejects(login('--claude-home', entry.label), { code: 1, stderr: /label matches multiple accounts/ });
+  await writeFile(configFile, JSON.stringify({ ...config, claudeHomes: [] }));
+  await assert.rejects(login(), { code: 1, stderr: /No enabled Claude Home/ });
+  assert.equal((await f.calls()).length, 4);
 });
 
 test('Codex login selects an enabled account home and its own proxy before spawning', async t => {

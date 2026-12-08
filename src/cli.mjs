@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createProfile, listProfiles, loadConfig, loadManagedRosterConfig, maintenanceConfigPath,
   resolveCodexFallbackHomes, usesExplicitCodexHomes } from './config.mjs';
-import { publicRouteSummary, resolveCliRoute } from './cli-proxy.mjs';
+import { FALLBACK_PROXY_ENV_KEY, publicRouteSummary, resolveCliRoute, TARGET_ENV_KEYS } from './cli-proxy.mjs';
 import { boundedOutput, cliLoginGuidance, errorResult, taskFailureError } from './control-errors.mjs';
 import { terminalRound } from './scoped-projections.mjs';
 import { CLI_TARGETS, CURRENT_CONTRACT, CURRENT_SURFACE, LEGACY_SURFACE, isWakeConversationId,
@@ -56,6 +56,7 @@ const { values, positionals } = parseArgs({
     'base-sha': { type: 'string' }, 'discard-worktree': { type: 'boolean' },
     'question-id': { type: 'string', multiple: true },
     'codex-home': { type: 'string' },
+    'claude-home': { type: 'string' },
   },
 });
 
@@ -301,6 +302,18 @@ async function loginHomePath(home) {
   }
 }
 
+async function matchLoginHome(homes, selector, field, name) {
+  if (!selector.trim()) throw invalid(`--${name.toLowerCase()}-home requires a path or configuration label.`);
+  const labeled = path.isAbsolute(selector) ? [] : homes.filter(home => home.label === selector);
+  if (labeled.length > 1) throw invalid(`The ${name} Home label matches multiple accounts. Select a path.`);
+  const requested = await loginHomePath(selector);
+  const selected = homes.find(home => pathKey(home[field]) === pathKey(requested));
+  if (selected && labeled[0] && selected !== labeled[0]) {
+    throw invalid(`The ${name} Home path and label match different accounts. Select an absolute path.`);
+  }
+  return { home: selected ?? labeled[0], viaLabel: !selected && labeled.length === 1, requested };
+}
+
 async function selectCodexLoginHome(config, env, selector, getPoolDefault) {
   const directory = config.configFile ? path.dirname(config.configFile) : process.cwd();
   const entries = resolveCodexFallbackHomes(config, env, directory);
@@ -318,20 +331,11 @@ async function selectCodexLoginHome(config, env, selector, getPoolDefault) {
     throw Object.assign(new Error('No enabled Codex Home is available.'), { code: 'codex-cli-no-enabled-home' });
   }
   if (selector !== undefined) {
-    if (!selector.trim()) throw invalid('--codex-home requires a path or configuration label.');
-    const labeled = path.isAbsolute(selector) ? [] : homes.filter(home => home.label === selector);
-    if (labeled.length > 1) throw invalid('The Codex Home label matches multiple accounts. Select a path.');
-    const requested = await loginHomePath(selector);
-    const selected = homes.find(home => pathKey(home.codexHome) === pathKey(requested));
-    if (labeled[0] && labeled[0] !== selected) {
-      const matchesDefault = !selected && !explicit && entries !== undefined
-        && pathKey(requested) === pathKey(await getPoolDefault());
-      if (selected || matchesDefault) {
-        throw invalid('The Codex Home path and label match different accounts. Select an absolute path.');
-      }
-      return labeled[0];
+    const { home, viaLabel, requested } = await matchLoginHome(homes, selector, 'codexHome', 'Codex');
+    if (viaLabel && !explicit && entries !== undefined && pathKey(requested) === pathKey(await getPoolDefault())) {
+      throw invalid('The Codex Home path and label match different accounts. Select an absolute path.');
     }
-    if (selected) return selected;
+    if (home) return home;
     if (!explicit) return { requestedDefault: requested, usePoolDefault: entries !== undefined };
     throw invalid('--codex-home must match an enabled Codex Home in the configuration.');
   }
@@ -343,7 +347,21 @@ async function selectCodexLoginHome(config, env, selector, getPoolDefault) {
   if (entries !== undefined) return { usePoolDefault: true };
 }
 
-export async function loginWithCliRoute({ target, args = [], configFile, profile, codexHome }, {
+async function selectClaudeLoginHome(config, env, selector) {
+  const { claudeHomeEntries } = await import('./claude-homes.mjs');
+  const directory = config.configFile ? path.dirname(config.configFile) : process.cwd();
+  const homes = await claudeHomeEntries(config, env, directory);
+  if (!homes.length) throw Object.assign(new Error('No enabled Claude Home is available.'), { code: 'claude-cli-no-enabled-home' });
+  if (selector !== undefined) {
+    const { home } = await matchLoginHome(homes, selector, 'claudeConfigDir', 'Claude');
+    if (!home) throw invalid('--claude-home must match an enabled Claude Home in the configuration.');
+    return home;
+  }
+  if (homes.length === 1) return homes[0];
+  throw Object.assign(new Error('Choose the Claude account with --claude-home <path|label>.'), { code: 'claude-cli-login-home-required' });
+}
+
+export async function loginWithCliRoute({ target, args = [], configFile, profile, codexHome, claudeHome }, {
   env = process.env, load = loadConfig, findCli, spawnChild = spawn, checkProxy, write = console.error,
 } = {}) {
   const name = target?.endsWith('-cli') ? target : target + '-cli';
@@ -351,6 +369,7 @@ export async function loginWithCliRoute({ target, args = [], configFile, profile
   if (name === 'agy-cli') throw Object.assign(new Error(cliLoginGuidance(name)), { code: 'agy-cli-login-unsupported' });
   const claude = name === 'claude-cli';
   if (claude && codexHome !== undefined) throw invalid('--codex-home applies to Codex login.');
+  if (!claude && claudeHome !== undefined) throw invalid('--claude-home applies to Claude login.');
 
   const config = await load(configFile, profile);
   const { codexLaunchEnvironment, findCodexCli, normalizeCliSpec, resolveCodexHome } = await import('./codex-cli-runner.mjs');
@@ -359,13 +378,14 @@ export async function loginWithCliRoute({ target, args = [], configFile, profile
   const getSharedRoute = () => resolveCliRoute(routeOptions);
   const getPoolDefault = async () => loginHomePath(path.resolve(config.workspace ?? process.cwd(),
     resolveCodexHome({ env })));
-  const home = claude ? undefined : await selectCodexLoginHome(config, env, codexHome, getPoolDefault);
+  const home = claude ? await selectClaudeLoginHome(config, env, claudeHome)
+    : await selectCodexLoginHome(config, env, codexHome, getPoolDefault);
   const proxy = home?.proxy ?? home?.proxyPort;
   const getLoginRoute = () => proxy === undefined ? getSharedRoute() : resolveCliRoute({
     ...routeOptions,
     config: { ...config, cliRoutes: { ...config.cliRoutes, [name]: proxy } },
     env: Object.fromEntries(Object.entries(env).filter(([key]) =>
-      !/^FUTUREAIDE_(?:CODEX_CLI_PROXY(?:_PORT)?|CLI_PROXY)$/i.test(key))),
+      !TARGET_ENV_KEYS[name].includes(key.toUpperCase()) && key.toUpperCase() !== FALLBACK_PROXY_ENV_KEY)),
   });
   const requireLoginRoute = async () => {
     const route = await getLoginRoute();
@@ -385,7 +405,7 @@ export async function loginWithCliRoute({ target, args = [], configFile, profile
 
   const route = await requireLoginRoute();
   const boundHome = home?.codexHome ?? (home?.usePoolDefault ? resolveCodexHome({ env }) : undefined);
-  const childEnv = claude ? claudeLaunchEnvironment(env, route, config.claudeConfigDir) : codexLaunchEnvironment({
+  const childEnv = claude ? claudeLaunchEnvironment(env, route, home.claudeConfigDir) : codexLaunchEnvironment({
     workspace: config.workspace, route, codexHome: boundHome,
   }, env);
   if (home?.requestedDefault && pathKey(home.requestedDefault) !== pathKey(await loginHomePath(childEnv.CODEX_HOME))) {
@@ -415,7 +435,7 @@ const usage = `fac <team|board|wait|proxy|auth|models|profiles|profile-create|co
   wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout SECONDS] [--raw] [--after CURSOR]
   proxy status [codex-cli|claude-cli|agy-cli|all]
   proxy bind <codex-cli|claude-cli|agy-cli|all> <port|url|direct>
-  auth login <claude-cli|codex-cli|agy-cli> [--codex-home PATH|LABEL] [-- CLI_ARGS]  （别名：claude、codex、agy）
+  auth login <claude-cli|codex-cli|agy-cli> [--claude-home PATH|LABEL | --codex-home PATH|LABEL] [-- CLI_ARGS]  （别名：claude、codex、agy）
     agy 可在 Antigravity 中登录。
   models
   models set <codex-cli|claude-cli|agy-cli> m1,m2
@@ -436,6 +456,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
   try {
     const command = positionals[0];
     if (command !== 'auth' && values['codex-home'] !== undefined) throw invalid('--codex-home applies to Codex login.');
+    if (command !== 'auth' && values['claude-home'] !== undefined) throw invalid('--claude-home applies to Claude login.');
     if (managed && (command === 'cleanup' || command.startsWith('feedback-')
         || ['profiles', 'profile-create', 'codex-status', 'auth'].includes(command))) {
       throw deny('Host maintenance requires the owner.');
@@ -727,6 +748,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
         }
         process.exitCode = await loginWithCliRoute({
           target, args, configFile: values.config, profile: values.profile, codexHome: values['codex-home'],
+          claudeHome: values['claude-home'],
         });
         result = { ok: process.exitCode === 0 };
         break;

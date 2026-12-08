@@ -61,9 +61,11 @@ const proxyFields = {
 };
 const codexServiceTierFields = ['codexServiceTier', 'codexCliServiceTier', 'serviceTier'];
 const codexHomeFields = ['codexFallbackHomes', 'codexHomes', 'codexHomeCooldownMs'];
+const claudeHomeFields = ['claudeFallbackHomes', 'claudeHomes', 'claudeHomeCooldownMs'];
 // Preserve which field supplied the normalized list through profile inheritance.
 const EXPLICIT_CODEX_HOMES = Symbol('explicitCodexHomes');
-const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
+const EXPLICIT_CLAUDE_HOMES = Symbol('explicitClaudeHomes');
+const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, ...claudeHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
 
 export function normalizeDisabledTargets(value) {
   if (!Array.isArray(value)) return [];
@@ -132,23 +134,33 @@ function validateOptionalPath(value, field) {
 }
 
 export const DEFAULT_CODEX_HOME_COOLDOWN_MS = 1800000;
+export const DEFAULT_CLAUDE_HOME_COOLDOWN_MS = DEFAULT_CODEX_HOME_COOLDOWN_MS;
 
 export function resolveCodexFallbackHomes(config = {}, env = process.env, directory = process.cwd()) {
-  const fromEnv = env.FUTUREAIDE_CODEX_FALLBACK_HOMES?.trim();
-  let entries = config.codexFallbackHomes ?? config.codexHomes;
+  return parseHomeEntries(config.codexFallbackHomes ?? config.codexHomes, 'codexFallbackHomes', 'codexHome',
+    env, 'FUTUREAIDE_CODEX_FALLBACK_HOMES', directory);
+}
+
+export function resolveClaudeFallbackHomes(config = {}, env = process.env, directory = process.cwd()) {
+  return parseHomeEntries(config.claudeFallbackHomes ?? config.claudeHomes, 'claudeFallbackHomes', 'claudeConfigDir',
+    env, 'FUTUREAIDE_CLAUDE_FALLBACK_HOMES', directory);
+}
+
+function parseHomeEntries(entries, listField, pathField, env, envKey, directory) {
+  const fromEnv = env[envKey]?.trim();
   if (fromEnv?.startsWith('[')) {
     try { entries = JSON.parse(fromEnv); }
-    catch { throw new Error('FUTUREAIDE_CODEX_FALLBACK_HOMES must contain a valid JSON array or semicolon-separated paths.'); }
+    catch { throw new Error(envKey + ' must contain a valid JSON array or semicolon-separated paths.'); }
   } else if (fromEnv) {
     entries = fromEnv.split(';').map(value => value.trim()).filter(Boolean);
   }
   if (entries === undefined) return undefined;
-  if (!Array.isArray(entries)) throw new Error('codexFallbackHomes must be an array.');
+  if (!Array.isArray(entries)) throw new Error(listField + ' must be an array.');
   return entries.map((value, index) => {
-    const field = `codexFallbackHomes[${index}]`;
-    const entry = typeof value === 'string' ? { codexHome: value } : value;
+    const field = `${listField}[${index}]`;
+    const entry = typeof value === 'string' ? { [pathField]: value } : value;
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`${field} must be a path or object.`);
-    const home = validateOptionalPath(entry.codexHome ?? entry.home ?? entry.path ?? null, `${field}.codexHome`);
+    const home = validateOptionalPath(entry[pathField] ?? entry.home ?? entry.path ?? null, `${field}.${pathField}`);
     const { label, proxy, proxyPort, enabled } = entry;
     if (label !== undefined && typeof label !== 'string') throw new Error(`${field}.label must be a string.`);
     if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error(`${field}.enabled must be true or false.`);
@@ -159,8 +171,8 @@ export function resolveCodexFallbackHomes(config = {}, env = process.env, direct
       || normalizeProxySpec(proxy)?.mode !== 'proxy')) {
       throw new Error(`${field}.proxy must be a proxy URL.`);
     }
-    const codexHome = /^~[\\/]/.test(home) ? path.resolve(homedir(), home.slice(2)) : path.resolve(directory, home);
-    return { codexHome, ...pick({ label, proxy: proxy?.trim(), proxyPort, enabled }, ['label', 'proxy', 'proxyPort', 'enabled']) };
+    const absolute = /^~[\\/]/.test(home) ? path.resolve(homedir(), home.slice(2)) : path.resolve(directory, home);
+    return { [pathField]: absolute, ...pick({ label, proxy: proxy?.trim(), proxyPort, enabled }, ['label', 'proxy', 'proxyPort', 'enabled']) };
   });
 }
 
@@ -169,20 +181,32 @@ export function usesExplicitCodexHomes(config = {}, env = process.env) {
     && (config[EXPLICIT_CODEX_HOMES] ?? (config.codexFallbackHomes == null && config.codexHomes != null));
 }
 
-function codexHomeSettings(envHomes, ...configs) {
-  const source = configs.find(config => config.codexFallbackHomes !== undefined);
-  const homes = envHomes ?? source?.codexFallbackHomes;
+export function usesExplicitClaudeHomes(config = {}, env = process.env) {
+  return !env.FUTUREAIDE_CLAUDE_FALLBACK_HOMES?.trim()
+    && (config[EXPLICIT_CLAUDE_HOMES] ?? (config.claudeFallbackHomes == null && config.claudeHomes != null));
+}
+
+function homeSettings(field, explicitKey, envHomes, ...configs) {
+  const source = configs.find(config => config[field] !== undefined);
+  const homes = envHomes ?? source?.[field];
   return homes === undefined ? {} : {
-    codexFallbackHomes: homes,
-    [EXPLICIT_CODEX_HOMES]: envHomes === undefined && source[EXPLICIT_CODEX_HOMES],
+    [field]: homes,
+    [explicitKey]: envHomes === undefined && source[explicitKey],
   };
 }
 
 export function resolveCodexHomeCooldownMs(config = {}) {
-  const value = config.codexHomeCooldownMs;
-  if (value === undefined) return DEFAULT_CODEX_HOME_COOLDOWN_MS;
+  return homeCooldownMs(config.codexHomeCooldownMs, 'codexHomeCooldownMs', DEFAULT_CODEX_HOME_COOLDOWN_MS);
+}
+
+export function resolveClaudeHomeCooldownMs(config = {}) {
+  return homeCooldownMs(config.claudeHomeCooldownMs, 'claudeHomeCooldownMs', DEFAULT_CLAUDE_HOME_COOLDOWN_MS);
+}
+
+function homeCooldownMs(value, field, defaultMs) {
+  if (value === undefined) return defaultMs;
   if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error('codexHomeCooldownMs must be a non-negative safe integer.');
+    throw new Error(field + ' must be a non-negative safe integer.');
   }
   return value;
 }
@@ -320,13 +344,17 @@ function cliConfig(value, filename, profile) {
   if (value.claudeCallbackReminderMs !== undefined) claudeCallbackReminderMs(value.claudeCallbackReminderMs);
   const active = pick(value, ['workspace', ...targetFields, ...transportFields, ...behaviorFields]);
   delete active.codexHomes; // Account homes are normalized below.
+  delete active.claudeHomes;
   const codexFallbackHomes = resolveCodexFallbackHomes(value, {}, path.dirname(filename));
+  const claudeFallbackHomes = resolveClaudeFallbackHomes(value, {}, path.dirname(filename));
   if (value.codexHomeCooldownMs !== undefined) resolveCodexHomeCooldownMs(value);
+  if (value.claudeHomeCooldownMs !== undefined) resolveClaudeHomeCooldownMs(value);
   const proxyLaunch = normalizeProxyLaunch(value.proxyLaunch, path.dirname(filename));
   return { ...active, presets: validatePresets(value.presets, profile),
     ...(proxyLaunch !== undefined ? { proxyLaunch } : {}),
     ...(claudeConfigDir !== undefined ? { claudeConfigDir: path.resolve(path.dirname(filename), claudeConfigDir) } : {}),
     ...(codexFallbackHomes !== undefined ? { codexFallbackHomes, [EXPLICIT_CODEX_HOMES]: usesExplicitCodexHomes(value, {}) } : {}),
+    ...(claudeFallbackHomes !== undefined ? { claudeFallbackHomes, [EXPLICIT_CLAUDE_HOMES]: usesExplicitClaudeHomes(value, {}) } : {}),
     ...(compactSwitchMcpEntry !== undefined
       ? { compactSwitchMcpEntry: path.resolve(path.dirname(filename), compactSwitchMcpEntry) } : {}) };
 }
@@ -420,6 +448,7 @@ export async function loadConfig(filename, profile) {
   if (profile !== undefined) validateProfileName(profile);
   const supplied = cliConfig(await readConfiguration(filename, { optional: true }), filename);
   const envCodexHomes = resolveCodexFallbackHomes({}, process.env, path.dirname(filename));
+  const envClaudeHomes = resolveClaudeFallbackHomes({}, process.env, path.dirname(filename));
   const envCallerTokenFile = typeof process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE === 'string' && process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE.trim()
     ? process.env.FUTUREAIDE_ANTIGRAVITY_CALLER_TOKEN_FILE.trim() : undefined;
   if (profile !== undefined) {
@@ -451,8 +480,10 @@ export async function loadConfig(filename, profile) {
       ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields, 'compactSwitchMcpEntry']),
       ...inheritedServiceTiers,
       ...selected,
-      ...codexHomeSettings(envCodexHomes, selected, supplied),
+      ...homeSettings('codexFallbackHomes', EXPLICIT_CODEX_HOMES, envCodexHomes, selected, supplied),
+      ...homeSettings('claudeFallbackHomes', EXPLICIT_CLAUDE_HOMES, envClaudeHomes, selected, supplied),
       codexHomeCooldownMs: resolveCodexHomeCooldownMs({ ...supplied, ...selected }),
+      claudeHomeCooldownMs: resolveClaudeHomeCooldownMs({ ...supplied, ...selected }),
       ...await loadModelSettings({ filename, profileFile, useDefault: useDefaultModels }),
       ...(mergedCliRoutes ? { cliRoutes: mergedCliRoutes } : {}),
       ...(mergedProxyLaunch ? { proxyLaunch: mergedProxyLaunch } : {}),
@@ -484,8 +515,10 @@ export async function loadConfig(filename, profile) {
     workspace: process.cwd(),
     ...resourceDefaults,
     ...supplied,
-    ...codexHomeSettings(envCodexHomes, supplied),
+    ...homeSettings('codexFallbackHomes', EXPLICIT_CODEX_HOMES, envCodexHomes, supplied),
+    ...homeSettings('claudeFallbackHomes', EXPLICIT_CLAUDE_HOMES, envClaudeHomes, supplied),
     codexHomeCooldownMs: resolveCodexHomeCooldownMs(supplied),
+    claudeHomeCooldownMs: resolveClaudeHomeCooldownMs(supplied),
     ...await loadModelSettings({ filename, useDefault: useDefaultModels }),
     ...cleanupSettings(supplied), profile: null,
     requireProxy: supplied.requireProxy ?? true,

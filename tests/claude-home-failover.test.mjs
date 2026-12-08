@@ -226,6 +226,38 @@ test('a later round selects the active home, replaces a foreign session and then
   assert.equal(continued.sessionId, switched.sessionId);
 });
 
+test('leaving a pool preserves recorded ownership even when the new home has a copied transcript', async t => {
+  const pool = await setup(t, {}, {});
+  const [first, second] = pool.homes;
+  const { cliSessionId: sessionId } = await pool.run('pooled');
+  assert.equal((await readJson(pool.statePath)).sessionHomes[sessionId], first);
+  await transcript(second, sessionId);
+  delete pool.config.claudeFallbackHomes;
+  pool.config.claudeConfigDir = second;
+  for (const [requestId, previousHome] of [['leave', first], ['legacy-leave', undefined]]) {
+    const native = await pool.run(requestId, { sessionId, resume: true, previousHome });
+    assert.equal(native.state, 'ended', JSON.stringify(native.error));
+    assert.notEqual(native.cliSessionId, sessionId);
+    const last = (await pool.inputs()).at(-1);
+    assert.deepEqual([last.home, last.resumed, last.sessionId], [second, false, native.cliSessionId]);
+  }
+});
+
+test('entering a pool consults native ownership before trusting a copied transcript', async t => {
+  const pool = await setup(t, {}, {});
+  const [first, second] = pool.homes;
+  delete pool.config.claudeFallbackHomes;
+  const prior = await pool.run('single');
+  assert.equal(prior.claudeConfigDir, first);
+  await transcript(second, prior.cliSessionId);
+  pool.config.claudeHomes = [second];
+  const native = await pool.run('enter', { sessionId: prior.cliSessionId, resume: true, previousHome: prior.claudeConfigDir });
+  assert.equal(native.state, 'ended', JSON.stringify(native.error));
+  const last = (await pool.inputs()).at(-1);
+  assert.deepEqual([last.home, last.resumed, last.sessionId], [second, false, native.cliSessionId]);
+  assert.notEqual(native.cliSessionId, prior.cliSessionId);
+});
+
 test('auth status rejects stale credentials, skips a signed-out home and sends only through the healthy one', async t => {
   const pool = await setup(t, { signedOut: true }, { signedOut: true }, {});
   await rm(path.join(pool.homes[1], '.credentials.json'));

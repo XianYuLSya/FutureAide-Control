@@ -54,7 +54,7 @@ import { createInterface } from 'node:readline';
 import { buildCliProxyEnv, publicRouteSummary } from './cli-proxy.mjs';
 import { cliLaunchConfig, resolveCliLaunchRoute } from './config.mjs';
 import { cliLoginGuidance } from './control-errors.mjs';
-import { canResumeClaudeSession, claudeHomeEntries, claudeHomePool, homeKey, isHomeReadinessError, noAvailableClaudeHome,
+import { canResumeClaudeSession, claudeHomeEntries, claudeHomePool, claudeHomesStatePath, homeKey, isHomeReadinessError, noAvailableClaudeHome,
   readClaudeHomesState, resolveClaudeHome, resolveClaudeHomeRoute, selectClaudeHome } from './claude-homes.mjs';
 import { previousTurnActivity, quotaTurnError, statusProbeRouteGuard } from './codex-cli-runner.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
@@ -1044,8 +1044,8 @@ async function startClaudeTurnWithSlot(input, deps) {
   const prepared = deps.resolveRoute?.prepareTurn ? await deps.resolveRoute.prepareTurn() : { config, resolveRoute: deps.resolveRoute };
   const launchConfig = prepared.config;
   const routeConfig = cliLaunchConfig(launchConfig, explicitRoute, 'claude-cli');
-  const pool = await claudeHomePool({ config: launchConfig, env: baseEnv, directory: workspace,
-    statePath: input.claudeHomesStatePath ?? deps.claudeHomesStatePath });
+  const statePath = input.claudeHomesStatePath ?? deps.claudeHomesStatePath;
+  const pool = await claudeHomePool({ config: launchConfig, env: baseEnv, directory: workspace, statePath });
   // A pool authorizes a route per attempt. Its shared default may be down.
   const resolvedRoute = pool ? undefined : await resolveCliLaunchRoute({ target: 'claude-cli',
     config: routeConfig, env: baseEnv, resolveRoute: prepared.resolveRoute, checkProxy: deps.checkProxy });
@@ -1103,15 +1103,22 @@ async function startClaudeTurnWithSlot(input, deps) {
   const compactSwitch = serverName && managedCompactSwitchServer(config, resolvedCallerEnv, directory, baseEnv);
   const currentHome = resolveClaudeHome({ config: launchConfig, env: baseEnv });
   let boundSession = sessionId, boundResume = resume === true;
-  if (!pool && boundResume && input.previousHome && homeKey(input.previousHome) !== homeKey(currentHome)
-      && !await canResumeClaudeSession(currentHome, sessionId)) {
-    boundSession = randomUUID();
-    boundResume = false;
-  }
   const state = createClaudeTurnState({ requestId, sessionId: boundSession, workspace, message, mcpRequired: serverName });
   state.claudeConfigDir = currentHome;
   let turn;
   try {
+    if (!pool && boundResume) {
+      // Pool settings can be removed between turns; its recorded owner still applies.
+      const { sessionHomes } = await readClaudeHomesState(claudeHomesStatePath({
+        config: launchConfig, env: baseEnv, defaultHome: currentHome, statePath,
+      }));
+      if ((input.previousHome || Object.hasOwn(sessionHomes, sessionId))
+          && !await canResumeClaudeSession(currentHome, sessionId, sessionHomes, input.previousHome)) {
+        boundSession = randomUUID();
+        state.sessionId = boundSession;
+        boundResume = false;
+      }
+    }
     if (mcpFile) {
       let mcpDocument = mcpConfig;
       if (mcpConfig && Object.hasOwn(mcpConfig, 'callerEnv')) {
@@ -1160,7 +1167,7 @@ async function startClaudeTurnWithSlot(input, deps) {
       route: resolvedRoute, routeConfig,
       // An implicit default selects Claude's default Keychain service on macOS.
       ...(pool || launchConfig?.claudeConfigDir || baseEnv.CLAUDE_CONFIG_DIR ? { claudeConfigDir: currentHome } : {}),
-      ...(pool ? { claudeHomePool: pool } : {}),
+      ...(pool ? { claudeHomePool: pool, previousHome: input.previousHome } : {}),
       ...(resolvedCallerEnv ? { callerEnv: resolvedCallerEnv } : {}),
       ...(resolvedReportConfig ? { reportConfig: resolvedReportConfig } : {}),
       startedAt, workerPid: null,

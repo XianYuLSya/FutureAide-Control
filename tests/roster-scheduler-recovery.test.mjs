@@ -263,8 +263,7 @@ function makeScopedForTest(stateDir, workspace, mock, extraConfig = {}) {
     },
     {
       backendAdapters: mock.adapters,
-      ensureSharedMonitor: async () => true,
-      monitorAlive: async () => true,
+      startSharedMonitor: async () => true,
       captureFiles: async () => ({ available: false, reason: 'disabled-in-unit-test' }),
     },
   );

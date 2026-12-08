@@ -21,7 +21,7 @@ if (args[0] === '--run-worker') {
   });
 } else if (args[0] === 'auth' && args[1] === 'status') {
   const scenario = JSON.parse(await readFile(path.join(home, 'fixture-scenario.json'), 'utf8'));
-  const loggedIn = !scenario.signedOut && existsSync(path.join(home, '.credentials.json'));
+  const loggedIn = !scenario.signedOut && (scenario.keychainSignIn === true || existsSync(path.join(home, '.credentials.json')));
   emit({ loggedIn, authMethod: loggedIn ? 'claude.ai' : 'none' });
   process.exitCode = loggedIn ? 0 : 1;
 } else if (args[0] === '--help') {

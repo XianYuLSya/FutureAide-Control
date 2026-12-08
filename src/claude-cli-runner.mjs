@@ -526,7 +526,8 @@ export async function probeClaudeHome({
 export async function probeClaudeCli(options = {}) {
   const { config, env = process.env, resolveRoute, workspace, claudeHomesStatePath } = options;
   const guard = await statusProbeRouteGuard({ target: 'claude-cli', config, env, resolveRoute });
-  const pool = await claudeHomePool({ config: guard.config, env, directory: workspace, statePath: claudeHomesStatePath });
+  const pool = await claudeHomePool({ config: guard.config, env, directory: workspace,
+    statePath: claudeHomesStatePath, platform: options.platform });
   if (!pool) return probeClaudeHome({ ...options, guard });
   const state = await readClaudeHomesState(pool.statePath);
   const attempted = new Set();
@@ -539,7 +540,7 @@ export async function probeClaudeCli(options = {}) {
       last = error;
     }
   }
-  throw last ?? noAvailableClaudeHome(state);
+  throw last ?? noAvailableClaudeHome(pool, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +636,7 @@ const AUTH_ERROR = /\b(?:authentication_(?:failed|error)|unauthorized|invalid (?
 export function claudePreSendError(state, stderr, controlError) {
   const evidence = [stderr, controlError?.message, ...(state.rawTail ?? []),
     ...(state.resultIsError ? [state.resultText, ...(state.resultErrors ?? [])] : [])].filter(Boolean).join(' ');
-  const quota = state.failureQuota ?? quotaTurnError(undefined, evidence);
+  const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence);
   if (quota) return { ...quota, notSent: true };
   if (state.failureAuth || AUTH_ERROR.test(evidence)) {
     return { code: 'claude-cli-auth-required', message: 'Claude rejected the subscription sign-in before receiving the task.', notSent: true };
@@ -836,6 +837,10 @@ export function applyClaudeLine(state, line) {
   state.updatedAt = new Date().toISOString();
   state.lastEventAt = state.updatedAt;
   if (value.type === 'system') { applySystemEvent(state, value); return { kind: 'system' }; }
+  if (value.type === 'rate_limit_event') {
+    state.rateLimitRejected = value.rate_limit_info?.status === 'rejected';
+    return { kind: 'other' };
+  }
   const businessSession = state.cliSessionId ?? state.sessionId;
   if (value.type === 'user' && state.businessSubmitted === true && state.inputUuid
       && value.uuid === state.inputUuid && value.session_id === businessSession) state.businessAccepted = true;
@@ -944,19 +949,18 @@ export function claudeInitError(state) {
 export function claudeTurnOutcome({ state, exitCode = null, cancelled = false, stderrTail = '' } = {}) {
   if (cancelled) return { state: 'cancelled' };
   const tail = tailText(state, stderrTail);
+  const reported = state.resultIsError
+    ? [state.resultText, ...(state.resultErrors ?? [])].filter(Boolean).join(' ')
+    : '';
   if (state.failureQuota || exitCode !== 0 || state.resultIsError || !state.resultSeen) {
-    const quota = state.failureQuota ?? quotaTurnError(undefined, [
-      stderrTail, ...(state.rawTail ?? []), state.resultText, ...(state.resultErrors ?? []),
+    const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, [
+      stderrTail, ...(state.rawTail ?? []), reported,
     ].filter(Boolean).join(' '));
     if (quota) return { state: 'failed', error: quota };
   }
   const permission = permissionFailure(state, stderrTail, exitCode);
   if (permission) return { state: 'failed', error: permission };
-  const reported = state.resultIsError
-    ? [state.resultText, ...(state.resultErrors ?? [])].filter(Boolean).join(' ')
-    : '';
   if (state.resultSeen && state.resultIsError) {
-    if (state.failureQuota) return { state: 'failed', error: state.failureQuota };
     return { state: 'failed', error: { code: resultErrorCode(state.resultSubtype),
       message: `Claude reported ${state.resultSubtype ?? 'an error'}`
         + (reported ? ': ' + reported.slice(0, 1200) : '') + (tail ? ' Output: ' + tail : '') } };

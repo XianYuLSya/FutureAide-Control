@@ -34,15 +34,14 @@ export async function claudeHomeEntries(config = {}, env = process.env, director
   return [first, ...homes.values()];
 }
 
-export async function claudeHomePool({ config = {}, env = process.env, directory = process.cwd(), statePath }) {
+export async function claudeHomePool({ config = {}, env = process.env, directory = process.cwd(), statePath, platform = process.platform }) {
   if (resolveClaudeFallbackHomes(config, env, directory) === undefined) return undefined;
   const defaultHome = await canonical(resolveClaudeHome({ config, env }));
   const entries = await claudeHomeEntries(config, env, directory);
   const homes = [];
   for (const home of entries) {
-    // The default macOS sign-in may live in Keychain. The official auth status
-    // probe decides readiness even when that home has no credentials file.
-    if (process.platform === 'darwin' && homeKey(home.claudeConfigDir) === homeKey(defaultHome)) {
+    // macOS can store any Home's sign-in in Keychain. Probe auth status for each.
+    if (platform === 'darwin') {
       homes.push(home);
       continue;
     }
@@ -78,8 +77,10 @@ export function selectClaudeHome(pool, state, attempted = new Set()) {
   return healthy.find(home => homeKey(home.claudeConfigDir) === homeKey(state.activeHome)) ?? healthy[0];
 }
 
-export function noAvailableClaudeHome(state) {
-  const codes = Object.values(state.exhaustedHomes).map(entry => entry.code);
+export function noAvailableClaudeHome(pool, state) {
+  const now = Date.now();
+  const codes = pool.homes.map(home => state.exhaustedHomes[home.claudeConfigDir])
+    .filter(entry => entry?.cooldownUntil > now).map(entry => entry.code);
   const code = codes.includes('insufficient_quota') ? 'insufficient_quota' : codes[0] ?? 'claude-cli-no-enabled-home';
   return Object.assign(new Error('No Claude Home is available until its cooldown expires.'), { code, terminal: true, notSent: true });
 }

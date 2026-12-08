@@ -122,6 +122,23 @@ test('each exhausted home is tried once and the final error retains insufficient
   await assert.rejects(pool.probe(), { code: 'insufficient_quota' });
 });
 
+test('cooldown errors reflect the current pool even when a former home exhausted its quota', async t => {
+  const pool = await setup(t, {}, {});
+  const [current, former] = pool.homes;
+  delete pool.config.claudeFallbackHomes;
+  pool.config.claudeHomes = [current];
+  const now = Date.now();
+  await writeJson(pool.statePath, { exhaustedHomes: {
+    [former]: { code: 'insufficient_quota', exhaustedAt: now - 3000, cooldownUntil: now - 1000 },
+    [current]: { code: 'proxy-unavailable', exhaustedAt: now, cooldownUntil: now + 60000 },
+  } });
+  await assert.rejects(pool.probe(), { code: 'proxy-unavailable' });
+  const native = await pool.run('cooling');
+  assert.equal(native.error?.code, 'proxy-unavailable');
+  assert.equal(native.error?.notSent, true);
+  assert.deepEqual(await pool.inputs(), []);
+});
+
 test('a later round selects the active home, replaces a foreign session and then resumes the owned session', async t => {
   const pool = await setup(t, {}, {});
   const [first, second] = pool.homes;
@@ -158,7 +175,7 @@ test('a later round selects the active home, replaces a foreign session and then
 });
 
 test('auth status rejects stale credentials, skips a signed-out home and sends only through the healthy one', async t => {
-  const pool = await setup(t, { signedOut: true }, {}, {});
+  const pool = await setup(t, { signedOut: true }, { signedOut: true }, {});
   await rm(path.join(pool.homes[1], '.credentials.json'));
   const probed = await pool.probe();
   assert.equal(probed.authReady, true);
@@ -166,6 +183,17 @@ test('auth status rejects stale credentials, skips a signed-out home and sends o
   const native = await pool.run('signed-in');
   assert.equal(native.state, 'ended', JSON.stringify(native.error));
   assert.deepEqual((await pool.inputs()).map(item => item.home), [pool.homes[2]]);
+});
+
+test('macOS probes a backup Keychain sign-in without credentials files', async t => {
+  const pool = await setup(t, { signedOut: true }, { keychainSignIn: true });
+  for (const home of pool.homes) await rm(path.join(home, '.credentials.json'));
+  const probed = await pool.probe({ platform: 'darwin' });
+  assert.equal(probed.authReady, true);
+  assert.equal(probed.home.claudeConfigDir, pool.homes[1]);
+  for (const platform of ['linux', 'win32']) {
+    await assert.rejects(pool.probe({ platform }), { code: 'claude-cli-auth-required' });
+  }
 });
 
 test('a refused per-home proxy fails over before sending and the backup CLI receives its own proxy', async t => {
@@ -223,18 +251,36 @@ test('overloaded and successful text that quotes a usage error leave the busines
     content: [{ type: 'text', text: 'The manual mentions "out of extra usage".' }] } }));
   applyClaudeLine(state, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: "You've hit your limit" }));
   assert.equal(claudeTurnOutcome({ state, exitCode: 0 }).state, 'ended');
+  assert.equal(claudeTurnOutcome({ state, exitCode: 1, stderrTail: 'Error flushing transcript: EIO' }).error?.code, 'claude-exit-nonzero');
+  assert.equal(claudeTurnOutcome({ state, exitCode: 1, stderrTail: 'out of extra usage' }).error?.code, 'insufficient_quota');
 });
 
 test('raw output, structured assistant error and stderr on a non-zero exit preserve the quota code', () => {
   const samples = [
     ["Claude AI usage limit reached", ''],
     [JSON.stringify({ type: 'assistant', error: 'rate_limit_error', message: { content: [] } }), ''],
+    [JSON.stringify({ type: 'assistant', error: 'rate_limit', message: { content: [{ type: 'text', text: 'Try again later.' }] } }), ''],
     ['', 'insufficient_quota'],
   ];
   for (const [line, stderrTail] of samples) {
     const state = createClaudeTurnState({ sessionId: randomUUID() });
     if (line) applyClaudeLine(state, line);
     assert.equal(claudeTurnOutcome({ state, exitCode: 1, stderrTail }).error?.code, 'insufficient_quota');
+  }
+});
+
+test('a rejected rate limit event classifies a failed turn while status updates and successful turns stay usable', () => {
+  const state = createClaudeTurnState({ sessionId: randomUUID() });
+  const status = value => applyClaudeLine(state, JSON.stringify({ type: 'rate_limit_event',
+    rate_limit_info: { status: value, rateLimitType: 'five_hour' } }));
+  status('rejected');
+  assert.equal(claudeTurnOutcome({ state, exitCode: 1 }).error?.code, 'insufficient_quota');
+  applyClaudeLine(state, JSON.stringify({ type: 'system', subtype: 'init', session_id: state.sessionId, permissionMode: 'auto' }));
+  applyClaudeLine(state, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Done.' }));
+  assert.equal(claudeTurnOutcome({ state, exitCode: 0 }).state, 'ended');
+  for (const value of ['allowed_warning', 'allowed']) {
+    status(value);
+    assert.equal(claudeTurnOutcome({ state, exitCode: 1 }).error?.code, 'claude-exit-nonzero');
   }
 });
 

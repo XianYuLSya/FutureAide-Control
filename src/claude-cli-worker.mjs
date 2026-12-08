@@ -109,7 +109,7 @@ export async function runClaudeTurn(options = {}) {
         state.activeHome = home.claudeConfigDir;
         if (homeKey(home.claudeConfigDir) !== homeKey(pool.defaultHome)) state.hasSwitched = true;
       }
-      return { home, sessionHomes: state.sessionHomes, unavailable: home ? undefined : noAvailableClaudeHome(state) };
+      return { home, sessionHomes: state.sessionHomes, unavailable: home ? undefined : noAvailableClaudeHome(pool, state) };
     });
     const { home } = selected;
     if (!home) {

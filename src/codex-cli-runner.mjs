@@ -72,7 +72,7 @@ function recordCodexWeeklyReset(state, error, text) {
 
 export function quotaTurnError(code, message) {
   const error = modelTurnError({ kind: 'error', error: { code, message } });
-  if (CODEX_QUOTA_PATTERN.test(error.code) || CODEX_QUOTA_PATTERN.test(code) || CODEX_QUOTA_PATTERN.test(message)) {
+  if (code === 'rate_limit' || CODEX_QUOTA_PATTERN.test(error.code) || CODEX_QUOTA_PATTERN.test(code) || CODEX_QUOTA_PATTERN.test(message)) {
     return { ...error, code: 'insufficient_quota', message: 'The model provider reports insufficient quota.' };
   }
 }

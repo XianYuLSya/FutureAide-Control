@@ -9,13 +9,13 @@ test('Claude home configuration accepts aliases and validates per-account settin
   const directory = path.resolve('fixture');
   const homes = resolveClaudeFallbackHomes({ claudeHomes: [
     '~/account-one',
-    { claudeConfigDir: 'two', label: 'second', proxy: ' socks5://127.0.0.1:1080 ' },
+    { claudeConfigDir: 'two', label: 'second', proxy: ' socks5://127.0.0.1:1080 ', proxyPort: 1080 },
     { home: 'three', proxyPort: 65535 },
     { path: 'four', enabled: false },
   ] }, {}, directory);
   assert.deepEqual(homes, [
     { claudeConfigDir: path.join(homedir(), 'account-one') },
-    { claudeConfigDir: path.join(directory, 'two'), label: 'second', proxy: 'socks5://127.0.0.1:1080' },
+    { claudeConfigDir: path.join(directory, 'two'), label: 'second', proxy: 'socks5://127.0.0.1:1080', proxyPort: 1080 },
     { claudeConfigDir: path.join(directory, 'three'), proxyPort: 65535 },
     { claudeConfigDir: path.join(directory, 'four'), enabled: false },
   ]);
@@ -24,6 +24,8 @@ test('Claude home configuration accepts aliases and validates per-account settin
     assert.throws(() => resolveClaudeFallbackHomes({ claudeHomes: [entry] }, {}), /claudeFallbackHomes\[0\]/);
   }
   const parseEnv = value => resolveClaudeFallbackHomes({}, { FUTUREAIDE_CLAUDE_FALLBACK_HOMES: value }, directory);
+  assert.throws(() => parseEnv('[{"home":"two","proxy":"http://127.0.0.1:8123","proxyPort":8124}]'),
+    /claudeFallbackHomes\[0\].proxy and proxyPort specify different ports/);
   assert.deepEqual(parseEnv(' one ; ; two '), ['one', 'two'].map(name => ({ claudeConfigDir: path.join(directory, name) })));
   assert.deepEqual(parseEnv('[{"path":"one","proxyPort":1}]'), [{ claudeConfigDir: path.join(directory, 'one'), proxyPort: 1 }]);
   assert.throws(() => parseEnv('[invalid'), /FUTUREAIDE_CLAUDE_FALLBACK_HOMES/);
@@ -58,6 +60,8 @@ test('Claude profiles inherit homes and cooldown independently and the environme
   assert.deepEqual(override.claudeFallbackHomes, [{ claudeConfigDir: path.join(profiles, 'override') }]);
   assert.equal(usesExplicitClaudeHomes(override), false);
   assert.equal(override.claudeHomeCooldownMs, 500);
+  await writeFile(base, JSON.stringify({ claudeConfigDir: '~/main', claudeHomes: ['base'] }));
+  assert.equal((await loadConfig(base, 'inherit')).claudeConfigDir, path.join(homedir(), 'main'));
   process.env[envKey] = 'env-one;env-two';
   const fromEnv = await loadConfig(base, 'inherit');
   assert.deepEqual(fromEnv.claudeFallbackHomes, ['env-one', 'env-two'].map(name => ({ claudeConfigDir: path.join(root, name) })));

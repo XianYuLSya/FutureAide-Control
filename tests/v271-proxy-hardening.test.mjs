@@ -357,7 +357,7 @@ test('Claude login chooses a configured path or label and its proxy before the f
   await assert.rejects(login('--claude-home', off), { code: 1, stderr: /must match an enabled Claude Home/ });
   await assert.rejects(f.calls(), { code: 'ENOENT' });
   await login('--claude-home', entry.label, '--', '--flag', 'literal value');
-  await login('--claude-home', backup);
+  await login('--claude-home', '~/backup');
   await login('--claude-home', primary);
   const calls = await f.calls();
   assert.deepEqual(calls.map(call => call.env.CLAUDE_CONFIG_DIR), [backup, backup, primary]);
@@ -375,6 +375,22 @@ test('Claude login chooses a configured path or label and its proxy before the f
   await writeFile(configFile, JSON.stringify({ ...config, claudeHomes: [] }));
   await assert.rejects(login(), { code: 1, stderr: /No enabled Claude Home/ });
   assert.equal((await f.calls()).length, 4);
+});
+
+test('Claude login preserves its native default and selects configured or inherited homes', async t => {
+  const f = await fixture(t);
+  const configFile = path.join(f.root, 'config.json');
+  const config = { claudeCliPath: f.cli, cliRoutes: { 'claude-cli': 'direct' } };
+  await writeFile(configFile, JSON.stringify(config));
+  const args = [cliEntry, 'auth', 'login', 'claude-cli', '--config', configFile];
+  const inherited = { ...f.env, CLAUDE_CONFIG_DIR: path.join(f.root, 'inherited') };
+  await exec(process.execPath, args, { env: f.env, timeout: 10000 });
+  await exec(process.execPath, [...args, '--claude-home', '~/.claude'], { env: f.env, timeout: 10000 });
+  await exec(process.execPath, args, { env: inherited, timeout: 10000 });
+  await writeFile(configFile, JSON.stringify({ ...config, claudeConfigDir: '~/primary' }));
+  await exec(process.execPath, [...args, '--claude-home', '~/primary'], { env: inherited, timeout: 10000 });
+  const homes = (await f.calls()).map(call => call.env.CLAUDE_CONFIG_DIR);
+  assert.deepEqual(homes, [undefined, undefined, inherited.CLAUDE_CONFIG_DIR, path.join(f.root, 'primary')]);
 });
 
 test('Codex login selects an enabled account home and its own proxy before spawning', async t => {

@@ -136,6 +136,10 @@ function validateOptionalPath(value, field) {
 export const DEFAULT_CODEX_HOME_COOLDOWN_MS = 1800000;
 export const DEFAULT_CLAUDE_HOME_COOLDOWN_MS = DEFAULT_CODEX_HOME_COOLDOWN_MS;
 
+export function resolveHomePath(home, directory = process.cwd()) {
+  return /^~[\\/]/.test(home) ? path.resolve(homedir(), home.slice(2)) : path.resolve(directory, home);
+}
+
 export function resolveCodexFallbackHomes(config = {}, env = process.env, directory = process.cwd()) {
   return parseHomeEntries(config.codexFallbackHomes ?? config.codexHomes, 'codexFallbackHomes', 'codexHome',
     env, 'FUTUREAIDE_CODEX_FALLBACK_HOMES', directory);
@@ -167,11 +171,16 @@ function parseHomeEntries(entries, listField, pathField, env, envKey, directory)
     if (proxyPort !== undefined && (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535)) {
       throw new Error(`${field}.proxyPort must be an integer between 1 and 65535.`);
     }
-    if (proxy !== undefined && (typeof proxy !== 'string' || !/^[a-z][a-z\d+.-]*:\/\//i.test(proxy.trim())
-      || normalizeProxySpec(proxy)?.mode !== 'proxy')) {
-      throw new Error(`${field}.proxy must be a proxy URL.`);
+    if (proxy !== undefined) {
+      if (typeof proxy !== 'string' || !/^[a-z][a-z\d+.-]*:\/\//i.test(proxy.trim())) {
+        throw new Error(`${field}.proxy must be a proxy URL.`);
+      }
+      const spec = normalizeProxySpec(proxy);
+      if (proxyPort !== undefined && spec.port !== proxyPort) {
+        throw new Error(`${field}.proxy and proxyPort specify different ports.`);
+      }
     }
-    const absolute = /^~[\\/]/.test(home) ? path.resolve(homedir(), home.slice(2)) : path.resolve(directory, home);
+    const absolute = resolveHomePath(home, directory);
     return { [pathField]: absolute, ...pick({ label, proxy: proxy?.trim(), proxyPort, enabled }, ['label', 'proxy', 'proxyPort', 'enabled']) };
   });
 }
@@ -352,7 +361,7 @@ function cliConfig(value, filename, profile) {
   const proxyLaunch = normalizeProxyLaunch(value.proxyLaunch, path.dirname(filename));
   return { ...active, presets: validatePresets(value.presets, profile),
     ...(proxyLaunch !== undefined ? { proxyLaunch } : {}),
-    ...(claudeConfigDir !== undefined ? { claudeConfigDir: path.resolve(path.dirname(filename), claudeConfigDir) } : {}),
+    ...(claudeConfigDir !== undefined ? { claudeConfigDir: resolveHomePath(claudeConfigDir, path.dirname(filename)) } : {}),
     ...(codexFallbackHomes !== undefined ? { codexFallbackHomes, [EXPLICIT_CODEX_HOMES]: usesExplicitCodexHomes(value, {}) } : {}),
     ...(claudeFallbackHomes !== undefined ? { claudeFallbackHomes, [EXPLICIT_CLAUDE_HOMES]: usesExplicitClaudeHomes(value, {}) } : {}),
     ...(compactSwitchMcpEntry !== undefined

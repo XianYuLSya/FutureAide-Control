@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createProfile, listProfiles, loadConfig, loadManagedRosterConfig, maintenanceConfigPath,
-  resolveCodexFallbackHomes, usesExplicitCodexHomes } from './config.mjs';
+  resolveClaudeFallbackHomes, resolveCodexFallbackHomes, resolveHomePath, usesExplicitCodexHomes } from './config.mjs';
 import { FALLBACK_PROXY_ENV_KEY, publicRouteSummary, resolveCliRoute, TARGET_ENV_KEYS } from './cli-proxy.mjs';
 import { boundedOutput, cliLoginGuidance, errorResult, taskFailureError } from './control-errors.mjs';
 import { terminalRound } from './scoped-projections.mjs';
@@ -306,7 +306,7 @@ async function matchLoginHome(homes, selector, field, name) {
   if (!selector.trim()) throw invalid(`--${name.toLowerCase()}-home requires a path or configuration label.`);
   const labeled = path.isAbsolute(selector) ? [] : homes.filter(home => home.label === selector);
   if (labeled.length > 1) throw invalid(`The ${name} Home label matches multiple accounts. Select a path.`);
-  const requested = await loginHomePath(selector);
+  const requested = await loginHomePath(resolveHomePath(selector));
   const selected = homes.find(home => pathKey(home[field]) === pathKey(requested));
   if (selected && labeled[0] && selected !== labeled[0]) {
     throw invalid(`The ${name} Home path and label match different accounts. Select an absolute path.`);
@@ -352,13 +352,19 @@ async function selectClaudeLoginHome(config, env, selector) {
   const directory = config.configFile ? path.dirname(config.configFile) : process.cwd();
   const homes = await claudeHomeEntries(config, env, directory);
   if (!homes.length) throw Object.assign(new Error('No enabled Claude Home is available.'), { code: 'claude-cli-no-enabled-home' });
+  let selected;
   if (selector !== undefined) {
     const { home } = await matchLoginHome(homes, selector, 'claudeConfigDir', 'Claude');
     if (!home) throw invalid('--claude-home must match an enabled Claude Home in the configuration.');
-    return home;
+    selected = home;
+  } else {
+    if (homes.length > 1) throw Object.assign(new Error('Choose the Claude account with --claude-home <path|label>.'),
+      { code: 'claude-cli-login-home-required' });
+    selected = homes[0];
   }
-  if (homes.length === 1) return homes[0];
-  throw Object.assign(new Error('Choose the Claude account with --claude-home <path|label>.'), { code: 'claude-cli-login-home-required' });
+  // An implicit default must keep Claude's native Keychain service name.
+  if (!config.claudeConfigDir && resolveClaudeFallbackHomes(config, env, directory) === undefined) return undefined;
+  return selected;
 }
 
 export async function loginWithCliRoute({ target, args = [], configFile, profile, codexHome, claudeHome }, {
@@ -405,7 +411,7 @@ export async function loginWithCliRoute({ target, args = [], configFile, profile
 
   const route = await requireLoginRoute();
   const boundHome = home?.codexHome ?? (home?.usePoolDefault ? resolveCodexHome({ env }) : undefined);
-  const childEnv = claude ? claudeLaunchEnvironment(env, route, home.claudeConfigDir) : codexLaunchEnvironment({
+  const childEnv = claude ? claudeLaunchEnvironment(env, route, home?.claudeConfigDir) : codexLaunchEnvironment({
     workspace: config.workspace, route, codexHome: boundHome,
   }, env);
   if (home?.requestedDefault && pathKey(home.requestedDefault) !== pathKey(await loginHomePath(childEnv.CODEX_HOME))) {

@@ -36,6 +36,13 @@ export async function claudeHomeEntries(config = {}, env = process.env, director
   return [first, ...homes.values()].filter(enabled);
 }
 
+export function claudeHomesStatePath({ config, env = process.env, defaultHome, statePath }) {
+  if (statePath) return statePath;
+  const filename = config?.configFile || env.FUTUREAIDE_CONFIG;
+  const root = filename ? path.dirname(path.resolve(filename)) : path.join(defaultHome, 'futureaide-control');
+  return path.join(root, 'claude-homes-state.json');
+}
+
 export async function claudeHomePool({ config = {}, env = process.env, directory = process.cwd(), statePath, platform = process.platform }) {
   if (resolveClaudeFallbackHomes(config, env, directory) === undefined) return undefined;
   const defaultHome = await canonical(resolveClaudeHome({ config, env }));
@@ -56,9 +63,7 @@ export async function claudeHomePool({ config = {}, env = process.env, directory
   if (!homes.length) throw Object.assign(new Error('No enabled Claude Home has a subscription sign-in. Run fac auth login claude-cli --claude-home PATH|LABEL.'), {
     code: entries.length ? 'claude-cli-auth-required' : 'claude-cli-no-enabled-home', authReady: false, terminal: true, notSent: true,
   });
-  const filename = config.configFile || env.FUTUREAIDE_CONFIG;
-  const root = filename ? path.dirname(path.resolve(filename)) : path.join(defaultHome, 'futureaide-control');
-  return { homes, defaultHome, statePath: statePath || path.join(root, 'claude-homes-state.json'),
+  return { homes, defaultHome, statePath: claudeHomesStatePath({ config, env, defaultHome, statePath }),
     cooldownMs: resolveClaudeHomeCooldownMs(config) };
 }
 
@@ -103,8 +108,9 @@ export function noAvailableClaudeHome(pool, state) {
   return Object.assign(new Error('No Claude Home is available until its cooldown expires.'), { code, terminal: true, notSent: true });
 }
 
-export async function canResumeClaudeSession(home, sessionId, sessionHomes = {}) {
+export async function canResumeClaudeSession(home, sessionId, sessionHomes = {}, previousHome) {
   if (Object.hasOwn(sessionHomes, sessionId)) return homeKey(sessionHomes[sessionId]) === homeKey(home);
+  if (previousHome) return homeKey(previousHome) === homeKey(home);
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) return false;
   const projects = path.join(home, 'projects');
   let dirs;

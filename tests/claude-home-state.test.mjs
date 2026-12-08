@@ -49,6 +49,9 @@ test('a saved owner takes precedence over a transcript copied into a second Home
   const owners = { [session]: original };
   assert.equal(await canResumeClaudeSession(original, session, owners), true);
   assert.equal(await canResumeClaudeSession(copy, session, owners), false);
+  assert.equal(await canResumeClaudeSession(copy, session, {}, original), false);
+  assert.equal(await canResumeClaudeSession(original, session, {}, original), true);
+  assert.equal(await canResumeClaudeSession(copy, session, owners, copy), false);
   assert.equal(await canResumeClaudeSession(copy, session, {}), true);
   assert.equal(await canResumeClaudeSession(original, session, Object.create(owners)), false);
 });

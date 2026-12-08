@@ -132,7 +132,8 @@ export async function runClaudeTurn(options = {}) {
       return publish();
     }
     const retry = attempted.size > 0;
-    const canResume = (original.resume || retry) && await canResumeClaudeSession(home.claudeConfigDir, original.sessionId, selected.sessionHomes);
+    const canResume = (original.resume || retry) && await canResumeClaudeSession(home.claudeConfigDir, original.sessionId,
+      selected.sessionHomes, original.resume ? original.previousHome : undefined);
     const sessionId = (original.resume || retry) && !canResume ? randomUUID() : original.sessionId;
     const args = [...original.args];
     const sessionArg = args.indexOf(original.resume ? '--resume' : '--session-id');

@@ -1,12 +1,13 @@
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { resolveClaudeFallbackHomes, resolveClaudeHomeCooldownMs, resolveCliLaunchRoute, usesExplicitClaudeHomes } from './config.mjs';
+import { resolveClaudeFallbackHomes, resolveClaudeHomeCooldownMs, resolveCliLaunchRoute, resolveHomePath,
+  usesExplicitClaudeHomes } from './config.mjs';
 import { updateLockedHomeFile } from './codex-cli-runner.mjs';
 
 export const homeKey = value => process.platform === 'win32' ? value?.toLowerCase() : value;
 export const resolveClaudeHome = ({ config, env = process.env } = {}) =>
-  path.resolve(config?.claudeConfigDir || env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'));
+  resolveHomePath(config?.claudeConfigDir || env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'));
 
 async function canonical(home) {
   try { return await realpath(home); }
@@ -23,15 +24,16 @@ export async function claudeHomeEntries(config = {}, env = process.env, director
   const primary = await canonical(resolveClaudeHome({ config, env }));
   const homes = new Map();
   for (const entry of entries) {
-    if (entry.enabled === false) continue;
     const claudeConfigDir = await canonical(entry.claudeConfigDir);
     const key = homeKey(claudeConfigDir);
     if (!homes.has(key)) homes.set(key, { ...entry, claudeConfigDir });
   }
-  if (usesExplicitClaudeHomes(config, env)) return [...homes.values()];
-  const first = homes.get(homeKey(primary)) ?? { claudeConfigDir: primary };
+  const enabled = entry => entry.enabled !== false;
+  if (usesExplicitClaudeHomes(config, env)) return [...homes.values()].filter(enabled);
+  const configuredPrimary = homes.get(homeKey(primary));
+  const first = configuredPrimary && enabled(configuredPrimary) ? configuredPrimary : { claudeConfigDir: primary };
   homes.delete(homeKey(primary));
-  return [first, ...homes.values()];
+  return [first, ...homes.values()].filter(enabled);
 }
 
 export async function claudeHomePool({ config = {}, env = process.env, directory = process.cwd(), statePath, platform = process.platform }) {
@@ -64,7 +66,23 @@ export async function readClaudeHomesState(filename) {
   let saved;
   try { saved = JSON.parse(await readFile(filename, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return { activeHome: null, exhaustedHomes: {}, sessionHomes: {}, hasSwitched: false, ...saved };
+  const state = { activeHome: null, exhaustedHomes: {}, sessionHomes: {}, hasSwitched: false, ...saved };
+  if (process.platform === 'win32') {
+    // Earlier workers kept the original path casing. Concurrent marks for the
+    // same Home can therefore appear under more than one key.
+    const normalized = {};
+    for (const [home, mark] of Object.entries(state.exhaustedHomes)) {
+      const key = homeKey(home);
+      const previous = normalized[key];
+      const time = mark.exhaustedAt ?? mark.cooldownUntil;
+      const previousTime = previous?.exhaustedAt ?? previous?.cooldownUntil;
+      if (!previous || time > previousTime || (time === previousTime && mark.cooldownUntil >= previous.cooldownUntil)) {
+        normalized[key] = mark;
+      }
+    }
+    state.exhaustedHomes = normalized;
+  }
+  return state;
 }
 
 export const updateClaudeHomesState = (filename, update) =>
@@ -73,20 +91,20 @@ export const updateClaudeHomesState = (filename, update) =>
 export function selectClaudeHome(pool, state, attempted = new Set()) {
   const now = Date.now();
   const healthy = pool.homes.filter(home => !attempted.has(homeKey(home.claudeConfigDir))
-    && !(state.exhaustedHomes[home.claudeConfigDir]?.cooldownUntil > now));
+    && !(state.exhaustedHomes[homeKey(home.claudeConfigDir)]?.cooldownUntil > now));
   return healthy.find(home => homeKey(home.claudeConfigDir) === homeKey(state.activeHome)) ?? healthy[0];
 }
 
 export function noAvailableClaudeHome(pool, state) {
   const now = Date.now();
-  const codes = pool.homes.map(home => state.exhaustedHomes[home.claudeConfigDir])
+  const codes = pool.homes.map(home => state.exhaustedHomes[homeKey(home.claudeConfigDir)])
     .filter(entry => entry?.cooldownUntil > now).map(entry => entry.code);
   const code = codes.includes('insufficient_quota') ? 'insufficient_quota' : codes[0] ?? 'claude-cli-no-enabled-home';
   return Object.assign(new Error('No Claude Home is available until its cooldown expires.'), { code, terminal: true, notSent: true });
 }
 
 export async function canResumeClaudeSession(home, sessionId, sessionHomes = {}) {
-  if (homeKey(sessionHomes[sessionId]) === homeKey(home)) return true;
+  if (Object.hasOwn(sessionHomes, sessionId)) return homeKey(sessionHomes[sessionId]) === homeKey(home);
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) return false;
   const projects = path.join(home, 'projects');
   let dirs;

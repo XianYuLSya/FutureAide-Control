@@ -47,6 +47,18 @@ import { canResumeClaudeSession, homeKey, isHomeReadinessError, noAvailableClaud
 const POLL_MS = 120;
 const STDERR_TAIL_BYTES = 4000;
 const STATE_PUBLISH_RETRY_MS = 30000;
+const CLAUDE_SESSION_HOME_LIMIT = 500;
+
+async function archiveAttemptLog(filename, attempt) {
+  const destination = filename + '.attempt-' + attempt;
+  for (let retry = 0; ; retry++) {
+    try { return await rename(filename, destination); }
+    catch (error) {
+      if (!isClaudeStateFileBusy(error) || retry === 4) throw error;
+      await delay(20 * (retry + 1));
+    }
+  }
+}
 
 function claudeActivityContent(event) {
   if (event.isReplay === true || event.error || event.message?.error || !Array.isArray(event.message?.content)) return;
@@ -134,7 +146,7 @@ export async function runClaudeTurn(options = {}) {
       // Each reader starts at offset zero. Keep previous attempts for diagnostics.
       for (const filename of [CLAUDE_TURN_FILES.stdout, CLAUDE_TURN_FILES.stderr]) {
         const current = path.join(directory, filename);
-        await rename(current, current + '.attempt-' + attempted.size);
+        await archiveAttemptLog(current, attempted.size);
       }
     }
     attempted.add(homeKey(home.claudeConfigDir));
@@ -150,12 +162,17 @@ export async function runClaudeTurn(options = {}) {
     const unavailable = quota || (notSent && isHomeReadinessError(terminal.error));
     const canRetry = unavailable && cleaned && !terminal.toolMayHaveSideEffects && !await cancelRequested();
     const next = await updateClaudeHomesState(pool.statePath, saved => {
-      if (terminal.sessionStarted && terminal.cliSessionId) saved.sessionHomes[terminal.cliSessionId] = home.claudeConfigDir;
-      const prior = saved.exhaustedHomes[home.claudeConfigDir];
-      if (terminal.state === 'ended' && prior?.exhaustedAt <= attemptStarted) delete saved.exhaustedHomes[home.claudeConfigDir];
+      if (!notSent && terminal.sessionStarted && terminal.cliSessionId) {
+        const sessions = Object.entries(saved.sessionHomes).filter(([id]) => id !== terminal.cliSessionId);
+        sessions.push([terminal.cliSessionId, home.claudeConfigDir]);
+        saved.sessionHomes = Object.fromEntries(sessions.slice(-CLAUDE_SESSION_HOME_LIMIT));
+      }
+      const key = homeKey(home.claudeConfigDir);
+      const prior = saved.exhaustedHomes[key];
+      if (terminal.state === 'ended' && prior?.exhaustedAt <= attemptStarted) delete saved.exhaustedHomes[key];
       if (unavailable) {
         const exhaustedAt = Date.now();
-        saved.exhaustedHomes[home.claudeConfigDir] = { code: terminal.error.code, exhaustedAt, cooldownUntil: exhaustedAt + pool.cooldownMs };
+        saved.exhaustedHomes[key] = { code: terminal.error.code, exhaustedAt, cooldownUntil: exhaustedAt + pool.cooldownMs };
         const replacement = selectClaudeHome(pool, saved, attempted);
         if (replacement && homeKey(saved.activeHome) === homeKey(home.claudeConfigDir)) {
           saved.activeHome = replacement.claudeConfigDir;
@@ -231,7 +248,10 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
       }
     },
   });
-  const closeAll = () => Promise.allSettled([stdin.close(), stdout.close(), stderr.close(), drain.close()]);
+  const closeAll = () => {
+    child?.stdin?.destroy();
+    return Promise.allSettled([stdin.close(), stdout.close(), stderr.close(), drain.close()]);
+  };
 
   const blocked = await compactSwitchLaunchRefusal(turn, 'claude-cli');
   if (blocked) {

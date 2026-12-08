@@ -21,7 +21,8 @@ import { resolveBackend, hostLabel, diagnoseTarget, isCodexTransientTimeout } fr
 import { TEAM_RESTORE_CREATION, ownerIdForSource, resolveCallingContext, ownerIdFor, callingThread } from './calling-context.mjs';
 import { isDescendant } from './board-routing.mjs';
 import { resolveNativeSession } from './claude-sessions.mjs';
-import { loadConfig, resolveCodexFallbackHomes, updateCliRoutes } from './config.mjs';
+import { claudeHomeEntries, homeKey } from './claude-homes.mjs';
+import { loadConfig, resolveClaudeFallbackHomes, resolveCodexFallbackHomes, updateCliRoutes } from './config.mjs';
 
 export const memberWriteSelector = Symbol('futureaide.member-write-selector');
 export const expectedMemberTurn = Symbol('futureaide.expected-member-turn');
@@ -71,7 +72,9 @@ export function createScopedContext({
   async function verifyClaudeCliProxyIfConfigured(current) {
     if (targetOf(current) !== 'claude-cli') return undefined;
     const base = await currentRouteConfig();
-    if (!hasExplicitClaudeProxyPolicy(current, base)) return undefined;
+    // A configured pool verifies each account's route in the readiness probe
+    // and again at launch. The base route can be down while a backup works.
+    if (resolveClaudeFallbackHomes(base) !== undefined || !hasExplicitClaudeProxyPolicy(current, base)) return undefined;
     const route = await resolveManagedCliRoute('claude-cli', cliConfigForRecord(current, base));
     if (!route.ok) {
       throw Object.assign(new Error(route.error ?? 'Claude CLI proxy is unreachable; refusing direct fallback.'), {
@@ -116,6 +119,12 @@ export function createScopedContext({
       if (target === 'codex-cli' && opts.codexHome) {
         const account = resolveCodexFallbackHomes(disk, opts.env, path.dirname(config.configFile))
           ?.find(entry => entry.enabled !== false && entry.codexHome === opts.codexHome);
+        const override = account?.proxy ?? account?.proxyPort;
+        if (override !== undefined) effective.cliRoutes = { ...effective.cliRoutes, [target]: override };
+      }
+      if (target === 'claude-cli' && opts.claudeConfigDir) {
+        const account = (await claudeHomeEntries(disk, opts.env, path.dirname(config.configFile)))
+          .find(entry => homeKey(entry.claudeConfigDir) === homeKey(opts.claudeConfigDir));
         const override = account?.proxy ?? account?.proxyPort;
         if (override !== undefined) effective.cliRoutes = { ...effective.cliRoutes, [target]: override };
       }

@@ -1,3 +1,4 @@
+import { claudeHomePool, readClaudeHomesState, resolveClaudeHome, selectClaudeHome } from './claude-homes.mjs';
 import { isDescendant, boardPrompt, extractBoardMentions, resolveBoardMention, ownerDisplayName } from './board-routing.mjs';
 import {
   ACTIVE, targetOf, isHeadlessCli, compactText, assertMemberPath, assertName,
@@ -2111,6 +2112,16 @@ export function createScopedTeam({
     if (isHeadlessCli(targetBackend)) {
       currentRoute = await resolveManagedCliRoute(targetBackend, cliConfigForRecord(record)).catch(() => null);
       const nativeState = store.backendState(record.agentId);
+      if (targetBackend === 'claude-cli' && nativeState?.claudeConfigDir) {
+        const config = cliConfigForRecord(record);
+        const pool = await claudeHomePool({ config, directory: record.workspace });
+        const selected = pool ? selectClaudeHome(pool, await readClaudeHomesState(pool.statePath))?.claudeConfigDir
+          : resolveClaudeHome({ config });
+        if (selected && pathKey(nativeState.claudeConfigDir) !== pathKey(selected)) {
+          needsHandoff = true;
+          currentRoute = { ...currentRoute, claudeConfigDir: selected };
+        }
+      }
       const priorProfile = record.profileId ?? record.host?.profileId ?? nativeState?.profileId ?? null;
       if (priorProfile && currentRoute?.profileId && priorProfile !== currentRoute.profileId) {
         needsHandoff = true;
@@ -2143,12 +2154,13 @@ export function createScopedTeam({
         const cleaned = await resetStoppedRecordForNextTurn(expected, { newAccount: true });
         await prepare(cleaned);
         if (store.get(cleaned.agentId)?.sessionId !== cleaned.sessionId || !store.stillCurrentTurn(cleaned)) throw resumeMovedOn();
-        if (currentRoute?.profileId || currentRoute?.codexHome) {
+        if (currentRoute?.profileId || currentRoute?.codexHome || currentRoute?.claudeConfigDir) {
           const ns = store.backendState(cleaned.agentId) ?? { seq: 0, requests: {}, answers: {}, answered: [] };
           store.saveBackendState(cleaned.agentId, {
             ...ns,
             ...(currentRoute.profileId ? { profileId: currentRoute.profileId } : {}),
             ...(currentRoute.codexHome ? { codexHome: currentRoute.codexHome } : {}),
+            ...(currentRoute.claudeConfigDir ? { claudeConfigDir: currentRoute.claudeConfigDir } : {}),
           });
         }
         return cleaned;

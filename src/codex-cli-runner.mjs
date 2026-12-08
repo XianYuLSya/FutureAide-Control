@@ -32,7 +32,7 @@ import {
   ANONYMOUS_WAIT_ID, addInFlightWait, clearInFlightWaits, isWaitInvocation, removeInFlightWait,
 } from './wait-invocation.mjs';
 
-const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|hit your usage limit|usage limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
+const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|rate_limit_error|hit your limit|out of extra usage|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|hit your usage limit|usage limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
 const CODEX_AUTH_FAILURE = /\b(?:not\s+logged\s+in|needs?\s+a\s+login|codex-cli-auth-required|authentication\s+required|401\s+unauthorized)\b/i;
 const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 
@@ -1238,7 +1238,7 @@ function hasCodexHomeSwitched(state, codexHome) {
     || Object.keys(state.exhaustedHomes).some(isOtherHome) || Object.values(state.threadHomes).some(isOtherHome);
 }
 
-async function updateCodexHomeFile(filename, read, update) {
+export async function updateLockedHomeFile(filename, read, update) {
   const directory = path.dirname(filename);
   await mkdir(directory, { recursive: true });
   // Hold an interprocess lock across the JSON read/modify/write. SQLite releases
@@ -1261,7 +1261,7 @@ async function updateCodexHomeFile(filename, read, update) {
 }
 
 function updateCodexHomesState(filename, update) {
-  return updateCodexHomeFile(filename, readCodexHomesState, update);
+  return updateLockedHomeFile(filename, readCodexHomesState, update);
 }
 
 function ownedCodexThreadsPath(codexHome) {
@@ -1287,7 +1287,7 @@ function recordOwnedCodexThreads(codexHome) {
       recordedThread = threadId;
       if (!ownershipWarning) {
         try {
-          await updateCodexHomeFile(ownedCodexThreadsPath(codexHome), readOwnedCodexThreads, owned => {
+          await updateLockedHomeFile(ownedCodexThreadsPath(codexHome), readOwnedCodexThreads, owned => {
             const previous = owned.indexOf(threadId);
             if (previous !== -1) owned.splice(previous, 1);
             owned.push(threadId);
@@ -1497,19 +1497,19 @@ export async function statusProbeRouteGuard({ target, config, env, resolveRoute 
   };
   return {
     config: initial ? withMemberOverride(initial) : {},
-    async recheck(resolve, expected, home) {
+    async recheck(resolve, expected, home, binding = homeBinding, resolveHome = resolveCodexHomeRoute) {
       const current = await recheckCliProbeRoute(resolve, expected);
       if (!current.ok) return current;
       const disk = await read();
       if (initial && disk && isDeepStrictEqual(
         cliLaunchConfig(initial, undefined, target), cliLaunchConfig(disk, undefined, target),
-      ) && (!home || isDeepStrictEqual(homeBinding(initial, home), homeBinding(disk, home)))) {
+      ) && (!home || isDeepStrictEqual(await binding(initial, home), await binding(disk, home)))) {
         if (!resolveRoute) return current;
         // A custom resolver can close over a superseded binding. Check its actual
         // result against the authorized route without invoking that resolver.
         const authorized = withMemberOverride(disk);
         return recheckCliProbeRoute(() => home
-          ? resolveCodexHomeRoute(home, { config: authorized, env })
+          ? resolveHome(home, { config: authorized, env })
           : resolveCliLaunchRoute({ target, config: authorized, env }), current);
       }
       return { ...current, ok: false, code: 'proxy-unavailable', proxyReachable: false,

@@ -1,0 +1,116 @@
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { resolveClaudeFallbackHomes, resolveClaudeHomeCooldownMs, resolveCliLaunchRoute, usesExplicitClaudeHomes } from './config.mjs';
+import { updateLockedHomeFile } from './codex-cli-runner.mjs';
+
+export const homeKey = value => process.platform === 'win32' ? value?.toLowerCase() : value;
+export const resolveClaudeHome = ({ config, env = process.env } = {}) =>
+  path.resolve(config?.claudeConfigDir || env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'));
+
+async function canonical(home) {
+  try { return await realpath(home); }
+  catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return path.resolve(home);
+    throw error;
+  }
+}
+
+export async function claudeHomeEntries(config = {}, env = process.env, directory = process.cwd()) {
+  const configFile = config.configFile || env.FUTUREAIDE_CONFIG;
+  const base = configFile ? path.dirname(path.resolve(configFile)) : directory;
+  const entries = resolveClaudeFallbackHomes(config, env, base) ?? [];
+  const primary = await canonical(resolveClaudeHome({ config, env }));
+  const homes = new Map();
+  for (const entry of entries) {
+    if (entry.enabled === false) continue;
+    const claudeConfigDir = await canonical(entry.claudeConfigDir);
+    const key = homeKey(claudeConfigDir);
+    if (!homes.has(key)) homes.set(key, { ...entry, claudeConfigDir });
+  }
+  if (usesExplicitClaudeHomes(config, env)) return [...homes.values()];
+  const first = homes.get(homeKey(primary)) ?? { claudeConfigDir: primary };
+  homes.delete(homeKey(primary));
+  return [first, ...homes.values()];
+}
+
+export async function claudeHomePool({ config = {}, env = process.env, directory = process.cwd(), statePath }) {
+  if (resolveClaudeFallbackHomes(config, env, directory) === undefined) return undefined;
+  const defaultHome = await canonical(resolveClaudeHome({ config, env }));
+  const entries = await claudeHomeEntries(config, env, directory);
+  const homes = [];
+  for (const home of entries) {
+    // The default macOS sign-in may live in Keychain. The official auth status
+    // probe decides readiness even when that home has no credentials file.
+    if (process.platform === 'darwin' && homeKey(home.claudeConfigDir) === homeKey(defaultHome)) {
+      homes.push(home);
+      continue;
+    }
+    try {
+      if ((await lstat(path.join(home.claudeConfigDir, '.credentials.json'))).isFile()) homes.push(home);
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+    }
+  }
+  if (!homes.length) throw Object.assign(new Error('No enabled Claude Home has a subscription sign-in. Run fac auth login claude-cli --claude-home PATH|LABEL.'), {
+    code: entries.length ? 'claude-cli-auth-required' : 'claude-cli-no-enabled-home', authReady: false, terminal: true, notSent: true,
+  });
+  const filename = config.configFile || env.FUTUREAIDE_CONFIG;
+  const root = filename ? path.dirname(path.resolve(filename)) : path.join(defaultHome, 'futureaide-control');
+  return { homes, defaultHome, statePath: statePath || path.join(root, 'claude-homes-state.json'),
+    cooldownMs: resolveClaudeHomeCooldownMs(config) };
+}
+
+export async function readClaudeHomesState(filename) {
+  let saved;
+  try { saved = JSON.parse(await readFile(filename, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return { activeHome: null, exhaustedHomes: {}, sessionHomes: {}, hasSwitched: false, ...saved };
+}
+
+export const updateClaudeHomesState = (filename, update) =>
+  updateLockedHomeFile(filename, readClaudeHomesState, update);
+
+export function selectClaudeHome(pool, state, attempted = new Set()) {
+  const now = Date.now();
+  const healthy = pool.homes.filter(home => !attempted.has(homeKey(home.claudeConfigDir))
+    && !(state.exhaustedHomes[home.claudeConfigDir]?.cooldownUntil > now));
+  return healthy.find(home => homeKey(home.claudeConfigDir) === homeKey(state.activeHome)) ?? healthy[0];
+}
+
+export function noAvailableClaudeHome(state) {
+  const codes = Object.values(state.exhaustedHomes).map(entry => entry.code);
+  const code = codes.includes('insufficient_quota') ? 'insufficient_quota' : codes[0] ?? 'claude-cli-no-enabled-home';
+  return Object.assign(new Error('No Claude Home is available until its cooldown expires.'), { code, terminal: true, notSent: true });
+}
+
+export async function canResumeClaudeSession(home, sessionId, sessionHomes = {}) {
+  if (homeKey(sessionHomes[sessionId]) === homeKey(home)) return true;
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) return false;
+  const projects = path.join(home, 'projects');
+  let dirs;
+  try { dirs = await readdir(projects, { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  for (const dir of dirs) {
+    if (!dir.isDirectory()) continue;
+    try { if ((await lstat(path.join(projects, dir.name, sessionId + '.jsonl'))).isFile()) return true; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return false;
+}
+
+export function resolveClaudeHomeRoute(home, { config, env = process.env, resolveRoute, checkProxy } = {}) {
+  const override = home?.proxy ?? home?.proxyPort;
+  if (override !== undefined) {
+    config = { ...config, cliRoutes: { ...config?.cliRoutes, 'claude-cli': override } };
+    env = Object.fromEntries(Object.entries(env).filter(([key]) =>
+      !/^(?:FUTUREAIDE_CLAUDE_CLI_PROXY(?:_PORT)?|FUTUREAIDE_CLI_PROXY)$/i.test(key)));
+  }
+  const resolver = resolveRoute && (options => resolveRoute({ ...options, ...(home && { claudeConfigDir: home.claudeConfigDir }) }));
+  return resolveCliLaunchRoute({ target: 'claude-cli', config, env, checkProxy, resolveRoute: resolver });
+}
+
+export function isHomeReadinessError(error) {
+  return ['claude-cli-auth-required', 'claude-cli-auth-unsupported', 'proxy-unavailable',
+    'proxy-required', 'invalid-proxy-config'].includes(error?.code);
+}

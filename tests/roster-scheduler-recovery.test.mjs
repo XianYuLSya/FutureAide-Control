@@ -450,3 +450,34 @@ for (const scenario of [
     }
   });
 }
+
+test('resuming a Claude member hands off its prior task when the active Home has changed', async t => {
+  const { dir, beforeCleanup } = await makeTempDir(t, 'claude-handoff-');
+  const homes = [path.join(dir, 'primary'), path.join(dir, 'backup')];
+  for (const home of homes) {
+    await mkdir(home);
+    await writeFile(path.join(home, '.credentials.json'), '{}');
+  }
+  const configFile = path.join(dir, 'config.json');
+  const config = { configFile, workspace: dir, claudeConfigDir: homes[0], claudeFallbackHomes: homes.slice(1),
+    cliRoutes: { 'claude-cli': 'direct' } };
+  await writeFile(configFile, JSON.stringify(config));
+  await writeFile(path.join(dir, 'claude-homes-state.json'), JSON.stringify({ activeHome: homes[1] }));
+  const mock = createGovernanceMockAdapters({ getActiveProfile: () => null });
+  const scoped = makeScopedForTest(path.join(dir, 'state'), dir, mock, config);
+  beforeCleanup(async () => { await scoped.drainPolls(); scoped.close(); });
+  const ownerId = ownerIdForSource('antigravity', 'home-handoff');
+  const member = { agentId: 'member', ownerId, name: 'member', sessionId: 'logical-session',
+    target: 'claude-cli', workspace: dir, rootWorkspace: dir, created: true, lifetime: 'persistent',
+    state: 'failed', createdAt: new Date().toISOString(),
+    task: { taskId: 'prior', requestId: 'prior-request', state: 'failed', message: 'Inspect project metadata',
+      dispatches: [{ requestId: 'prior-request', state: 'failed', accepted: true }], answers: [] } };
+  scoped.store.insert(member);
+  scoped.store.saveBackendState(member.agentId, { seq: 1, sessionId: 'old-native-session',
+    claudeConfigDir: homes[0], requests: {} });
+  const result = await scoped.manageTeam({ action: 'resume', name: member.name, message: 'Continue the inspection' },
+    { ...agyExtra('home-handoff', dir), contract: '2.6' });
+  assert.equal(result.mode, 'handoff-new-account', JSON.stringify(result));
+  assert.equal(scoped.store.backendState(member.agentId).claudeConfigDir, homes[1]);
+  assert.match(scoped.store.get(member.agentId).task.message, /Inspect project metadata/);
+});

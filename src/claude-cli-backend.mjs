@@ -156,9 +156,14 @@ export function createClaudeCliBackend(record, deps = {}) {
         ...(native.actualEffort == null ? {} : { reasoningEffort: native.actualEffort }) };
       changed = true;
     }
-    if (request.freshSessionId && native.sessionStarted && !refused && value.sessionId !== request.freshSessionId) {
-      value.sessionId = request.freshSessionId;
+    const observedSession = native.cliSessionId ?? native.sessionId ?? request.freshSessionId;
+    if (observedSession && native.sessionStarted && !refused && value.sessionId !== observedSession) {
+      value.sessionId = observedSession;
       value.sessionCwd = load().workspace;
+      changed = true;
+    }
+    if (native.sessionStarted && !refused && native.claudeConfigDir && value.claudeConfigDir !== native.claudeConfigDir) {
+      value.claudeConfigDir = native.claudeConfigDir;
       changed = true;
     }
     if (native.sessionStarted && !value.started) {
@@ -323,7 +328,7 @@ export function createClaudeCliBackend(record, deps = {}) {
         const callerEnv = { ...mcpConfig?.callerEnv, FUTUREAIDE_MANAGED_TARGET: 'claude-cli' };
         const result = await runner.startClaudeTurn({ callerEnv, cli, directory: dir, workspace: current.workspace, name: current.name,
           ...memberPromptField(current),
-          requestId, compactSwitchFrom, sessionId,
+          requestId, compactSwitchFrom, sessionId, previousHome: value.claudeConfigDir,
           resume: !compactSwitchFrom && value.started === true, message, model: model?.model,
           effort: model?.reasoningEffort, mcpConfig, config: deps.config, stagedControl: true,
           managedResources, priority,
@@ -365,7 +370,7 @@ export function createClaudeCliBackend(record, deps = {}) {
     models: visibleModelReader('claude-cli', () => deps.config, async () => {
       const probed = await preflightInfo();
       return runner.discoverClaudeModels({
-        cli: probed.cli, workspace: load().workspace, config: deps.config, resolveRoute: deps.resolveRoute,
+        cli: probed.cli, home: probed.home, workspace: load().workspace, config: deps.config, resolveRoute: deps.resolveRoute,
       });
     }),
     async model() {

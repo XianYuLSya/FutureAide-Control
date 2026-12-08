@@ -21,11 +21,8 @@ import { managedCliEnv, callableNames } from './managed-cli-policy.mjs';
 //   terminal.json        final snapshot, only when state.json stays locked on Windows
 //   cancel.json          the cancel attempt and whether the whole tree really stopped
 //
-// Environment: every child inherits this process's environment unchanged. Proxy
-// variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY, ...) are never set, cleared or
-// "helpfully" corrected here; the user's proxy decision is the user's. Credentials and
-// Claude Desktop caches are never read: authentication is reported only by
-// `claude auth status`.
+// Each CLI child uses the selected Home and its validated proxy binding. Readiness
+// checks credential-file presence and delegates sign-in verification to `claude auth status`.
 //
 // Process ownership: the worker records its own pid the moment it starts (turn.json and
 // state.json), so a caller that dies between spawning the worker and writing its own record
@@ -55,8 +52,10 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { buildCliProxyEnv, publicRouteSummary } from './cli-proxy.mjs';
-import { cliLaunchConfig, prepareCliTurnRoute, resolveCliLaunchRoute } from './config.mjs';
+import { cliLaunchConfig, resolveCliLaunchRoute } from './config.mjs';
 import { cliLoginGuidance } from './control-errors.mjs';
+import { canResumeClaudeSession, claudeHomeEntries, claudeHomePool, homeKey, isHomeReadinessError, noAvailableClaudeHome,
+  readClaudeHomesState, resolveClaudeHome, resolveClaudeHomeRoute, selectClaudeHome } from './claude-homes.mjs';
 import { previousTurnActivity, quotaTurnError, statusProbeRouteGuard } from './codex-cli-runner.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import * as processCage from './process-cage.mjs';
@@ -293,18 +292,19 @@ export async function discoverClaudeModels({
   timeoutMs = PROBE_TIMEOUT_MS,
   route,
   config,
+  home,
   env = process.env,
   resolveRoute,
   checkProxy,
   spawn: spawnImpl = spawn,
 } = {}) {
   const command = cliCommand(cli);
-  const resolvedRoute = await resolveCliLaunchRoute({ target: 'claude-cli',
+  const resolvedRoute = await resolveClaudeHomeRoute(home, {
     config: cliLaunchConfig(config, route, 'claude-cli'), env, resolveRoute, checkProxy });
   if (!resolvedRoute.ok) throw fail(resolvedRoute.code || 'proxy-unavailable',
     resolvedRoute.error || 'Claude CLI proxy route is unavailable. Nothing was started.',
     { route: publicRouteSummary(resolvedRoute), authReady: null });
-  const childEnv = claudeLaunchEnvironment(env, resolvedRoute, config?.claudeConfigDir);
+  const childEnv = claudeLaunchEnvironment(env, resolvedRoute, home?.claudeConfigDir ?? config?.claudeConfigDir);
   const child = spawnImpl(command.command, [...command.prefixArgs, '-p', '--input-format', 'stream-json',
     '--output-format', 'stream-json', '--verbose'], {
     cwd: workspace,
@@ -441,17 +441,20 @@ export function authMethodKind(method) {
  * @param {object} [options] Test seams and an explicit CLI path.
  * @returns {Promise<{cli: string, authReady: boolean|null, auth: object, permissions: object}>}
  */
-export async function probeClaudeCli({
+export async function probeClaudeHome({
   explicit,
   cliPath,
   config,
   env = process.env,
   findCli = defaultFindClaudeCli,
   resolveRoute,
-  exec,
+  exec, home, guard, checkProxy, workspace = process.cwd(), verifyPermissions = true,
 } = {}) {
-  const guard = await statusProbeRouteGuard({ target: 'claude-cli', config, env, resolveRoute });
-  const resolve = () => resolveCliLaunchRoute({ target: 'claude-cli', config: guard.config, env, resolveRoute });
+  guard ??= await statusProbeRouteGuard({ target: 'claude-cli', config, env, resolveRoute });
+  const resolve = () => resolveClaudeHomeRoute(home, { config: guard.config, env, resolveRoute, checkProxy });
+  const binding = async disk => (await claudeHomeEntries(disk, env, workspace))
+    .find(item => homeKey(item.claudeConfigDir) === homeKey(home.claudeConfigDir));
+  const recheck = expected => guard.recheck(resolve, expected, home, binding, resolveClaudeHomeRoute);
   const route = await resolve();
   const requireRoute = current => {
     if (!current.ok) throw fail(current.code || 'proxy-unavailable',
@@ -459,9 +462,9 @@ export async function probeClaudeCli({
       { route: publicRouteSummary(current), authReady: null });
   };
   requireRoute(route);
-  const childEnv = claudeLaunchEnvironment(env, route, config?.claudeConfigDir);
+  const childEnv = claudeLaunchEnvironment(env, route, home?.claudeConfigDir ?? config?.claudeConfigDir);
   const cli = await findCli({ explicit: explicit ?? cliPath ?? config?.claudeCliPath, env: childEnv });
-  requireRoute(await guard.recheck(resolve, route));
+  requireRoute(await recheck(route));
   if (!cli) {
     throw fail('claude-cli-not-found', 'The Claude Code CLI was not found: put claude on PATH, install Claude Code, or pass an explicit path. Nothing was started.',
       { authReady: null });
@@ -488,7 +491,8 @@ export async function probeClaudeCli({
       + 'but `claude auth status` reports authMethod ' + JSON.stringify(status.authMethod ?? null)
       + ', which is not that sign-in. ' + cliLoginGuidance('claude-cli'), { route: publicRouteSummary(route) });
   }
-  requireRoute(await guard.recheck(resolve, route));
+  requireRoute(await recheck(route));
+  if (!verifyPermissions) return { cli, authReady, route, home };
   const help = await runCli(cli, ['--help'], { exec, ...(childEnv !== process.env ? { env: childEnv } : {}) });
   if (help.code !== 0 || !help.stdout.trim()) {
     throw probeFailure('claude-cli-probe-failed', 'This Claude CLI did not print its help, so its permission flags cannot be verified. Nothing was started.'
@@ -515,7 +519,27 @@ export async function probeClaudeCli({
     },
     permissions: { mode: 'auto', prompts: 'none', modes: support.modes },
     route,
+    ...(home && { home }),
   };
+}
+
+export async function probeClaudeCli(options = {}) {
+  const { config, env = process.env, resolveRoute, workspace, claudeHomesStatePath } = options;
+  const guard = await statusProbeRouteGuard({ target: 'claude-cli', config, env, resolveRoute });
+  const pool = await claudeHomePool({ config: guard.config, env, directory: workspace, statePath: claudeHomesStatePath });
+  if (!pool) return probeClaudeHome({ ...options, guard });
+  const state = await readClaudeHomesState(pool.statePath);
+  const attempted = new Set();
+  let last;
+  for (let home; (home = selectClaudeHome(pool, state, attempted));) {
+    attempted.add(homeKey(home.claudeConfigDir));
+    try { return await probeClaudeHome({ ...options, home, guard }); }
+    catch (error) {
+      if (!isHomeReadinessError(error)) throw error;
+      last = error;
+    }
+  }
+  throw last ?? noAvailableClaudeHome(state);
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +628,19 @@ function contentText(content) {
     if (part?.type) return '[' + part.type + ']';
     return '';
   }).filter(Boolean).join('\n');
+}
+
+const AUTH_ERROR = /\b(?:authentication_(?:failed|error)|unauthorized|invalid (?:auth(?:entication)? (?:token|credentials)|oauth token)|not (?:logged|signed) in|please run \/login|oauth token (?:has )?expired)\b/i;
+
+export function claudePreSendError(state, stderr, controlError) {
+  const evidence = [stderr, controlError?.message, ...(state.rawTail ?? []),
+    ...(state.resultIsError ? [state.resultText, ...(state.resultErrors ?? [])] : [])].filter(Boolean).join(' ');
+  const quota = state.failureQuota ?? quotaTurnError(undefined, evidence);
+  if (quota) return { ...quota, notSent: true };
+  if (state.failureAuth || AUTH_ERROR.test(evidence)) {
+    return { code: 'claude-cli-auth-required', message: 'Claude rejected the subscription sign-in before receiving the task.', notSent: true };
+  }
+  return controlError;
 }
 
 const PERMISSION_DENIED_TEXT = /permission|not allowed|not permitted|denied|prohibited|blocked|requires (?:your )?approval|needs approval/i;
@@ -747,7 +784,8 @@ function applyResultEvent(state, value) {
   state.resultSeen = true;
   state.resultSubtype = subtype;
   state.resultIsError = isError;
-  if (isError) state.failureQuota ??= quotaTurnError(value.error?.code ?? value.error_code ?? subtype, value.result);
+  if (isError) state.failureQuota ??= quotaTurnError(value.error?.code ?? value.error?.type ?? value.error_code ?? subtype,
+    [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' '));
   state.lastStep = state.resultIsError
     ? clipLastStep(`错误: ${state.resultSubtype || '执行失败'}`)
     : '回合已完成';
@@ -802,10 +840,17 @@ export function applyClaudeLine(state, line) {
   if (value.type === 'user' && state.businessSubmitted === true && state.inputUuid
       && value.uuid === state.inputUuid && value.session_id === businessSession) state.businessAccepted = true;
   if (value.type === 'assistant') {
+    if (value.isReplay !== true && Array.isArray(value.message?.content)
+        && value.message.content.some(part => part?.type === 'tool_use' && !['Read', 'Glob', 'Grep'].includes(part.name))) {
+      state.toolMayHaveSideEffects = true;
+    }
     const error = value.error ?? value.message?.error;
     if (error) {
       clearInFlightWaits(state);
-      state.failureQuota ??= quotaTurnError(error?.code ?? error);
+      const code = error?.code ?? error?.type ?? error;
+      const detail = [error?.message, contentText(value.message?.content)].filter(Boolean).join(' ');
+      state.failureQuota ??= quotaTurnError(code, detail);
+      if (AUTH_ERROR.test(code) || AUTH_ERROR.test(detail)) state.failureAuth = true;
     }
     if (!error) applyAssistantEvent(state, value);
     return { kind: 'assistant' };
@@ -899,6 +944,12 @@ export function claudeInitError(state) {
 export function claudeTurnOutcome({ state, exitCode = null, cancelled = false, stderrTail = '' } = {}) {
   if (cancelled) return { state: 'cancelled' };
   const tail = tailText(state, stderrTail);
+  if (state.failureQuota || exitCode !== 0 || state.resultIsError || !state.resultSeen) {
+    const quota = state.failureQuota ?? quotaTurnError(undefined, [
+      stderrTail, ...(state.rawTail ?? []), state.resultText, ...(state.resultErrors ?? []),
+    ].filter(Boolean).join(' '));
+    if (quota) return { state: 'failed', error: quota };
+  }
   const permission = permissionFailure(state, stderrTail, exitCode);
   if (permission) return { state: 'failed', error: permission };
   const reported = state.resultIsError
@@ -979,10 +1030,15 @@ async function startClaudeTurnWithSlot(input, deps) {
   const serverName = mcpConfig === undefined || mcpConfig === null ? undefined : mcpServerFromConfig(mcpConfig);
 
   const baseEnv = deps.env ?? process.env;
-  const { routeConfig, route: resolvedRoute, config: launchConfig } = await prepareCliTurnRoute({
-    target: 'claude-cli', config, inputRoute: explicitRoute, env: baseEnv,
-    resolveRoute: deps.resolveRoute, checkProxy: deps.checkProxy });
-  if (!resolvedRoute.ok) throw fail(resolvedRoute.code || 'proxy-unavailable',
+  const prepared = deps.resolveRoute?.prepareTurn ? await deps.resolveRoute.prepareTurn() : { config, resolveRoute: deps.resolveRoute };
+  const launchConfig = prepared.config;
+  const routeConfig = cliLaunchConfig(launchConfig, explicitRoute, 'claude-cli');
+  const pool = await claudeHomePool({ config: launchConfig, env: baseEnv, directory: workspace,
+    statePath: input.claudeHomesStatePath ?? deps.claudeHomesStatePath });
+  // A pool authorizes a route per attempt. Its shared default may be down.
+  const resolvedRoute = pool ? undefined : await resolveCliLaunchRoute({ target: 'claude-cli',
+    config: routeConfig, env: baseEnv, resolveRoute: prepared.resolveRoute, checkProxy: deps.checkProxy });
+  if (!pool && !resolvedRoute.ok) throw fail(resolvedRoute.code || 'proxy-unavailable',
     resolvedRoute.error || 'Claude CLI proxy route is unavailable. Nothing was dispatched.',
     { terminal: true, notSent: true, route: publicRouteSummary(resolvedRoute) });
 
@@ -1034,7 +1090,14 @@ async function startClaudeTurnWithSlot(input, deps) {
   const resolvedCallerEnv = callerEnv ?? mcpConfig?.callerEnv ?? reportConfig?.callerEnv ?? null;
   const resolvedReportConfig = reportConfig ?? null;
   const compactSwitch = serverName && managedCompactSwitchServer(config, resolvedCallerEnv, directory, baseEnv);
-  const state = createClaudeTurnState({ requestId, sessionId, workspace, message, mcpRequired: serverName });
+  const currentHome = resolveClaudeHome({ config: launchConfig, env: baseEnv });
+  let boundSession = sessionId, boundResume = resume === true;
+  if (!pool && boundResume && input.previousHome && homeKey(input.previousHome) !== homeKey(currentHome)
+      && !await canResumeClaudeSession(currentHome, sessionId)) {
+    boundSession = randomUUID();
+    boundResume = false;
+  }
+  const state = createClaudeTurnState({ requestId, sessionId: boundSession, workspace, message, mcpRequired: serverName });
   let turn;
   try {
     if (mcpFile) {
@@ -1069,11 +1132,11 @@ async function startClaudeTurnWithSlot(input, deps) {
     }
     await writeFile(path.join(directory, CLAUDE_TURN_FILES.prompt), message, { encoding: 'utf8' });
     turn = {
-      version: 1, requestId, sessionId, resume: resume === true, workspace, name: nameValue ?? null,
+      version: 1, requestId, sessionId: boundSession, resume: boundResume, workspace, name: nameValue ?? null,
       ...(compactSwitchFrom ? { compactSwitchFrom } : {}),
       command: command.command, prefixArgs: command.prefixArgs,
       args: claudeTurnArguments({
-        sessionId, resume: resume === true, model: modelValue, effort: effortValue,
+        sessionId: boundSession, resume: boundResume, model: modelValue, effort: effortValue,
         systemPrompt: claudeSystemPrompt({ serverName, name: nameValue, prompt: presetPromptValue }),
         mcpFile, allowedTools: mcpFile ? [...allowedCallbackTools(serverName), ...(compactSwitch ? COMPACT_SWITCH_TOOLS.map(tool => mcpToolName(COMPACT_SWITCH_SERVER, tool)) : [])] : undefined,
         name: nameValue,
@@ -1083,7 +1146,8 @@ async function startClaudeTurnWithSlot(input, deps) {
       inputUuid: input.stagedControl === true ? randomUUID() : null,
       mcpServer: serverName ?? null,
       route: resolvedRoute, routeConfig,
-      ...(launchConfig?.claudeConfigDir !== undefined ? { claudeConfigDir: launchConfig.claudeConfigDir } : {}),
+      claudeConfigDir: currentHome,
+      ...(pool ? { claudeHomePool: pool } : {}),
       ...(resolvedCallerEnv ? { callerEnv: resolvedCallerEnv } : {}),
       ...(resolvedReportConfig ? { reportConfig: resolvedReportConfig } : {}),
       startedAt, workerPid: null,
@@ -1118,7 +1182,7 @@ async function startClaudeTurnWithSlot(input, deps) {
     throw fail(blocked, state.error.message, { terminal: true, notSent: true });
   }
 
-  const workerEnv = headlessWorkerEnvironment(buildCliProxyEnv(managedCliEnv(baseEnv), resolvedRoute));
+  const workerEnv = headlessWorkerEnvironment(pool ? managedCliEnv(baseEnv) : buildCliProxyEnv(managedCliEnv(baseEnv), resolvedRoute));
   let worker;
   try {
     worker = await (deps.spawnWorker ?? startDetachedWorker)(directory, {
@@ -1143,7 +1207,13 @@ async function startClaudeTurnWithSlot(input, deps) {
   const workerPid = recordedWorkerPid(claimedTurn, undefined)
     ?? (Number.isSafeInteger(worker?.pid) ? worker.pid : null);
   turn.workerPid = workerPid;
-  await writeJsonFile(directory, CLAUDE_TURN_FILES.turn, { ...(claimedTurn ?? {}), ...turn, workerPid });
+  if (pool) {
+    // Only the worker may replace an attempt's native session binding. Record
+    // the launch PID separately for cancellation before its first heartbeat.
+    if (workerPid) await writeJsonFile(directory, 'worker-pid.json', { requestId, workerPid });
+  } else {
+    await writeJsonFile(directory, CLAUDE_TURN_FILES.turn, { ...turn, ...claimedTurn, workerPid });
+  }
   return { accepted: true, duplicate: false, state: 'running', directory, requestId, sessionId,
     workerPid, startedAt, mcpServer: serverName ?? null };
 }
@@ -1151,6 +1221,15 @@ async function startClaudeTurnWithSlot(input, deps) {
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
+
+async function readClaimedTurn(directory) {
+  const turn = await readJson(path.join(directory, CLAUDE_TURN_FILES.turn));
+  if (turn?.claudeHomePool && !turn.workerPid) {
+    const launch = await readJson(path.join(directory, 'worker-pid.json'));
+    if (launch?.requestId === turn.requestId) turn.workerPid = launch.workerPid;
+  }
+  return turn;
+}
 
 async function readTerminalSnapshot(directory, turn) {
   if (!turn?.requestId || !turn.sessionId) return undefined;
@@ -1216,7 +1295,7 @@ async function legacyBusinessResult(directory, sessionId) {
  * @returns {Promise<object>} {state, model, messages, error?, sessionStarted, ...}
  */
 export async function readClaudeTurn(directory, { isAlive = processAlive } = {}) {
-  const turn = await readJson(path.join(directory, CLAUDE_TURN_FILES.turn));
+  const turn = await readClaimedTurn(directory);
   let state = await readTurnState(directory, turn);
   const alive = !state && Number.isSafeInteger(turn?.workerPid) && isAlive(turn.workerPid);
   if (!state && turn && !alive) state = await readTurnState(directory, turn, { checkTerminal: true });
@@ -1298,6 +1377,7 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
     requestId: state.requestId ?? null,
     sessionId: state.sessionId ?? null,
     cliSessionId: state.cliSessionId ?? null,
+    ...(state.claudeConfigDir ?? turn?.claudeConfigDir ? { claudeConfigDir: state.claudeConfigDir ?? turn.claudeConfigDir } : {}),
     cliVersion: state.cliVersion ?? null,
     model: state.model ?? null,
     actualEffort: state.actualEffort ?? null,
@@ -1451,7 +1531,7 @@ export async function cancelClaudeTurn(directory, options = {}) {
 async function stopClaudeTurn(directory, { expectedRequestId, isAlive = processAlive, killTree = stopClaudeTree,
   killCage = killTree === stopClaudeTree ? killProcessCage : async () => ({ ok: true, killed: [] }),
   commandLines = readCommandLines } = {}) {
-  const turn = await readJson(path.join(directory, CLAUDE_TURN_FILES.turn));
+  const turn = await readClaimedTurn(directory);
   if (expectedRequestId !== undefined && turn?.requestId !== expectedRequestId) {
     return { ok: false, stopped: false, note: 'The original turn request does not match.' };
   }

@@ -126,8 +126,12 @@ export async function runAgyTurn(options = {}) {
     return marker != null && marker.requestId === (turn.requestId ?? null);
   };
   const stop = async snapshot => {
-    if (await isCancelled()) return finalize(snapshot, { exitCode: null, cancelled: true });
-    if (receipt?.found()) return finalize(snapshot, { exitCode: snapshot.exitCode, completedByProtocol: true });
+    const cancelled = await isCancelled();
+    if (cancelled || receipt?.found()) {
+      snapshot.endedAt = null;
+      return finalize(snapshot, { exitCode: cancelled ? null : snapshot.exitCode,
+        cancelled, completedByProtocol: !cancelled });
+    }
   };
   const beforeLaunch = async () => {
     const stopped = await stop(state);
@@ -151,7 +155,8 @@ export async function runAgyTurn(options = {}) {
   for (;;) {
     const stopped = await stop(state);
     if (stopped) return publish(stopped);
-    const { snapshot, transient } = await runAgyAttempt(options, turn, state, receipt, beforeLaunch);
+    const { snapshot, transient, published } = await runAgyAttempt(options, turn, state, receipt, beforeLaunch, publish);
+    if (published) return published;
     if (snapshot.state === 'failed') await stop(snapshot);
     if (retry.count && snapshot.error?.notSent) snapshot.error = { ...snapshot.error, notSent: false };
     if (snapshot.state !== 'failed' || !transient || snapshot.callbackToolCalled
@@ -163,12 +168,10 @@ export async function runAgyTurn(options = {}) {
         || (turn.resumeOnly && conversationId !== turn.conversationId))) return publish(snapshot);
 
     const waiting = { ...snapshot };
-    const waited = await retry.wait({ state: waiting, isCancelled, heartbeatMs, writeState: next => save(next, 0) });
+    const waited = await retry.wait({ state: waiting, isCancelled, shouldStop: () => receipt?.found(),
+      heartbeatMs, writeState: next => save(next, 0) });
     snapshot.retryCount = retry.count;
-    if (!waited || await stop(snapshot)) {
-      if (!waited) finalize(snapshot, { exitCode: null, cancelled: true });
-      return publish(snapshot);
-    }
+    if (await stop(snapshot) || !waited) return publish(snapshot);
 
     turn = { ...turn, conversationId, resume: Boolean(conversationId), resumeOnly, args: undefined,
       compactSwitchFrom: undefined, prompt: resumeOnly ? TRANSIENT_RESUME_PROMPT : turn.prompt };
@@ -190,7 +193,7 @@ async function runAgyAttempt({
   heartbeatMs = WORKER_HEARTBEAT_MS,
   statePublishRetryMs = STATE_PUBLISH_RETRY_MS,
   env = process.env,
-} = {}, turn, state, receipt, beforeLaunch) {
+} = {}, turn, state, receipt, beforeLaunch, publish) {
   let child;
   const cageOptions = () => ({
     pids: Number.isSafeInteger(child?.pid) && child.pid > 0 && child.exitCode == null && child.signalCode == null ? [child.pid] : [],
@@ -206,11 +209,12 @@ async function runAgyAttempt({
     snapshot.toolMayHaveSideEffects ||= state.toolMayHaveSideEffects;
     snapshot.callbackToolCalled ||= state.callbackToolCalled;
     snapshot.streamReadFailed ||= state.streamReadFailed;
-    const kind = classifyCliFailure(options.stderrTail, ...(state.rawTail ?? []));
+    const kind = snapshot.terminalFailureKind ?? classifyCliFailure(options.stderrTail, ...(state.rawTail ?? []));
     finalize(snapshot, options);
-    const transient = !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure))
+    const transient = kind === 'transient' || (!kind && !state.deterministicFailure && state.transientFailure);
+    const retryable = transient
       && ['agy-cli-turn-failed', 'agy-cli-exit-nonzero', 'agy-cli-no-events', 'agy-cli-result-missing'].includes(snapshot.error?.code);
-    return { snapshot, transient };
+    return { snapshot, transient: retryable };
   };
   const finish = async options => {
     await reap();
@@ -338,7 +342,7 @@ async function runAgyAttempt({
     const buffer = Buffer.alloc(Math.min(size, STDERR_TAIL_BYTES));
     const { bytesRead } = await stderr.read(buffer, 0, buffer.length, size - buffer.length);
     stderrTail = buffer.subarray(0, bytesRead).toString('utf8');
-    state.callbackError ??= agyCallbackHandshakeError(stderrTail);
+    if (!state.terminalFailureKind) state.callbackError ??= agyCallbackHandshakeError(stderrTail);
   };
   const remaining = () => shortDeadline !== Infinity ? shortDeadline - performance.now() : exitGrace.remainingMs;
   const cancelled = async () => {
@@ -366,12 +370,12 @@ async function runAgyAttempt({
       if (remaining() <= 0) {
         result = childExit.result;
         if (result) break;
-        if (shortDeadline !== Infinity) break;
-        return await finishWorkerExitGrace({
-          child, killCage, cageOptions, closeAll,
-          publish: async () => complete(
-            { exitCode: null, cancelled: await cancelled(), completedByProtocol: true }, exitGrace.completed),
-        });
+        if (!finalReceipt && (shortDeadline !== Infinity || !successfulResult())) break;
+        const { snapshot } = complete({ exitCode: null, cancelled: await cancelled(), completedByProtocol: true },
+          successfulResult() ? exitGrace.completed : state);
+        const published = await finishWorkerExitGrace({ child, killCage, cageOptions, closeAll,
+          publish: () => publish(snapshot) });
+        return { published };
       }
       if (now - lastBeat >= heartbeatMs) {
         lastBeat = now;

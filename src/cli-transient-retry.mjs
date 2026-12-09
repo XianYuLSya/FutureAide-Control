@@ -8,7 +8,7 @@ export const TRANSIENT_RESUME_PROMPT = 'The previous model request ended due to 
 
 const quota = /\b(?:insufficient[_ -]quota|usage_limit_reached|5-hour limit|weekly limit|out of credits|billing_hard_limit_reached|quota[_ -]exceeded|out of extra usage|exceeded (?:your |the )?(?:current )?quota|plan usage limit)\b/i;
 const auth = /\b(?:not (?:logged|signed) in|[\w-]+-auth-(?:required|unsupported)|authentication[_ ](?:failed|required|error)|invalid_api_key|UNAUTHENTICATED)\b/i;
-const deterministic = /\b(?:invalid_request_error|model_not_found|permission denied|(?:unknown|invalid|unrecognized) (?:option|argument|config(?:uration)?)|invalid[-_]proxy[-_]config|proxy-(?:required|unavailable)|claude-(?:cli-)?permission-mode-[\w-]+|(?:callback|MCP)[ _-]+handshake|claude-mcp-[\w-]+|[\w-]+-spawn-failed|spawn (?:ENOENT|EACCES|EPERM)|compact[-_]switch)\b|(?:^|[^\d])-32600\b/i;
+const deterministic = /\b(?:invalid_request(?:_error)?|model_not_found|context[_ -]length[_ -]exceeded|invalid[_ -]argument|content[_ -](?:policy[_ -]violation|filter)|modelProviderNotConfigured|cannot change this thread['\u2019]s model provider|permission denied|(?:unknown|invalid|unrecognized) (?:option|argument|config(?:uration)?)|invalid[-_]proxy[-_]config|proxy-(?:required|unavailable)|claude-(?:cli-)?permission-mode-[\w-]+|(?:callback|MCP)[ _-]+handshake|claude-mcp-[\w-]+|[\w-]+-spawn-failed|spawn (?:ENOENT|EACCES|EPERM)|compact[-_]switch)\b|(?:^|[^\d])-32600\b/i;
 const explicitStatus = /(?<![/\.\w-])(?:HTTP(?:\/[\d.]+)?(?: +(?:error|response))?(?: +status(?: +code)?)?|(?:http[_ -]?)?status(?:[_ -]?code)?|unexpected status|API error|response code)["']?\s*[:=]?\s*["']?([1-5]\d\d)\b(?![.:]\d)/ig;
 const authStatus = /\b(?:401 unauthorized|403 forbidden)\b/i;
 const upstream = /\b(?:overloaded(?:_error)?|model_overloaded|(?:internal[_ ]server|internal|server)[_ ]error|service[_ ]unavailable|bad[_ ]gateway|gateway[_ ]timeout|temporarily[_ ]unavailable|too many requests|exceeded retry limit)\b/i;
@@ -33,14 +33,16 @@ export function classifyCliFailure(...diagnostics) {
         if (/^[1-5]\d\d$/.test(value[field])) statuses.add(Number(value[field]));
         visit(value[field]);
       }
-      for (const field of ['message', 'type', 'error', 'cause', 'response', 'api_error', 'api_error_type', 'error_code']) visit(value[field]);
+      for (const field of ['message', 'type', 'error', 'cause', 'api_error', 'api_error_type', 'error_code']) visit(value[field]);
+      if (value.response && typeof value.response === 'object') visit(value.response);
     }
   };
   diagnostics.forEach(visit);
   const detail = text.join('\n');
   if (quota.test(detail)) return 'quota';
   if (statuses.has(401) || statuses.has(403) || authStatus.test(detail) || auth.test(detail)) return 'auth';
-  if (deterministic.test(detail)) return 'deterministic';
+  if (deterministic.test(detail) || [...statuses].some(status => status >= 400 && status < 500
+    && status !== 408 && status !== 429)) return 'deterministic';
   if ([...statuses].some(status => [429, 500, 502, 503, 504].includes(status) || (status >= 520 && status <= 529))
       || upstream.test(detail) || network.test(detail)) return 'transient';
 }
@@ -75,7 +77,7 @@ export function createTransientRetry(turn = {}, options = {}) {
   return {
     get count() { return count; },
     maxRetries,
-    async wait({ state, isCancelled, writeState, heartbeatMs = 1000 }) {
+    async wait({ state, isCancelled, shouldStop, writeState, heartbeatMs = 1000 }) {
       if (count >= maxRetries || await isCancelled()) return false;
       Object.assign(state, {
         retryCount: ++count, state: 'running', phase: 'retrying', pid: null, error: null,
@@ -88,7 +90,7 @@ export function createTransientRetry(turn = {}, options = {}) {
         state.updatedAt = state.heartbeatAt = new Date().toISOString();
         await writeState(state);
         if (await isCancelled()) return false;
-        if (remaining <= 0) return true;
+        if (shouldStop?.() || remaining <= 0) return true;
         const step = Math.min(interval, remaining);
         await pause(step);
         remaining -= step;

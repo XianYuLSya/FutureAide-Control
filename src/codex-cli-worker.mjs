@@ -16,7 +16,7 @@ import { classifyCliFailure, clearCliAttemptLogs, createTransientRetry, TRANSIEN
 import { killProcessCage } from './process-cage.mjs';
 import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
 import { openTurnFinalReceipt, watchTurnLines } from './turn-final-receipt.mjs';
-import { createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
+import { confirmTurnCage, createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
 import { watchWorkerExit } from './worker-exit-signal.mjs';
 import {
   CODEX_TURN_FILES,
@@ -126,6 +126,7 @@ export async function runCodexTurn(options = {}) {
   const retry = createTransientRetry(turn, { ...options, initialRetryCount: turn.retryCount });
   let retryHome;
   let launched = false;
+  let sent = false;
   using receipt = await openTurnFinalReceipt(turn, 'codex-cli', {
     activeManagedRequestId, isCancelledRound,
     onReadError: () => addWarning(state, 'codex-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
@@ -142,12 +143,19 @@ export async function runCodexTurn(options = {}) {
     }
   };
   const publish = async snapshot => {
+    if (!turn.codexHomePool && sent && snapshot.error?.notSent) {
+      snapshot.error = { ...snapshot.error, notSent: false };
+    }
     await save(snapshot, statePublishRetryMs);
     return { state: snapshot.state, exitCode: snapshot.exitCode, ...(snapshot.error && { error: snapshot.error }) };
   };
   const stop = async snapshot => {
-    if (await isCancelled()) return finalize(snapshot, { exitCode: null, cancelled: true });
-    if (receipt?.found()) return finalize(snapshot, { exitCode: snapshot.exitCode, completedByProtocol: true });
+    const cancelled = await isCancelled();
+    if (cancelled || receipt?.found()) {
+      snapshot.endedAt = null;
+      return finalize(snapshot, { exitCode: cancelled ? null : snapshot.exitCode,
+        cancelled, completedByProtocol: !cancelled });
+    }
   };
   const beforeLaunch = async codexHome => {
     if (retryHome && path.relative(retryHome, codexHome)) return {
@@ -161,10 +169,11 @@ export async function runCodexTurn(options = {}) {
   for (;;) {
     const stopped = await stop(state);
     if (stopped) return publish(stopped);
-    const attempt = await runCodexAttempt(options, turn, state, receipt, beforeLaunch, () => stop(state));
+    const attempt = await runCodexAttempt(options, turn, state, receipt, beforeLaunch, () => stop(state), publish);
+    if (attempt.published) return attempt.published;
     const { snapshot, codexHome, cleaned, transient } = attempt;
+    sent ||= Boolean(snapshot.executionStartedAt);
     if (snapshot.state === 'failed') await stop(snapshot);
-    if (retry.count && snapshot.error?.notSent) snapshot.error = { ...snapshot.error, notSent: false };
     if (snapshot.state !== 'failed' || !cleaned || !transient || snapshot.callbackInvoked
         || snapshot.streamReadFailed || retry.count >= retry.maxRetries) return publish(snapshot);
 
@@ -175,12 +184,10 @@ export async function runCodexTurn(options = {}) {
         || !await canResumeCodexThread(codexHome, threadId))) return publish(snapshot);
 
     const waiting = await carryCodexAttemptHistory(directory, turn, { ...snapshot }, snapshot);
-    const waited = await retry.wait({ state: waiting, isCancelled, heartbeatMs, writeState: next => save(next, 0) });
+    const waited = await retry.wait({ state: waiting, isCancelled, shouldStop: () => receipt?.found(),
+      heartbeatMs, writeState: next => save(next, 0) });
     snapshot.retryCount = retry.count;
-    if (!waited || await stop(snapshot)) {
-      if (!waited) finalize(snapshot, { exitCode: null, cancelled: true });
-      return publish(snapshot);
-    }
+    if (await stop(snapshot) || !waited) return publish(snapshot);
 
     retryHome = codexHome;
     const resume = Boolean(threadId);
@@ -207,7 +214,7 @@ async function runCodexAttempt({
   env = process.env,
   home,
   onLaunch,
-} = {}, turn, state, receipt, beforeLaunch, stopBeforeSpawn) {
+} = {}, turn, state, receipt, beforeLaunch, stopBeforeSpawn, publish) {
   let child;
   let codexHome;
   const cageOptions = () => ({
@@ -223,8 +230,9 @@ async function runCodexAttempt({
     const stderr = options.stderrTail;
     finalize(snapshot, options);
     const kind = classifyCliFailure(stderr);
-    const transient = !options.preflightError && !options.spawnFailure && !snapshot.failureAuth && !state.deterministicFailure
-      && (kind === 'transient' || (!kind && state.transientFailure))
+    const transient = !options.preflightError && !options.spawnFailure && !snapshot.failureAuth
+      && (snapshot.terminalFailureKind ? snapshot.terminalFailureKind === 'transient' && (!kind || kind === 'transient')
+        : !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure)))
       && ['codex-cli-turn-failed', 'codex-cli-exit-nonzero', 'codex-cli-no-events'].includes(snapshot.error?.code);
     return { snapshot, codexHome, cleaned: true, transient };
   };
@@ -317,7 +325,6 @@ async function runCodexAttempt({
     if (stoppedBeforeSpawn) return { snapshot: stoppedBeforeSpawn };
     return finish({ exitCode: null, preflightError: launchError });
   }
-  onLaunch?.(codexHome);
   try {
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...args], {
       cwd,
@@ -335,6 +342,7 @@ async function runCodexAttempt({
   }
 
   using childExit = watchWorkerExit(child, sleep);
+  onLaunch?.(codexHome);
 
   state.executionStartedAt = new Date().toISOString();
   state.pid = Number.isSafeInteger(child.pid) ? child.pid : null;
@@ -375,16 +383,18 @@ async function runCodexAttempt({
     if (remaining() <= 0) {
       result = childExit.result;
       if (result) break;
-      return await finishWorkerExitGrace({
-        child, killCage, cageOptions, closeAll,
-        publish: async () => {
-          const stopped = await cancelled();
-          const stderrTail = await readTextOptional(path.join(directory, CODEX_TURN_FILES.stderr));
-          return complete({ exitCode: null, cancelled: stopped,
-            completedByProtocol: Boolean(finalGrace.completed || successfulResult()), stderrTail },
-          successfulResult() ? exitGrace.completed : state);
-        },
-      });
+      const stopped = await cancelled();
+      if (stopped || finalGrace.completed || successfulResult()) {
+        const { snapshot } = complete({ exitCode: null, cancelled: stopped, completedByProtocol: !stopped },
+          !stopped && successfulResult() ? exitGrace.completed : state);
+        const published = await finishWorkerExitGrace({ child, killCage, cageOptions, closeAll,
+          publish: () => publish(snapshot) });
+        return { published };
+      }
+      const cleaned = await confirmTurnCage(killCage, cageOptions());
+      await closeAll();
+      const stderrTail = await readTextOptional(path.join(directory, CODEX_TURN_FILES.stderr));
+      return { ...complete({ exitCode: null, stderrTail }, state), cleaned };
     }
     if (now - lastBeat >= heartbeatMs) {
       lastBeat = now;

@@ -76,11 +76,16 @@ export function resolveCliTransientConfig(config = {}, env = process.env, { tran
   const settings = {};
   for (const [field, [variable, fallback, maximum]] of Object.entries(retrySettings)) {
     const injected = field === 'cliTransientRetries' ? transientRetries : transientRetryDelayMs;
-    const override = env[variable];
-    const value = injected ?? (override === undefined ? (config[field] === undefined ? fallback : config[field])
-      : /^\d+$/.test(override.trim()) ? Number(override) : NaN);
+    const override = env?.[variable]?.trim();
+    const fromEnv = injected == null && Boolean(override);
+    const configured = config?.[field];
+    const value = fromEnv ? (/^\d+$/.test(override) ? Number(override) : NaN)
+      : injected ?? (configured === undefined ? fallback : configured);
     if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
-      throw new Error((override === undefined ? field : variable) + ' must be an integer between 0 and ' + maximum + '.');
+      const source = fromEnv ? variable : field;
+      throw Object.assign(new Error(source + ' must be an integer between 0 and ' + maximum + '.'), {
+        code: 'invalid-transient-retry-config', terminal: true, notSent: true,
+      });
     }
     settings[field] = value;
   }

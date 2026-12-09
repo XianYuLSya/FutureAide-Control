@@ -35,7 +35,7 @@ import { redact } from './feedback-inbox.mjs';
 import { attachCurrentProcessToJobCage, killProcessCage } from './process-cage.mjs';
 import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
 import { openTurnFinalReceipt, watchTurnLines } from './turn-final-receipt.mjs';
-import { confirmTurnCage, createWorkerExitGrace, createWorkerStdoutReader } from './worker-exit-grace.mjs';
+import { confirmTurnCage, createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
 import { watchWorkerExit } from './worker-exit-signal.mjs';
 import {
   claudeLaunchEnvironment, probeClaudeHome,
@@ -165,11 +165,13 @@ export async function runClaudeTurn(options = {}) {
   });
   const publish = () => publishTerminal(directory, finalState, publishRetryMs);
   const publishCancelled = () => {
+    finalState.endedAt = null;
     finalize(finalState, { cancelled: true, exitCode: null });
     return publish();
   };
   const publishReceipt = async () => {
-    finalize(finalState, { completedByProtocol: true, exitCode: finalState.exitCode });
+    finalState.endedAt = null;
+    finalize(finalState, { completedByProtocol: true, exitCode: finalState.exitCode, finalReceipt: true });
     return publish();
   };
   const canLaunch = async () => {
@@ -224,7 +226,7 @@ export async function runClaudeTurn(options = {}) {
     }
     attemptNumber++;
     receiptState = state;
-    const { outcome, terminal, cleaned, transient, launchBlocked, launchHome } =
+    const { outcome, terminal, cleaned, transient, launchBlocked, launchHome, published } =
       await runClaudeAttempt(options, turn, state, home, receipt, canLaunch, retryHome);
     if (launchBlocked) {
       if (lastTurn) await writeJsonFile(directory, CLAUDE_TURN_FILES.turn, lastTurn, { retryMs: publishRetryMs });
@@ -242,7 +244,7 @@ export async function runClaudeTurn(options = {}) {
     const unavailable = quota || authFailed || (notSent && isHomeReadinessError(terminal.error));
     const finalReceipt = terminal.state === 'failed' && receipt?.found();
     const safeToRetry = cleaned && !terminal.callbackToolSeen && !terminal.streamReadFailed && !finalReceipt;
-    if (await cancelRequested()) return publishCancelled();
+    if (!published && await cancelRequested()) return publishCancelled();
     if (finalReceipt) return publishReceipt();
     const next = pool && await updateClaudeHomesState(pool.statePath, saved => {
       if (!notSent && terminal.sessionStarted && terminal.cliSessionId) {
@@ -264,6 +266,7 @@ export async function runClaudeTurn(options = {}) {
         return replacement;
       }
     });
+    if (published) return outcome;
     if (unavailable) {
       if (!safeToRetry || !next || resumeOnly || terminal.toolMayHaveSideEffects) return publish();
       home = undefined;
@@ -286,7 +289,7 @@ export async function runClaudeTurn(options = {}) {
       sessionId = randomUUID();
     }
     const waiting = { ...finalState };
-    const waited = await retry.wait({ state: waiting, isCancelled: cancelRequested,
+    const waited = await retry.wait({ state: waiting, isCancelled: cancelRequested, shouldStop: () => receipt?.found(),
       heartbeatMs: options.heartbeatMs ?? WORKER_HEARTBEAT_MS, writeState: async () => {
         try { await writeState(waiting, 0); }
         catch (error) { if (!isClaudeStateFileBusy(error)) throw error; }
@@ -521,9 +524,19 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
     if (remaining() <= 0) {
       result = childExit.result;
       if (result) break;
+      const stopped = await cancelled();
+      const successfulResult = exitGrace.completed && !exitGrace.completed.resultIsError;
+      if (stopped || finalGrace.completed || successfulResult) {
+        const terminal = !stopped && successfulResult ? exitGrace.completed : state;
+        const attempt = await finish({ exitCode: null, cancelled: stopped, completedByProtocol: !stopped,
+          finalReceipt: !stopped && Boolean(finalGrace.completed) }, terminal, true);
+        const outcome = await finishWorkerExitGrace({ child, killCage, cageOptions, closeAll: drain.close,
+          publish: () => publishTerminal(directory, terminal, statePublishRetryMs) });
+        return { ...attempt, outcome, published: true };
+      }
       cleaned = await confirmTurnCage(killCage, cageOptions());
       result = childExit.result ?? { code: null };
-      if (!cleaned && !childExit.result) {
+      if (!cleaned) {
         addWarning(state, 'claude-cli-stop-unconfirmed', 'The Claude CLI process cage could not be reaped.');
         state.heartbeatAt = new Date().toISOString();
         await writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
@@ -578,12 +591,13 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   const completed = !stopped && !initError && Boolean(finalGrace.completed
     || (exitGrace.completed && !exitGrace.completed.resultIsError && !exitedQuota));
   const finalState = stopped || initError ? state : exitGrace.completed || state;
-  const kind = classifyCliFailure(stderrTail, ...(state.rawTail ?? []), initError,
+  const kind = finalState.terminalFailureKind ?? classifyCliFailure(stderrTail, ...(state.rawTail ?? []), initError,
     ...(state.resultIsError ? [state.resultText, ...(state.resultErrors ?? [])] : []));
-  const transient = !state.deterministicFailure && (kind === 'transient'
-    || (!kind && (transientControl || state.transientFailure === true)));
+  const transient = finalState.terminalFailureKind ? kind === 'transient'
+    : !state.deterministicFailure && (kind === 'transient' || (!kind && (transientControl || state.transientFailure === true)));
   return await finish({ exitCode: result.code ?? null,
-    cancelled: stopped, completedByProtocol: completed, stderrTail, stopError: initError }, finalState, cleaned, transient);
+    cancelled: stopped, completedByProtocol: completed, finalReceipt: completed && Boolean(finalGrace.completed),
+    stderrTail, stopError: initError }, finalState, cleaned, transient);
 }
 
 async function readJsonOptional(filename) {
@@ -595,7 +609,7 @@ function addWarning(state, code, error) {
   state.warnings = [...(state.warnings ?? []), { code, message: String(error?.message ?? error).slice(0, 400) }];
 }
 
-function finalize(state, { exitCode, cancelled, stderrTail = '', spawnFailure, stopError, completedByProtocol }) {
+function finalize(state, { exitCode, cancelled, stderrTail = '', spawnFailure, stopError, completedByProtocol, finalReceipt }) {
   const outcome = cancelled ? { state: 'cancelled' } : completedByProtocol ? { state: 'ended' } : spawnFailure
     ? { state: 'failed', error: { code: 'claude-cli-spawn-failed',
       message: spawnFailure.slice(0, 700) + ' The turn never reached the model.' } }
@@ -604,6 +618,7 @@ function finalize(state, { exitCode, cancelled, stderrTail = '', spawnFailure, s
     : stopError ? { state: 'failed', error: stopError }
       : claudeTurnOutcome({ state, exitCode, cancelled, stderrTail });
   const now = new Date().toISOString();
+  if (finalReceipt && outcome.state === 'ended') state.finalReceiptRequestId = state.requestId;
   if (state.usage && (!Number.isFinite(state.usage.durationSec) || state.usage.durationSec <= 0) && state.startedAt) {
     const elapsed = (Date.parse(now) - Date.parse(state.startedAt)) / 1000;
     if (Number.isFinite(elapsed) && elapsed >= 0) {

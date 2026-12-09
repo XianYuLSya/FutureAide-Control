@@ -635,7 +635,7 @@ function contentText(content) {
 const AUTH_ERROR = /\b(?:authentication_(?:failed|error)|failed to authenticate|unauthorized|invalid (?:auth(?:entication)? (?:token|credentials)|oauth token)|not (?:logged|signed) in|please run \/login|oauth token (?:has )?(?:expired|revoked))\b/i;
 
 function claudeFailureKind(state, ...diagnostics) {
-  return classifyCliFailure(...diagnostics)
+  return state.terminalFailureKind ?? classifyCliFailure(...diagnostics)
     ?? (state.deterministicFailure ? 'deterministic' : state.transientFailure ? 'transient' : undefined);
 }
 
@@ -647,6 +647,7 @@ function noteClaudeFailure(state, code, detail, ...diagnostics) {
   if (kind === 'transient') state.transientFailure = true;
   if (kind === 'deterministic') state.deterministicFailure = true;
   if (quotaTurnError(code, detail)) state.rateLimitRejected = true;
+  return kind;
 }
 
 function claudeFailureQuota(state, evidence, kind) {
@@ -661,7 +662,7 @@ export function claudePreSendError(state, stderr, controlError) {
   const kind = claudeFailureKind(state, evidence);
   const quota = claudeFailureQuota(state, evidence, kind);
   if (quota) return { ...quota, notSent: true };
-  if (state.failureAuth || kind === 'auth' || AUTH_ERROR.test(evidence)) {
+  if (state.failureAuth || kind === 'auth' || (!state.terminalFailureKind && AUTH_ERROR.test(evidence))) {
     return { code: 'claude-cli-auth-required', message: 'Claude rejected the subscription sign-in before receiving the task.', notSent: true };
   }
   return controlError;
@@ -811,9 +812,25 @@ function applyResultEvent(state, value) {
   if (isError) {
     const code = value.api_error ?? value.api_error_type ?? value.error?.code ?? value.error?.type ?? value.error_code ?? subtype;
     const detail = [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' ');
-    noteClaudeFailure(state, code, detail, value);
+    const explicit = value.error != null || value.api_error != null || value.api_error_type != null
+      || value.error_code != null || value.status != null || value.statusCode != null
+      || value.api_error_status != null || value.status_code != null || value.httpStatus != null
+      || value.http_status != null || value.errors?.length > 0 || classifyCliFailure(detail) !== undefined;
+    if (explicit) {
+      delete state.failureQuota;
+      delete state.failureAuth;
+      delete state.transientFailure;
+      delete state.deterministicFailure;
+      state.rateLimitRejected = false;
+    }
+    const kind = noteClaudeFailure(state, code, detail, value, ...(Array.isArray(value.errors) ? value.errors : []));
+    if (explicit || kind) {
+      state.terminalFailureKind = kind ?? (state.failureAuth ? 'auth'
+        : state.failureQuota || state.rateLimitRejected ? 'quota' : 'deterministic');
+    }
   } else {
     // Claude can recover from a rejected request inside the same process.
+    delete state.terminalFailureKind;
     delete state.failureQuota;
     delete state.failureAuth;
     delete state.transientFailure;
@@ -872,7 +889,7 @@ export function applyClaudeLine(state, line) {
   if (value.type === 'system') { applySystemEvent(state, value); return { kind: 'system' }; }
   if (value.type === 'rate_limit_event') {
     state.rateLimitRejected = value.rate_limit_info?.status === 'rejected';
-    if (state.rateLimitRejected) noteClaudeFailure(state, undefined, '', value.rate_limit_info);
+    if (state.rateLimitRejected && !state.terminalFailureKind) noteClaudeFailure(state, undefined, '', value.rate_limit_info);
     return { kind: 'other' };
   }
   const businessSession = state.cliSessionId ?? state.sessionId;
@@ -888,7 +905,7 @@ export function applyClaudeLine(state, line) {
       }
     }
     const error = value.error ?? value.message?.error;
-    if (error) {
+    if (error && !state.terminalFailureKind) {
       clearInFlightWaits(state);
       const code = error?.code ?? error?.type ?? error;
       const detail = [error?.message, contentText(value.message?.content)].filter(Boolean).join(' ');
@@ -994,7 +1011,7 @@ export function claudeTurnOutcome({ state, exitCode = null, cancelled = false, s
     const kind = claudeFailureKind(state, evidence);
     const quota = claudeFailureQuota(state, evidence, kind);
     if (quota) return { state: 'failed', error: quota };
-    if (state.failureAuth || kind === 'auth' || AUTH_ERROR.test(evidence)) {
+    if (state.failureAuth || kind === 'auth' || (!state.terminalFailureKind && AUTH_ERROR.test(evidence))) {
       return { state: 'failed', error: { code: 'claude-cli-auth-required',
         message: 'Claude rejected the subscription sign-in' + (reported ? ': ' + reported.slice(0, 600) : '.') } };
     }
@@ -1423,7 +1440,9 @@ export async function readClaudeTurn(directory, { isAlive = processAlive } = {})
     && typeof state.inputUuid === 'string' && state.inputUuid === turn.inputUuid;
   const businessSession = state.cliSessionId ?? state.sessionId;
   const legacySessionChanged = state.version === 1 && businessSession !== state.sessionId;
-  const businessAccepted = (!legacySessionChanged && state.businessAccepted === true) || (matchingInput && (
+  const receiptConfirmed = typeof turn?.requestId === 'string' && turn.requestId !== ''
+    && state.requestId === turn.requestId && state.finalReceiptRequestId === turn.requestId;
+  const businessAccepted = receiptConfirmed || (!legacySessionChanged && state.businessAccepted === true) || (matchingInput && (
     (!legacySessionChanged && state.businessResultSeen === true)
     || (state.version === 1 && (legacySessionChanged || state.businessResultSeen === undefined)
       && await legacyBusinessResult(directory, businessSession))));

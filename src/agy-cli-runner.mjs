@@ -627,8 +627,15 @@ function noteAgyTool(state, ...names) {
   }
 }
 
-function noteAgyFailure(state, code, message, ...diagnostics) {
-  const kind = classifyCliFailure({ code, message }, ...diagnostics);
+function noteAgyFailure(state, { code, message, terminal = false, ...diagnostics }) {
+  const kind = classifyCliFailure({ code, message, ...diagnostics });
+  if (terminal) {
+    state.accountError = agyAccountError(code, message, kind);
+    state.terminalFailureKind = kind ?? 'deterministic';
+    state.transientFailure = kind === 'transient';
+    state.deterministicFailure = state.terminalFailureKind === 'deterministic';
+    return;
+  }
   state.accountError ??= agyAccountError(code, message, kind);
   if (kind === 'transient') state.transientFailure = true;
   if (kind === 'deterministic') state.deterministicFailure = true;
@@ -838,8 +845,12 @@ export function applyAgyLine(state, line) {
     const status = typeof res.status === 'string' ? res.status.trim().toUpperCase() : '';
     const error = typeof res.error === 'string' ? res.error : res.error?.message;
     const code = res.error?.code ?? res.error?.status ?? res.error?.statusCode ?? res.error_code;
-    const isError = res.is_error === true || code != null || (typeof error === 'string' && Boolean(error.trim()))
-      || (status !== '' && !['SUCCESS', 'OK', 'COMPLETED', 'DONE'].includes(status));
+    const response = res.response && typeof res.response === 'object' ? res.response : undefined;
+    const diagnostic = { code, status: res.status, statusCode: res.statusCode, status_code: res.status_code,
+      httpStatus: res.httpStatus, http_status: res.http_status, error: res.error, response };
+    const isError = res.is_error === true || (res.error != null && res.error !== '') || code != null
+      || (status !== '' && !['SUCCESS', 'OK', 'COMPLETED', 'DONE'].includes(status))
+      || classifyCliFailure(diagnostic) !== undefined;
     if (!isError && (!status || typeof res.response !== 'string')) return { kind: 'other' };
     if (state.resultSeen) return { kind: 'result' };
 
@@ -871,11 +882,11 @@ export function applyAgyLine(state, line) {
 
     if (isError) {
       state.turnFailed = true;
-      const errMsg = (typeof error === 'string' && error.trim() ? error : responseText)
+      const errMsg = (typeof error === 'string' && error.trim() ? error : '')
         || (status ? `Antigravity CLI finished with status ${status}.` : 'Antigravity CLI reported turn failure.');
       state.failureMessage = redactProxyCredentials(errMsg).slice(0, 1200);
-      noteAgyFailure(state, code ?? status, errMsg, res);
-      state.callbackError ??= agyCallbackHandshakeError(errMsg);
+      noteAgyFailure(state, { ...diagnostic, code: code ?? status, message: errMsg, terminal: true });
+      state.callbackError = agyCallbackHandshakeError(errMsg);
       state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     } else {
       state.turnCompleted = true;
@@ -899,10 +910,15 @@ export function applyAgyLine(state, line) {
         ? value.error.message
         : (typeof value.message === 'string' ? value.message : 'Antigravity CLI error.'));
     state.turnFailed = true;
-    state.failureMessage = redactProxyCredentials(errMsg).slice(0, 1200);
-    noteAgyFailure(state, value.error?.code ?? value.error?.status ?? value.error?.statusCode
-      ?? value.error_code ?? value.code ?? value.status, errMsg, value);
-    state.callbackError ??= agyCallbackHandshakeError(errMsg);
+    if (!state.terminalFailureKind) {
+      state.failureMessage = redactProxyCredentials(errMsg).slice(0, 1200);
+      noteAgyFailure(state, { code: value.error?.code ?? value.error?.status ?? value.error?.statusCode
+        ?? value.error_code ?? value.code ?? value.status, message: errMsg, error: value.error,
+      status: value.status, statusCode: value.statusCode, status_code: value.status_code,
+      httpStatus: value.httpStatus, http_status: value.http_status,
+      response: value.response && typeof value.response === 'object' ? value.response : undefined });
+      state.callbackError ??= agyCallbackHandshakeError(errMsg);
+    }
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     return { kind: 'error' };
   }
@@ -925,7 +941,8 @@ function tailText(state, stderrTail) {
 export function agyTurnOutcome({ state, exitCode = null, cancelled = false, stderrTail = '' } = {}) {
   if (cancelled) return { state: 'cancelled' };
   const tail = tailText(state, stderrTail);
-  const accountError = state.accountError ?? state.failureQuota ?? agyAccountError(undefined, [stderrTail, ...(state.rawTail ?? [])].join('\n'));
+  const accountError = state.accountError ?? (state.terminalFailureKind ? undefined
+    : state.failureQuota ?? agyAccountError(undefined, [stderrTail, ...(state.rawTail ?? [])].join('\n')));
   if (accountError) return { state: 'failed', error: accountError };
   if (state.callbackError) return { state: 'failed', error: state.callbackError };
   if (state.turnFailed) {
@@ -1108,7 +1125,7 @@ async function startAgyTurnWithSlot({
     ? claimedTurn.workerPid
     : (Number.isSafeInteger(worker?.pid) ? worker.pid : null);
   turn.workerPid = workerPid;
-  await writeJsonFile(directory, AGY_TURN_FILES.turn, { ...(claimedTurn ?? {}), ...turn, workerPid }).catch(() => undefined);
+  await writeJsonFile(directory, AGY_TURN_FILES.turn, { ...turn, ...(claimedTurn ?? {}), workerPid }).catch(() => undefined);
 
   return { accepted: true, duplicate: false, workerPid };
 }

@@ -2581,12 +2581,27 @@ export function applyCodexLine(state, line) {
       : (typeof value.error?.message === 'string' ? value.error.message : (typeof value.message === 'string' ? value.message : 'Codex turn failed.'));
     if (type === 'turn.failed') state.turnFailed = true;
     const nativeError = value.error && typeof value.error === 'object' ? value.error : value;
+    if (type === 'error' && state.terminalFailureKind) return { kind: 'error' };
     if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, nativeError, message);
-    const quotaCode = nativeError.type === 'usage_limit_reached' ? nativeError.type : value.error?.code ?? value.code;
+    const quotaCode = value.error?.code ?? value.code ?? (nativeError === value ? undefined : nativeError.type);
+    const kind = classifyCliFailure(nativeError, value, message);
+    const hasTerminalDiagnostic = value.error != null || value.code != null || value.message || value.status != null
+      || value.statusCode != null || value.status_code != null || value.httpStatus != null || value.http_status != null;
+    const terminalKind = kind ?? (quotaTurnError(quotaCode, message) ? 'quota'
+      : [quotaCode, nativeError.type, message].some(detail => CODEX_AUTH_FAILURE.test(detail)) ? 'auth'
+        : hasTerminalDiagnostic ? 'deterministic' : undefined);
+    if (type === 'turn.failed' && terminalKind) {
+      state.terminalFailureKind = terminalKind;
+      state.transientFailure = terminalKind === 'transient';
+      state.deterministicFailure = terminalKind === 'deterministic';
+      delete state.failureAuth;
+      delete state.failureQuota;
+      delete state.failureRateLimit;
+    }
     state.failureQuota ??= quotaTurnError(quotaCode, message, { explicitOnly: true });
     if (!state.failureQuota && quotaTurnError(quotaCode, message)) state.failureRateLimit = true;
     if ([quotaCode, nativeError.type, message].some(detail => CODEX_AUTH_FAILURE.test(detail))) state.failureAuth = true;
-    noteCodexFailureKind(state, classifyCliFailure(nativeError, value, message));
+    noteCodexFailureKind(state, type === 'turn.failed' ? terminalKind : kind);
     state.failureMessage = codexStateDiagnostic(message, state).slice(0, 1200);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     return { kind: 'error' };
@@ -2615,17 +2630,20 @@ export function codexTurnOutcome({ state, exitCode = null, cancelled = false, st
   if (cancelled) return { state: 'cancelled' };
   const pending = rawDiagnosticContexts.get(state);
   if (pending?.json) flushRawJson(state, pending);
-  const kind = classifyCliFailure(stderrTail);
+  const terminalKind = state.terminalFailureKind;
+  // A generic server failure can still have explicit quota evidence on stderr.
+  const useFallback = !terminalKind || terminalKind === 'transient';
+  const kind = useFallback ? classifyCliFailure(stderrTail) : terminalKind;
   const transient = !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure));
   if (state.turnFailed || (!state.turnCompleted && (exitCode !== 0 || transient))) {
-    if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, undefined, stderrTail);
-    state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail, { explicitOnly: true })
-      ?? (kind === 'quota' ? quotaTurnError('insufficient_quota') : undefined);
+    if (useFallback && state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, undefined, stderrTail);
+    if (useFallback) state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail, { explicitOnly: true });
+    if (kind === 'quota') state.failureQuota ??= quotaTurnError('insufficient_quota');
   }
-  const authFailed = state.failureAuth || kind === 'auth' || CODEX_AUTH_FAILURE.test(stderrTail);
+  const authFailed = kind === 'auth' || (useFallback && (state.failureAuth || CODEX_AUTH_FAILURE.test(stderrTail)));
   const quota = state.failureQuota ?? (!transient && !state.deterministicFailure && !kind && !authFailed
     && (state.failureRateLimit || CODEX_RATE_LIMIT_PATTERN.test(stderrTail)) ? quotaTurnError('rate_limit') : undefined);
-  if (quota && (state.turnFailed || !state.turnCompleted)) {
+  if (quota && (useFallback || terminalKind === 'quota') && (state.turnFailed || !state.turnCompleted)) {
     return { state: 'failed', error: quota };
   }
   if (authFailed && (state.turnFailed || !state.turnCompleted)) state.failureAuth = true;
@@ -2703,7 +2721,6 @@ async function prepareCodexSnapshot(directory, snapshot) {
     });
     const outcome = codexTurnOutcome({ state: snapshot, exitCode: snapshot.exitCode, stderrTail: stderr });
     if (generic) snapshot.error = outcome.error;
-    if (CODEX_AUTH_FAILURE.test(stderr)) snapshot.failureAuth = true;
   }
 }
 
@@ -2800,7 +2817,8 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       const quota = terminal && snapshot.error?.code === 'insufficient_quota';
       const succeeded = terminal && snapshot.state === 'ended';
       const authFailed = terminal && snapshot.state === 'failed' && (snapshot.failureAuth
-        || snapshot.error?.code === 'codex-cli-auth-required' || CODEX_AUTH_FAILURE.test(snapshot.error?.message));
+        || snapshot.error?.code === 'codex-cli-auth-required'
+        || (!snapshot.terminalFailureKind && CODEX_AUTH_FAILURE.test(snapshot.error?.message)));
       const proxyNotSent = terminal && snapshot.state === 'failed' && ['proxy-unavailable', 'proxy-required', 'invalid-proxy-config'].includes(snapshot.error?.code)
         && notSent && !snapshot.sessionStarted;
       const canRetry = (quota || authFailed || proxyNotSent) && !snapshot.toolMayHaveSideEffects
@@ -2846,6 +2864,7 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
 
     await codexAttemptState.run({ directory, diagnostics, beforePublish }, () => runCodexTurn({
       directory, home,
+      onLaunch: () => { anyLaunched = true; },
       killCage: async options => {
         const result = await killProcessCage(options);
         cageStopped = result.ok === true;
@@ -3059,7 +3078,7 @@ async function startCodexTurnWithSlot({
     ? claimedTurn.workerPid
     : (Number.isSafeInteger(worker?.pid) ? worker.pid : null);
   turn.workerPid = workerPid;
-  if (!pool) await writeJsonFile(directory, CODEX_TURN_FILES.turn, { ...(claimedTurn ?? {}), ...turn, workerPid }).catch(() => undefined);
+  if (!pool) await writeJsonFile(directory, CODEX_TURN_FILES.turn, { ...turn, ...(claimedTurn ?? {}), workerPid }).catch(() => undefined);
 
   return { accepted: true, duplicate: false, workerPid };
 }

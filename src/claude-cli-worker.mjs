@@ -160,7 +160,9 @@ export async function runClaudeTurn(options = {}) {
     anySent ||= !notSent && terminal.state !== 'cancelled';
     if (anySent && notSent) terminal.error = { ...terminal.error, notSent: false };
     const quota = terminal.error?.code === 'insufficient_quota';
-    const unavailable = quota || (notSent && isHomeReadinessError(terminal.error));
+    const authFailed = terminal.state === 'failed'
+      && ['claude-cli-auth-required', 'claude-cli-auth-unsupported'].includes(terminal.error?.code);
+    const unavailable = quota || authFailed || (notSent && isHomeReadinessError(terminal.error));
     const canRetry = unavailable && cleaned && !terminal.toolMayHaveSideEffects && !await cancelRequested();
     const next = await updateClaudeHomesState(pool.statePath, saved => {
       if (!notSent && terminal.sessionStarted && terminal.cliSessionId) {

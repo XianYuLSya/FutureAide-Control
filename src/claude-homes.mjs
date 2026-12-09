@@ -43,6 +43,22 @@ export function claudeHomesStatePath({ config, env = process.env, defaultHome, s
   return path.join(root, 'claude-homes-state.json');
 }
 
+async function hasStoredClaudeSignIn(home) {
+  try {
+    const file = path.join(home, '.credentials.json');
+    if (!(await lstat(file)).isFile()) return false;
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'claudeAiOauth')) return true;
+    const oauth = parsed.claudeAiOauth;
+    return Boolean(oauth && typeof oauth === 'object'
+      && [oauth.accessToken, oauth.refreshToken].some(token => typeof token === 'string' && token.trim().length > 0));
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) return false;
+    if (error instanceof SyntaxError) return true;
+    throw error;
+  }
+}
+
 export async function claudeHomePool({ config = {}, env = process.env, directory = process.cwd(), statePath, platform = process.platform }) {
   if (resolveClaudeFallbackHomes(config, env, directory) === undefined) return undefined;
   const defaultHome = await canonical(resolveClaudeHome({ config, env }));
@@ -54,11 +70,7 @@ export async function claudeHomePool({ config = {}, env = process.env, directory
       homes.push(home);
       continue;
     }
-    try {
-      if ((await lstat(path.join(home.claudeConfigDir, '.credentials.json'))).isFile()) homes.push(home);
-    } catch (error) {
-      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-    }
+    if (await hasStoredClaudeSignIn(home.claudeConfigDir)) homes.push(home);
   }
   if (!homes.length) throw Object.assign(new Error('No enabled Claude Home has a subscription sign-in. Run fac auth login claude-cli --claude-home PATH|LABEL.'), {
     code: entries.length ? 'claude-cli-auth-required' : 'claude-cli-no-enabled-home', authReady: false, terminal: true, notSent: true,

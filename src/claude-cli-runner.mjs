@@ -631,7 +631,7 @@ function contentText(content) {
   }).filter(Boolean).join('\n');
 }
 
-const AUTH_ERROR = /\b(?:authentication_(?:failed|error)|unauthorized|invalid (?:auth(?:entication)? (?:token|credentials)|oauth token)|not (?:logged|signed) in|please run \/login|oauth token (?:has )?expired)\b/i;
+const AUTH_ERROR = /\b(?:authentication_(?:failed|error)|failed to authenticate|unauthorized|invalid (?:auth(?:entication)? (?:token|credentials)|oauth token)|not (?:logged|signed) in|please run \/login|oauth token (?:has )?(?:expired|revoked))\b/i;
 
 export function claudePreSendError(state, stderr, controlError) {
   const evidence = [stderr, controlError?.message, ...(state.rawTail ?? []),
@@ -786,11 +786,16 @@ function applyResultEvent(state, value) {
   state.resultSubtype = subtype;
   state.resultIsError = isError;
   if (isError) {
-    state.failureQuota ??= quotaTurnError(value.error?.code ?? value.error?.type ?? value.error_code ?? subtype,
-      [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' '));
+    const code = value.api_error ?? value.api_error_type ?? value.error?.code ?? value.error?.type ?? value.error_code ?? subtype;
+    const detail = [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' ');
+    state.failureQuota ??= quotaTurnError(code, detail);
+    if (value.api_error_status === 401 || AUTH_ERROR.test(String(code ?? '')) || AUTH_ERROR.test(detail)) {
+      state.failureAuth = true;
+    }
   } else {
     // Claude can recover from a rejected request inside the same process.
     delete state.failureQuota;
+    delete state.failureAuth;
     state.rateLimitRejected = false;
   }
   state.lastStep = state.resultIsError
@@ -960,10 +965,13 @@ export function claudeTurnOutcome({ state, exitCode = null, cancelled = false, s
     ? [state.resultText, ...(state.resultErrors ?? [])].filter(Boolean).join(' ')
     : '';
   if (exitCode !== 0 || state.resultIsError || !state.resultSeen) {
-    const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, [
-      stderrTail, ...(state.rawTail ?? []), reported,
-    ].filter(Boolean).join(' '));
+    const evidence = [stderrTail, ...(state.rawTail ?? []), reported].filter(Boolean).join(' ');
+    const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence);
     if (quota) return { state: 'failed', error: quota };
+    if (state.failureAuth || AUTH_ERROR.test(evidence)) {
+      return { state: 'failed', error: { code: 'claude-cli-auth-required',
+        message: 'Claude rejected the subscription sign-in' + (reported ? ': ' + reported.slice(0, 600) : '.') } };
+    }
   }
   const permission = permissionFailure(state, stderrTail, exitCode);
   if (permission) return { state: 'failed', error: permission };

@@ -411,3 +411,30 @@ test('an authorized compact switch consumes its grant once across the quota retr
   try { assert.equal(reopened.get(record.agentId).task.compactSwitchGrantedRun, 'next'); }
   finally { reopened.close(); }
 });
+
+test('a revoked OAuth token reported after turn launch fails over to the next subscribed Home', async t => {
+  const pool = await setup(t, {
+    assistantError: 'authentication_failed',
+    error: 'Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.',
+  }, {});
+  const native = await pool.run('revoked-auth');
+  assert.equal(native.state, 'ended', JSON.stringify(native.error));
+  assert.deepEqual((await pool.inputs()).map(item => item.home), pool.homes);
+});
+
+test('an emptied credentials shell file is skipped by claudeHomePool and 5-hour limit phrasing normalizes to insufficient_quota', async t => {
+  const pool = await setup(t, {}, {});
+  await writeJson(path.join(pool.homes[0], '.credentials.json'), {
+    claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: null },
+  });
+  const native = await pool.run('empty-shell');
+  assert.equal(native.state, 'ended', JSON.stringify(native.error));
+  assert.deepEqual((await pool.inputs()).map(item => item.home), [pool.homes[1]]);
+
+  const state = createClaudeTurnState({ sessionId: randomUUID() });
+  applyClaudeLine(state, JSON.stringify({
+    type: 'result', subtype: 'success', is_error: true,
+    result: "You've hit your 5-hour limit · resets 4:30pm (America/New_York)",
+  }));
+  assert.equal(claudeTurnOutcome({ state, exitCode: 1 }).error?.code, 'insufficient_quota');
+});

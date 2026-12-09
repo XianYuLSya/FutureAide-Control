@@ -32,7 +32,7 @@ import {
   ANONYMOUS_WAIT_ID, addInFlightWait, clearInFlightWaits, isWaitInvocation, removeInFlightWait,
 } from './wait-invocation.mjs';
 
-const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|rate_limit_error|hit your limit|out of extra usage|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|(?:hit|reached) your usage limit|(?:usage|5-hour|weekly) limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
+const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|rate_limit_error|hit your limit|out of extra usage|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|(?:hit|reached) your (?:[\w-]+ )?limit|(?:usage|5-hour|weekly) limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
 const CODEX_AUTH_FAILURE = /\b(?:not\s+logged\s+in|needs?\s+a\s+login|codex-cli-auth-required|authentication\s+required|401\s+unauthorized)\b/i;
 const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 

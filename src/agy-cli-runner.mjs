@@ -15,7 +15,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildCliProxyEnv, publicRouteSummary, redactProxyCredentials } from './cli-proxy.mjs';
-import { classifyCliFailure, cliCallbackTool } from './cli-transient-retry.mjs';
+import { classifyCliFailure, cliCallbackTool, hasSpecificCliFailure } from './cli-transient-retry.mjs';
 import { cliLaunchConfig, prepareCliTurnRoute, resolveCliLaunchRoute, resolveCliTransientConfig } from './config.mjs';
 import { previousTurnActivity, quotaTurnError, statusProbeRouteGuard } from './codex-cli-runner.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
@@ -628,16 +628,25 @@ function noteAgyTool(state, ...names) {
 }
 
 function noteAgyFailure(state, { code, message, terminal = false, ...diagnostics }) {
-  const kind = classifyCliFailure({ code, message, ...diagnostics });
+  const evidence = { code, message, ...diagnostics };
+  const kind = classifyCliFailure(evidence);
+  const accountError = agyAccountError(code, message, kind);
   if (terminal) {
-    state.accountError = agyAccountError(code, message, kind);
-    state.terminalFailureKind = kind ?? 'deterministic';
-    state.transientFailure = kind === 'transient';
-    state.deterministicFailure = state.terminalFailureKind === 'deterministic';
+    const terminalKind = kind ?? (accountError && (accountError.code === 'insufficient_quota' ? 'quota' : 'auth'));
+    if (terminalKind) {
+      state.terminalFailureKind = terminalKind;
+      state.accountError = accountError;
+      delete state.callbackError;
+      state.transientFailure = terminalKind === 'transient';
+      state.deterministicFailure = terminalKind === 'deterministic';
+    } else if (hasSpecificCliFailure(evidence)) {
+      state.transientRetrySuppressed = true;
+      state.transientFailure = false;
+    }
     return;
   }
-  state.accountError ??= agyAccountError(code, message, kind);
-  if (kind === 'transient') state.transientFailure = true;
+  state.accountError ??= accountError;
+  if (kind === 'transient' && !state.transientRetrySuppressed) state.transientFailure = true;
   if (kind === 'deterministic') state.deterministicFailure = true;
 }
 
@@ -846,7 +855,7 @@ export function applyAgyLine(state, line) {
     const error = typeof res.error === 'string' ? res.error : res.error?.message;
     const code = res.error?.code ?? res.error?.status ?? res.error?.statusCode ?? res.error_code;
     const response = res.response && typeof res.response === 'object' ? res.response : undefined;
-    const diagnostic = { code, status: res.status, statusCode: res.statusCode, status_code: res.status_code,
+    const diagnostic = { code: code ?? res.code, status: res.status, statusCode: res.statusCode, status_code: res.status_code,
       httpStatus: res.httpStatus, http_status: res.http_status, error: res.error, response };
     const isError = res.is_error === true || (res.error != null && res.error !== '') || code != null
       || (status !== '' && !['SUCCESS', 'OK', 'COMPLETED', 'DONE'].includes(status))
@@ -885,8 +894,8 @@ export function applyAgyLine(state, line) {
       const errMsg = (typeof error === 'string' && error.trim() ? error : '')
         || (status ? `Antigravity CLI finished with status ${status}.` : 'Antigravity CLI reported turn failure.');
       state.failureMessage = redactProxyCredentials(errMsg).slice(0, 1200);
-      noteAgyFailure(state, { ...diagnostic, code: code ?? status, message: errMsg, terminal: true });
-      state.callbackError = agyCallbackHandshakeError(errMsg);
+      noteAgyFailure(state, { ...diagnostic, code: diagnostic.code ?? status, message: error, terminal: true });
+      state.callbackError ??= agyCallbackHandshakeError(errMsg);
       state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     } else {
       state.turnCompleted = true;

@@ -25,7 +25,7 @@ import {
 import { cliLaunchConfig, cliTurnConfig, loadConfig, prepareCliTurnRoute, recheckCliProbeRoute, resolveCliLaunchRoute, resolveCliTransientConfig, resolveCodexFallbackHomes,
   resolveCodexHomeCooldownMs, usesExplicitCodexHomes } from './config.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
-import { carryCliAttemptHistory, classifyCliFailure, cliCallbackTool, clearCliAttemptLogs } from './cli-transient-retry.mjs';
+import { carryCliAttemptHistory, classifyCliFailure, cliCallbackTool, clearCliAttemptLogs, hasSpecificCliFailure } from './cli-transient-retry.mjs';
 import { attachCurrentProcessToJobCage, headlessWorkerEnvironment, killProcessCage, killVerifiedProcessTree, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { modelTurnError } from './control-errors.mjs';
@@ -2329,7 +2329,7 @@ function appendRawDiagnostic(state, value, raw) {
   const reset = recordCodexWeeklyReset(state, undefined, value);
   if (reset || CODEX_QUOTA_PATTERN.test(safe)) state.rawQuota ??= quotaTurnError(undefined, reset ? value : safe);
   if (CODEX_RATE_LIMIT_PATTERN.test(safe)) state.failureRateLimit = true;
-  noteCodexFailureKind(state, classifyCliFailure(value));
+  if (!state.terminalFailureKind) noteCodexFailureKind(state, classifyCliFailure(value));
   state.rawTail = [...(state.rawTail ?? []), previewRawDiagnostic(safe)].slice(-20);
 }
 
@@ -2404,7 +2404,7 @@ function noteCodexFailureKind(state, kind) {
   if (kind === 'quota') state.failureQuota ??= quotaTurnError('insufficient_quota');
   if (kind === 'auth') state.failureAuth = true;
   if (kind === 'deterministic') state.deterministicFailure = true;
-  if (kind === 'transient') state.transientFailure = true;
+  if (kind === 'transient' && !state.transientRetrySuppressed) state.transientFailure = true;
 }
 
 export function applyCodexLine(state, line) {
@@ -2585,22 +2585,26 @@ export function applyCodexLine(state, line) {
     if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, nativeError, message);
     const quotaCode = value.error?.code ?? value.code ?? (nativeError === value ? undefined : nativeError.type);
     const kind = classifyCliFailure(nativeError, value, message);
-    const hasTerminalDiagnostic = value.error != null || value.code != null || value.message || value.status != null
-      || value.statusCode != null || value.status_code != null || value.httpStatus != null || value.http_status != null;
+    const authFailed = [quotaCode, nativeError.type, message].some(detail => CODEX_AUTH_FAILURE.test(detail));
     const terminalKind = kind ?? (quotaTurnError(quotaCode, message) ? 'quota'
-      : [quotaCode, nativeError.type, message].some(detail => CODEX_AUTH_FAILURE.test(detail)) ? 'auth'
-        : hasTerminalDiagnostic ? 'deterministic' : undefined);
-    if (type === 'turn.failed' && terminalKind) {
-      state.terminalFailureKind = terminalKind;
-      state.transientFailure = terminalKind === 'transient';
-      state.deterministicFailure = terminalKind === 'deterministic';
-      delete state.failureAuth;
-      delete state.failureQuota;
-      delete state.failureRateLimit;
+      : authFailed ? 'auth' : undefined);
+    if (type === 'turn.failed') {
+      if (terminalKind) {
+        state.terminalFailureKind = terminalKind;
+        delete state.transientRetrySuppressed;
+        state.transientFailure = terminalKind === 'transient';
+        state.deterministicFailure = terminalKind === 'deterministic';
+        delete state.failureAuth;
+        delete state.failureQuota;
+        delete state.failureRateLimit;
+      } else if (hasSpecificCliFailure({ ...value, type: undefined })) {
+        state.transientRetrySuppressed = true;
+        state.transientFailure = false;
+      }
     }
     state.failureQuota ??= quotaTurnError(quotaCode, message, { explicitOnly: true });
     if (!state.failureQuota && quotaTurnError(quotaCode, message)) state.failureRateLimit = true;
-    if ([quotaCode, nativeError.type, message].some(detail => CODEX_AUTH_FAILURE.test(detail))) state.failureAuth = true;
+    if (authFailed) state.failureAuth = true;
     noteCodexFailureKind(state, type === 'turn.failed' ? terminalKind : kind);
     state.failureMessage = codexStateDiagnostic(message, state).slice(0, 1200);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
@@ -2634,14 +2638,16 @@ export function codexTurnOutcome({ state, exitCode = null, cancelled = false, st
   // A generic server failure can still have explicit quota evidence on stderr.
   const useFallback = !terminalKind || terminalKind === 'transient';
   const kind = useFallback ? classifyCliFailure(stderrTail) : terminalKind;
-  const transient = !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure));
+  const transient = !state.transientRetrySuppressed && !state.deterministicFailure
+    && (kind === 'transient' || (!kind && state.transientFailure));
   if (state.turnFailed || (!state.turnCompleted && (exitCode !== 0 || transient))) {
     if (useFallback && state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, undefined, stderrTail);
     if (useFallback) state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail, { explicitOnly: true });
     if (kind === 'quota') state.failureQuota ??= quotaTurnError('insufficient_quota');
   }
   const authFailed = kind === 'auth' || (useFallback && (state.failureAuth || CODEX_AUTH_FAILURE.test(stderrTail)));
-  const quota = state.failureQuota ?? (!transient && !state.deterministicFailure && !kind && !authFailed
+  const quota = state.failureQuota ?? (!authFailed && ((!terminalKind && state.turnFailed)
+    || (!transient && !state.deterministicFailure && !kind))
     && (state.failureRateLimit || CODEX_RATE_LIMIT_PATTERN.test(stderrTail)) ? quotaTurnError('rate_limit') : undefined);
   if (quota && (useFallback || terminalKind === 'quota') && (state.turnFailed || !state.turnCompleted)) {
     return { state: 'failed', error: quota };

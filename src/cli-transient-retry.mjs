@@ -51,6 +51,25 @@ export function isTransientCliFailure(...diagnostics) {
   return classifyCliFailure(...diagnostics) === 'transient';
 }
 
+const genericFailure = /^(?:(?:antigravity|claude|codex)(?:[ _.-]cli)?[ _.-]+)?(?:(?:turn|execution|request|task)[ _.-]+)?(?:failed|failure|error)[.!]?$/i;
+
+export function hasSpecificCliFailure(...diagnostics) {
+  const specific = value => {
+    if (typeof value === 'string') {
+      const detail = value.trim();
+      return Boolean(detail && !genericFailure.test(detail)
+        && !/^(?:error_during_execution|success|ok|completed|done)$/i.test(detail));
+    }
+    if (typeof value === 'number') return true;
+    if (!value || typeof value !== 'object') return false;
+    return ['code', 'error_code', 'message', 'type', 'error', 'cause', 'api_error', 'api_error_type',
+      'status', 'statusCode', 'status_code', 'httpStatus', 'http_status', 'api_error_status']
+      .some(field => specific(value[field]))
+      || (typeof value.response === 'object' && specific(value.response));
+  };
+  return diagnostics.some(specific);
+}
+
 export async function clearCliAttemptLogs(directory, files) {
   await writeFile(path.join(directory, files.stdout), '');
   await writeFile(path.join(directory, files.stderr), '');

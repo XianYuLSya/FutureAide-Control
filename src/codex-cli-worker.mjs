@@ -230,7 +230,7 @@ async function runCodexAttempt({
     const stderr = options.stderrTail;
     finalize(snapshot, options);
     const kind = classifyCliFailure(stderr);
-    const transient = !options.preflightError && !options.spawnFailure && !snapshot.failureAuth
+    const transient = !options.preflightError && !options.spawnFailure && !snapshot.failureAuth && !snapshot.transientRetrySuppressed
       && (snapshot.terminalFailureKind ? snapshot.terminalFailureKind === 'transient' && (!kind || kind === 'transient')
         : !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure)))
       && ['codex-cli-turn-failed', 'codex-cli-exit-nonzero', 'codex-cli-no-events'].includes(snapshot.error?.code);

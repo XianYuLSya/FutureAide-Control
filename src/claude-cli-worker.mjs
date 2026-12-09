@@ -593,8 +593,8 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   const finalState = stopped || initError ? state : exitGrace.completed || state;
   const kind = finalState.terminalFailureKind ?? classifyCliFailure(stderrTail, ...(state.rawTail ?? []), initError,
     ...(state.resultIsError ? [state.resultText, ...(state.resultErrors ?? [])] : []));
-  const transient = finalState.terminalFailureKind ? kind === 'transient'
-    : !state.deterministicFailure && (kind === 'transient' || (!kind && (transientControl || state.transientFailure === true)));
+  const transient = !finalState.transientRetrySuppressed && (finalState.terminalFailureKind ? kind === 'transient'
+    : !state.deterministicFailure && (kind === 'transient' || (!kind && (transientControl || state.transientFailure === true))));
   return await finish({ exitCode: result.code ?? null,
     cancelled: stopped, completedByProtocol: completed, finalReceipt: completed && Boolean(finalGrace.completed),
     stderrTail, stopError: initError }, finalState, cleaned, transient);

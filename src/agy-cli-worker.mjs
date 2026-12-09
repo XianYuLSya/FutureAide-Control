@@ -211,7 +211,8 @@ async function runAgyAttempt({
     snapshot.streamReadFailed ||= state.streamReadFailed;
     const kind = snapshot.terminalFailureKind ?? classifyCliFailure(options.stderrTail, ...(state.rawTail ?? []));
     finalize(snapshot, options);
-    const transient = kind === 'transient' || (!kind && !state.deterministicFailure && state.transientFailure);
+    const transient = !snapshot.transientRetrySuppressed
+      && (kind === 'transient' || (!kind && !state.deterministicFailure && state.transientFailure));
     const retryable = transient
       && ['agy-cli-turn-failed', 'agy-cli-exit-nonzero', 'agy-cli-no-events', 'agy-cli-result-missing'].includes(snapshot.error?.code);
     return { snapshot, transient: retryable };

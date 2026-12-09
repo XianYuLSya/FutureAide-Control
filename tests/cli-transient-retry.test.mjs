@@ -27,6 +27,12 @@ const targets = [
 ];
 const turnReaders = { 'agy-cli': readAgyTurn, 'claude-cli': readClaudeTurn, 'codex-cli': readCodexTurn };
 const transient = { code: 'temporary_failure', statusCode: 503, message: 'Try later.' };
+const genericFailures = {
+  'agy-cli': { event: 'result', status: 'FAILED', is_error: true },
+  'claude-cli': { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Execution failed'] },
+  'codex-cli': { type: 'turn.failed', error: { message: 'Turn failed' } },
+};
+const specificError = { code: 'fixture_rejected', message: 'Rejected by fixture' };
 const message = 'Inspect the fixture.';
 const readJson = async file => JSON.parse(await readFile(file, 'utf8'));
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -318,17 +324,27 @@ test('Codex shares the transient budget across an immediate quota or auth Home s
       spawn(_command, _args, { env, stdio }) {
         console.log(JSON.stringify(env.CODEX_HOME));
         const child = new EventEmitter();
-        const error = ++calls === 2 ? { code: JSON.parse(process.argv[2]), message: 'Account failed.' }
-          : { status: 503, message: 'Temporary failure.' };
-        writeSync(stdio[1], JSON.stringify({ type: 'turn.failed', error }) + '\\n');
-        if (error.code === 403) writeSync(stdio[2], 'socket hang up\\n');
+        const frames = ++calls === 2 ? JSON.parse(process.argv[2])
+          : [{ type: 'turn.failed', error: { status: 503, message: 'Temporary failure.' } }];
+        for (const frame of frames) writeSync(stdio[1], JSON.stringify(frame) + '\\n');
+        if (calls === 2 && process.argv[3]) writeSync(stdio[2], process.argv[3] + '\\n');
         setImmediate(() => child.emit('exit', 1));
         return child;
       },
     }));
   `;
-  for (const code of ['insufficient_quota', 403]) {
-    const turn = path.join(directory, 'turn-' + code);
+  const cases = [
+    { quota: true, error: { code: 'insufficient_quota', message: 'Account failed.' } },
+    { error: { code: 403, message: 'Account failed.' }, stderr: 'socket hang up' },
+    { quota: true, preceding: { type: 'usage_limit_reached', message: 'You hit your 5-hour limit' } },
+    { preceding: { code: 'codex-cli-auth-required', message: 'Not logged in' } },
+    { quota: true, stderr: "You've hit your usage limit" },
+    { stderr: 'HTTP 401 Unauthorized' },
+  ];
+  for (const [index, { quota, error, preceding, stderr }] of cases.entries()) {
+    const turn = path.join(directory, 'turn-' + index);
+    const frames = [...(preceding ? [{ type: 'error', error: preceding }] : []),
+      error ? { type: 'turn.failed', error } : genericFailures['codex-cli']];
     await writeFile(statePath, JSON.stringify({ activeHome: homes[0], exhaustedHomes: {}, threadHomes: {} }));
     await startCodexTurn({
       cli: 'fixture', directory: turn, workspace: directory, message, codexHomesStatePath: statePath,
@@ -336,14 +352,15 @@ test('Codex shares the transient budget across an immediate quota or auth Home s
         cliTransientRetries: 2 },
     }, { env, spawnWorker: async () => ({}) });
     const { stdout } = await promisify(execFile)(process.execPath,
-      ['--input-type=module', '--eval', program, turn, JSON.stringify(code)], { env, windowsHide: true, timeout: 25000 });
+      ['--input-type=module', '--eval', program, turn, JSON.stringify(frames), stderr ?? ''],
+      { env, windowsHide: true, timeout: 25000 });
     const calls = stdout.trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(calls, [homes[0], homes[0], homes[1], homes[1]]);
     const state = await readJson(path.join(turn, CODEX_TURN_FILES.state));
     assert.equal(state.state, 'failed');
     assert.equal(state.retryCount, 2);
     const pool = await readJson(statePath);
-    assert.deepEqual(Object.keys(pool.exhaustedHomes), code === 'insufficient_quota' ? [homes[0]] : []);
+    assert.deepEqual(Object.keys(pool.exhaustedHomes), quota ? [homes[0]] : []);
     assert.equal(pool.activeHome, homes[1]);
   }
 });
@@ -365,6 +382,32 @@ const reconnect = {
   'codex-cli': { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected)' },
   'claude-cli': { type: 'assistant', error: 'overloaded_error', message: { content: [] } },
   'agy-cli': { event: 'error', error: { status: 503, message: 'Reconnecting' } },
+};
+
+const handshake = 'MCP server futureaide_report handshake failed';
+const failedEvidence = {
+  'agy-cli': [
+    ['insufficient_quota', { frames: [{ event: 'error', error: { code: 'RESOURCE_EXHAUSTED' } }] }],
+    ['agy-cli-auth-required', { frames: [{ event: 'error', error: { code: 'UNAUTHENTICATED' } }] }],
+    ['agy-cli-callback-handshake-failed', { frames: [{ event: 'error', error: handshake }] }],
+    ['insufficient_quota', { stderr: 'insufficient_quota' }],
+    ['agy-cli-auth-required', { stderr: 'UNAUTHENTICATED' }],
+    ['agy-cli-callback-handshake-failed', { stderr: handshake }],
+  ],
+  'claude-cli': [
+    ['insufficient_quota', { frames: [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }] }],
+    ['insufficient_quota', { frames: [{ type: 'assistant', error: 'rate_limit' }] }],
+    ['claude-cli-auth-required', { frames: [{ type: 'assistant', error: 'authentication_failed' }] }],
+    ['insufficient_quota', { stderr: "You've hit your limit" }],
+    ['claude-cli-auth-required', { stderr: 'OAuth token has expired' }],
+  ],
+  'codex-cli': [
+    ['insufficient_quota', { frames: [{ type: 'error', error: { type: 'usage_limit_reached', message: 'You hit your 5-hour limit' } }] }],
+    ['insufficient_quota', { frames: [{ type: 'error', error: { code: 'rate_limit_exceeded' } }] }],
+    ['codex-cli-auth-required', { frames: [{ type: 'error', error: { code: 'codex-cli-auth-required', message: 'Not logged in' } }] }],
+    ['insufficient_quota', { stderr: "You've hit your usage limit" }],
+    ['codex-cli-auth-required', { stderr: 'HTTP 401 Unauthorized' }],
+  ],
 };
 
 for (const target of targets) {
@@ -409,14 +452,57 @@ for (const target of targets) {
   test(name + ' uses the terminal failure ahead of reconnect and stderr diagnostics', async t => {
     for (const error of [{ status: 400, message: 'Bad Request' },
       { code: 'context_length_exceeded', message: 'Input exceeds max tokens' },
-      "Cannot change this thread's model provider", { code: 'fixture_rejected', message: 'Rejected by fixture' }]) {
+      "Cannot change this thread's model provider", specificError, 'Rejected by fixture']) {
       const f = await fixture(t, target, [{ frames: [reconnect[name]], stderr: 'socket hang up', terminal: failure(error) }],
         { transientRetryDelayMs: 0 });
       assert.equal(f.launches.length, 1);
       assert.equal(f.state.state, 'failed');
       assert.equal(Boolean(f.state.transientFailure), false);
-      assert.equal(f.state.terminalFailureKind, 'deterministic');
+      const expected = error === specificError || error === 'Rejected by fixture' ? undefined : 'deterministic';
+      assert.equal(f.state.terminalFailureKind, expected);
       assert.match(f.state.error.code, /turn-failed$/);
+    }
+  });
+
+  test(name + ' preserves account and callback evidence under generic and unclassified terminal failures', async t => {
+    for (const [code, step] of failedEvidence[name]) {
+      for (const terminal of [genericFailures[name], failure(specificError)]) {
+        const f = await fixture(t, target, [{ ...step, terminal, frames: [reconnect[name], ...(step.frames ?? [])] }],
+          { transientRetryDelayMs: 0 });
+        assert.equal(f.launches.length, 1);
+        assert.equal(f.state.terminalFailureKind, undefined);
+        if (name === 'codex-cli' && code === 'codex-cli-auth-required') {
+          assert.equal(f.state.failureAuth, true);
+          assert.equal(f.state.error.code, 'codex-cli-turn-failed');
+        } else {
+          assert.equal(f.state.error.code, code);
+        }
+      }
+    }
+  });
+
+  test(name + ' uses a known terminal classification over preceding failure evidence', async t => {
+    const [, quotaEvent] = failedEvidence[name][0];
+    const f = await fixture(t, target, [{ ...quotaEvent, stderr: 'insufficient_quota',
+      terminal: failure({ status: 400, message: 'Bad Request' }) }], { transientRetryDelayMs: 0 });
+    assert.equal(f.launches.length, 1);
+    assert.equal(f.state.terminalFailureKind, 'deterministic');
+    assert.match(f.state.error.code, /turn-failed$/);
+  });
+
+  test(name + ' retries HTTP 503 from events or stderr under a generic terminal failure', async t => {
+    const error = { status: 503 };
+    const event = name === 'codex-cli' ? { type: 'error', error }
+      : name === 'agy-cli' ? { event: 'error', error } : { type: 'assistant', error };
+    const terminal = genericFailures[name];
+    for (const step of [{ frames: [event] }, { stderr: 'HTTP 503' }]) {
+      const failed = await fixture(t, target, [{ ...step, terminal }], { transientRetries: 0 });
+      assert.equal(failed.state.terminalFailureKind, undefined);
+      assert.equal(failed.launches.length, 1);
+      const retried = await fixture(t, target, [{ ...step, terminal }, {}], { transientRetryDelayMs: 0 });
+      assert.equal(retried.launches.length, 2);
+      assert.equal(retried.state.retryCount, 1);
+      assert.equal(retried.state.state, 'ended');
     }
   });
 
@@ -459,7 +545,7 @@ test('null inputs and blank environment entries fall back to configured retry se
 });
 
 test('Agy keeps quoted diagnostics in assistant text out of failure attribution', async t => {
-  for (const text of ['HTTP 503 and socket hang up', 'HTTP 401 unauthorized', 'insufficient_quota']) {
+  for (const text of ['HTTP 503 and socket hang up', 'HTTP 401 unauthorized', 'insufficient_quota', handshake]) {
     const terminal = { event: 'result', status: 'FAILED', is_error: true };
     for (const stream of [false, true]) {
       const step = stream ? { terminal, frames: [{ event: 'step_update', step_update: { text_delta: text } }] }
@@ -522,6 +608,20 @@ test('staged Claude shares its budget across Homes and locks a tool resume to it
   assert.equal(locked.launches[1].thisSession, locked.launches[0].thisSession);
   assert.equal(locked.state.error.code, 'insufficient_quota');
   assert.equal(locked.state.retryCount, 1);
+});
+
+test('staged Claude switches Homes on account evidence followed by a generic result', async t => {
+  for (const [code, step] of failedEvidence['claude-cli']) {
+    const f = await fixture(t, targets[0], [{ ...step, terminal: genericFailures['claude-cli'] }, {}],
+      { staged: true, homePool: true, transientRetryDelayMs: 0 });
+    assert.deepEqual(f.launches.map(call => call.childEnv.CLAUDE_CONFIG_DIR), [f.home, f.alternate]);
+    assert.deepEqual(f.launches.map(call => call.prompt), [message, message]);
+    assert.equal(f.state.state, 'ended');
+    assert.equal(f.state.retryCount ?? 0, 0);
+    const pool = await readJson(f.statePath);
+    assert.equal(pool.activeHome, f.alternate);
+    assert.equal(pool.exhaustedHomes[homeKey(f.home)].code, code);
+  }
 });
 
 test('staged Claude accepts only a request-bound final receipt without a user replay', async t => {

@@ -52,7 +52,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { buildCliProxyEnv, publicRouteSummary } from './cli-proxy.mjs';
-import { classifyCliFailure, cliCallbackTool } from './cli-transient-retry.mjs';
+import { classifyCliFailure, cliCallbackTool, hasSpecificCliFailure } from './cli-transient-retry.mjs';
 import { cliLaunchConfig, resolveCliLaunchRoute, resolveCliTransientConfig } from './config.mjs';
 import { cliLoginGuidance } from './control-errors.mjs';
 import { canResumeClaudeSession, claudeHomeEntries, claudeHomePool, claudeHomesStatePath, homeKey, isHomeReadinessError, noAvailableClaudeHome,
@@ -639,21 +639,46 @@ function claudeFailureKind(state, ...diagnostics) {
     ?? (state.deterministicFailure ? 'deterministic' : state.transientFailure ? 'transient' : undefined);
 }
 
-function noteClaudeFailure(state, code, detail, ...diagnostics) {
+function noteClaudeFailure(state, code, detail, diagnostics, terminal = false) {
   const kind = classifyCliFailure({ code, message: detail }, ...diagnostics);
-  state.failureQuota ??= quotaTurnError(code, detail, { explicitOnly: true });
+  const authentication = AUTH_ERROR.test(code) || AUTH_ERROR.test(detail);
+  const quota = quotaTurnError(code, detail, { explicitOnly: true });
+  const rateLimited = quota || quotaTurnError(code, detail);
+  if (terminal) {
+    const terminalKind = kind ?? (authentication ? 'auth' : rateLimited ? 'quota' : undefined);
+    if (terminalKind) {
+      state.terminalFailureKind = terminalKind;
+      delete state.transientRetrySuppressed;
+      state.failureQuota = undefined;
+      state.failureAuth = undefined;
+      state.transientFailure = false;
+      state.deterministicFailure = false;
+      state.rateLimitRejected = false;
+    } else if (hasSpecificCliFailure(code, ...diagnostics)) {
+      state.transientRetrySuppressed = true;
+      state.transientFailure = false;
+    }
+  }
+  state.failureQuota ??= quota;
   if (kind === 'quota') state.failureQuota ??= quotaTurnError('insufficient_quota');
-  if (kind === 'auth' || AUTH_ERROR.test(code) || AUTH_ERROR.test(detail)) state.failureAuth = true;
-  if (kind === 'transient') state.transientFailure = true;
+  if (kind === 'auth' || authentication) state.failureAuth = true;
+  if (kind === 'transient' && !state.transientRetrySuppressed) state.transientFailure = true;
   if (kind === 'deterministic') state.deterministicFailure = true;
-  if (quotaTurnError(code, detail)) state.rateLimitRejected = true;
-  return kind;
+  if (rateLimited) state.rateLimitRejected = true;
 }
 
 function claudeFailureQuota(state, evidence, kind) {
-  return state.failureQuota ?? (kind === 'quota' ? quotaTurnError('insufficient_quota')
-    : !kind && !state.failureAuth && !AUTH_ERROR.test(evidence)
-      ? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence) : undefined);
+  if (state.failureQuota) return state.failureQuota;
+  if (kind === 'quota') return quotaTurnError('insufficient_quota');
+  const unclassifiedResult = state.resultIsError && !state.terminalFailureKind;
+  if (unclassifiedResult) {
+    const quota = quotaTurnError(undefined, evidence, { explicitOnly: true });
+    if (quota) return quota;
+  }
+  const useRateLimit = !kind || (unclassifiedResult && state.rateLimitRejected);
+  if (useRateLimit && !state.failureAuth && kind !== 'auth' && !AUTH_ERROR.test(evidence)) {
+    return quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence);
+  }
 }
 
 export function claudePreSendError(state, stderr, controlError) {
@@ -812,25 +837,12 @@ function applyResultEvent(state, value) {
   if (isError) {
     const code = value.api_error ?? value.api_error_type ?? value.error?.code ?? value.error?.type ?? value.error_code ?? subtype;
     const detail = [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' ');
-    const explicit = value.error != null || value.api_error != null || value.api_error_type != null
-      || value.error_code != null || value.status != null || value.statusCode != null
-      || value.api_error_status != null || value.status_code != null || value.httpStatus != null
-      || value.http_status != null || value.errors?.length > 0 || classifyCliFailure(detail) !== undefined;
-    if (explicit) {
-      delete state.failureQuota;
-      delete state.failureAuth;
-      delete state.transientFailure;
-      delete state.deterministicFailure;
-      state.rateLimitRejected = false;
-    }
-    const kind = noteClaudeFailure(state, code, detail, value, ...(Array.isArray(value.errors) ? value.errors : []));
-    if (explicit || kind) {
-      state.terminalFailureKind = kind ?? (state.failureAuth ? 'auth'
-        : state.failureQuota || state.rateLimitRejected ? 'quota' : 'deterministic');
-    }
+    noteClaudeFailure(state, code, detail,
+      [{ ...value, type: undefined }, value.result, ...(Array.isArray(value.errors) ? value.errors : [])], true);
   } else {
     // Claude can recover from a rejected request inside the same process.
     delete state.terminalFailureKind;
+    delete state.transientRetrySuppressed;
     delete state.failureQuota;
     delete state.failureAuth;
     delete state.transientFailure;
@@ -888,8 +900,10 @@ export function applyClaudeLine(state, line) {
   state.lastEventAt = state.updatedAt;
   if (value.type === 'system') { applySystemEvent(state, value); return { kind: 'system' }; }
   if (value.type === 'rate_limit_event') {
-    state.rateLimitRejected = value.rate_limit_info?.status === 'rejected';
-    if (state.rateLimitRejected && !state.terminalFailureKind) noteClaudeFailure(state, undefined, '', value.rate_limit_info);
+    if (!state.terminalFailureKind) {
+      state.rateLimitRejected = value.rate_limit_info?.status === 'rejected';
+      if (state.rateLimitRejected) noteClaudeFailure(state, undefined, '', [value.rate_limit_info]);
+    }
     return { kind: 'other' };
   }
   const businessSession = state.cliSessionId ?? state.sessionId;
@@ -909,7 +923,7 @@ export function applyClaudeLine(state, line) {
       clearInFlightWaits(state);
       const code = error?.code ?? error?.type ?? error;
       const detail = [error?.message, contentText(value.message?.content)].filter(Boolean).join(' ');
-      noteClaudeFailure(state, code, detail, error, value);
+      noteClaudeFailure(state, code, detail, [error, value]);
     }
     if (!error) applyAssistantEvent(state, value);
     return { kind: 'assistant' };

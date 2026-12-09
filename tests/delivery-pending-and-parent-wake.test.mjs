@@ -46,6 +46,7 @@ async function fixture(t, source = 'antigravity') {
       async beginTask() { return { treeProtocol: 1, reportProtocol: 1, throughSeq: 0 }; },
       async observe() {
         const member = current();
+        native().onObserve?.();
         const { running, stale, answered } = native();
         const { questions, reports } = await deps.readParentSubmissions();
         return { sessionId: member.sessionId, taskId: member.task.taskId, throughSeq: 0, running, stale,
@@ -202,6 +203,67 @@ for (const reason of ['error', 'cancelled']) {
   });
 }
 
+test('an unexpected CLI interruption hands the same round to a queued supplement', async t => {
+  const f = await fixture(t);
+  const lead = f.seed('lead');
+  const id = randomUUID();
+  assert.ok(f.store.enqueueSupplement(f.get(lead), id, 'Follow-up', undefined, { mode: 'queue' }));
+  const worker = f.worker.get(lead.agentId);
+  let observations = 0;
+  worker.onObserve = () => {
+    if (++observations === 2) Object.assign(worker, { running: false, reason: 'cancelled' });
+  };
+  await f.poll(lead);
+  const { task, state } = f.get(lead);
+  assert.equal(state, 'running');
+  assert.equal(task.taskId, lead.task.taskId);
+  assert.equal(task.failure, undefined);
+  assert.equal(f.store.supplement(id).status, 'accepted');
+  assert.deepEqual(task.dispatches.map(dispatch => dispatch.requestId), [lead.task.requestId, id]);
+});
+
+test('an unanswered CLI question survives interruption and can resume its original round', async t => {
+  const f = await fixture(t);
+  const lead = f.seed('lead');
+  const id = await f.callback(lead, { kind: 'ask', message: 'Which format?' });
+  Object.assign(f.worker.get(lead.agentId), { running: false, reason: 'cancelled' });
+  await f.poll(lead);
+  assert.equal(f.get(lead).task.state, 'awaiting_input');
+  assert.equal(f.get(lead).task.failure, undefined);
+  assert.ok((await f.wait({})).events.some(event => event.questionId === submissionRef(id)));
+  const answer = await f.service.answer({ name: lead.name, questionId: submissionRef(id), message: 'Markdown' }, f.extra);
+  assert.ok(answer.answered);
+  assert.equal(f.get(lead).task.taskId, lead.task.taskId);
+  assert.equal(f.get(lead).task.dispatches.at(-1).accepted, true);
+});
+
+test('an ask committed just before the interruption transaction keeps its round answerable', async t => {
+  const f = await fixture(t);
+  const lead = f.seed('lead');
+  Object.assign(f.worker.get(lead.agentId), { running: false, reason: 'cancelled' });
+  const writer = new RosterStore(f.filename);
+  const begin = f.store.db.exec.bind(f.store.db);
+  let ask;
+  try {
+    f.store.db.exec = sql => {
+      if (!ask && sql === 'BEGIN IMMEDIATE' && new Error().stack.includes('persistRoundFailure')) {
+        ask = writer.submitParentMessage(lead.agentId, { kind: 'ask', message: 'Which format?' },
+          { target: lead.target, taskId: lead.task.taskId, requestId: lead.task.requestId });
+      }
+      return begin(sql);
+    };
+    await f.poll(lead);
+  } finally {
+    f.store.db.exec = begin;
+    writer.close();
+  }
+  assert.equal(ask?.accepted, true);
+  assert.equal(f.get(lead).task.failure, undefined);
+  await f.poll(lead);
+  assert.equal(f.get(lead).state, 'awaiting_input');
+  assert.ok((await f.wait({})).events.some(event => event.questionId === submissionRef(ask.submissionId)));
+});
+
 test('a wait continuation binds a newly readable question and keeps existing cursor positions', async t => {
   const f = await fixture(t);
   const lead = f.seed('lead');
@@ -262,6 +324,50 @@ test('the desktop monitor pushes an orphaned pull-ready report on its next sched
   assert.equal(f.store.submissionForDelivery(final).delivery.state, 'delivered');
   assert.equal(f.get(child).state, 'idle');
 });
+
+for (const parentExit of ['poll', 'external write']) {
+  test('an unhinted desktop sweep wakes a sleeping child failure after parent exit by ' + parentExit, async t => {
+    const f = await fixture(t, 'claude-desktop');
+    const lead = f.seed('lead');
+    const child = f.seed('worker', { parent: lead });
+    Object.assign(f.worker.get(child.agentId), { running: false, reason: 'error' });
+    await f.poll(child);
+    const notice = () => f.get(child).task.reports.find(report => report.failure).delivery;
+    assert.equal(notice().state, 'pull_ready');
+    assert.equal(f.store.submissionDebt(child.agentId), 0);
+    assert.ok(f.store.claimLease('idle-monitor', 'fixture', 30000));
+    assert.ok(f.store.claimLease('idle-monitor:ready', 'fixture', 30000));
+    assert.ok(f.store.sleep(f.get(child), 'fixture-signal'));
+    await f.service.monitorScan({ only: [child.agentId], sweep: false });
+    assert.ok(f.get(child).sleep);
+    assert.equal(f.sent.length, 0);
+    if (parentExit === 'poll') {
+      Object.assign(f.worker.get(lead.agentId), { running: false, reason: 'error' });
+      await f.poll(lead);
+      assert.equal(f.get(child).sleep, undefined);
+    } else {
+      const peer = new RosterStore(f.filename);
+      try {
+        const parent = peer.get(lead.agentId);
+        parent.state = parent.task.state = 'failed';
+        assert.ok(peer.save(parent));
+      } finally { peer.close(); }
+      assert.ok(f.get(child).sleep);
+    }
+    await f.service.monitorScan({ sweep: true });
+    const deadline = Date.now() + 3000;
+    while (notice().state !== 'unknown' && notice().state !== 'delivered' && Date.now() < deadline) await delay(10);
+    assert.equal(f.get(child).sleep, undefined);
+    if (notice().state !== 'delivered') {
+      assert.equal(notice().state, 'unknown');
+      await delay(Math.max(0, notice().nextAttemptAt - Date.now()) + 10);
+      await f.service.monitorScan({ sweep: true });
+    }
+    await f.service.drainPolls();
+    assert.equal(notice().state, 'delivered');
+    assert.equal(f.sent.filter(push => push.body.includes(notice().id)).length, 1);
+  });
+}
 
 for (const rejection of ['failed', 'blocked']) {
   test('a rejected answer returns its dispatch error and stop preserves the failed round: ' + rejection, async t => {
@@ -388,6 +494,43 @@ for (const scope of ['top-level', 'failed parent', 'idle parent', 'reparented', 
     assert.equal(f.get(child).task.dispatches.at(-1)?.accepted, true);
   });
 }
+
+for (const end of ['failed', 'cancelled']) {
+  test('an open once member retains outstanding progress and questions on resume after ' + end, async t => {
+    const f = await fixture(t);
+    const member = f.seed('worker', { lifetime: 'once' });
+    const progress = f.row(member, 'report', 'Progress');
+    const question = f.row(member, 'ask', 'Which format?');
+    f.finish(member, progress, question);
+    f.save(member, record => {
+      record.state = record.task.state = end;
+      delete record.task.result;
+    });
+    const assign = await publicRun(t, f);
+    assert.ok((await assign({ name: member.name, message: 'Resume' })).taskKey);
+    const current = f.get(member);
+    assert.equal(current.sessionId, member.sessionId);
+    assert.equal(current.lifetime, 'once');
+    assert.notEqual(current.task.taskId, member.task.taskId);
+    assert.equal(f.store.storedReportBody(f.ownerId, member.key, progress.id).body, progress.message);
+    for (const row of [progress, question]) assert.equal(f.store.submissionForDelivery(row.id).delivery.error.reason, 'unconfirmed');
+  });
+}
+
+test('once members already marked for cleanup keep their original task', async t => {
+  const f = await fixture(t);
+  const assign = await publicRun(t, f);
+  for (const flag of ['autoCleanupPending', 'autoCleanupHeld']) {
+    const member = f.seed(flag, { lifetime: 'once' });
+    f.save(member, record => {
+      record.state = 'idle';
+      record.task.state = 'completed';
+      record.task[flag] = true;
+    });
+    await assert.rejects(assign({ name: member.name, message: 'Next task' }), /closing/);
+    assert.equal(f.get(member).task.taskId, member.task.taskId);
+  }
+});
 
 test('a failed rollover transaction leaves the old notices claimable and can be retried', async t => {
   const f = await fixture(t);

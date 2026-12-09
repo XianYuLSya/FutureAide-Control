@@ -102,6 +102,12 @@ function terminalRound(record) {
 
 const failedOrCancelledRound = record => ['failed', 'cancelled'].includes(terminalRound(record));
 
+function onceAwaitingCleanup(record) {
+  return record.lifetime === 'once' && (record.state === 'delivery_pending'
+    || record.task?.autoCleanupPending || record.task?.autoCleanupHeld
+    || record.task?.reports?.some(report => report.final && !report.failure && !terminalNotice(report.delivery)));
+}
+
 function hasActiveHeadlessDispatch(record) {
   return ACTIVE.has(record?.state) && isHeadlessCli(targetOf(record))
     && record.task?.dispatches?.some(dispatch => dispatch.state === 'running');
@@ -890,7 +896,7 @@ function taskInputs(store, record) {
 
 export {
   answerProjection,
-  terminalRound, failedOrCancelledRound, managedReader, readsMemberNotices, awaitingNoticeReceipt,
+  terminalRound, failedOrCancelledRound, onceAwaitingCleanup, managedReader, readsMemberNotices, awaitingNoticeReceipt,
   hasActiveHeadlessDispatch, stoppedHeadlessDelivery, blocksParentFinal, pullReadyPushDue,
   normalizeTarget, wait, targetOf, isHeadlessCli,
   requireWritableTarget, TREE_PROTOCOL, treeProtocolError, REPORT_PROTOCOL, reportProtocolError,

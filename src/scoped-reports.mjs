@@ -2,7 +2,7 @@ import { stageTaskFailureNotice } from './control-errors.mjs';
 import { submissionNoticeId, isCancelledRound, submissionRef, syncRecordParent, assignRecordSnapshot,
   activeManagedRequestId, taskKeyWaitRound } from './roster-store.mjs';
 import {
-  awaitingNoticeReceipt, safeError, sameReportId, fromSubmission, terminalRound, failedOrCancelledRound,
+  awaitingNoticeReceipt, safeError, sameReportId, fromSubmission, terminalRound, failedOrCancelledRound, onceAwaitingCleanup,
   terminalNotice, MISSING_CODEX_TREE, now, receiptProcessIdentity, rootSummary, compactText,
   EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, uid, isPullOwner, CONFIRM_ABSENCE_AFTER_MS, targetOf,
   publicResult, treeSettled, bareReportId, releaseDueFinals, attributedChanges, treeCoverage, publicTree,
@@ -1461,7 +1461,7 @@ export function createScopedReports({
         && task.reports.filter(report => report.final).every(report => terminalNotice(report.delivery))) return finishDeliveredReport(record);
   }
 
-  function abandonPreviousDelivery(record) {
+  function abandonPreviousDelivery(record, closingError) {
     return writeDeliveryTransaction(() => {
       const fresh = currentDeliveryRecord(record);
       if (!fresh) throw pullChanged();
@@ -1471,6 +1471,10 @@ export function createScopedReports({
       const pending = rows.filter(row => row.state === 'pending' || !terminalNotice(row.delivery));
       const reports = task.reports ?? [];
       const questions = task.questionNotices ?? {};
+      // Callback writers can commit after intake inspected the member. A once final
+      // still belongs to its reader and cleanup, even when only the inbox has seen it.
+      if (onceAwaitingCleanup(fresh) || (fresh.lifetime === 'once'
+          && pending.some(row => row.kind === 'report' && row.final && !terminalNotice(row.delivery)))) throw closingError();
       if (!pending.length && reports.every(report => terminalNotice(report.delivery))
           && Object.values(questions).every(terminalNotice)) return;
       const block = notice => {

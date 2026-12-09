@@ -1,5 +1,5 @@
 import {
-  dispatchExpired, targetOf, NATIVE_ANSWER_REFUSALS, terminalRound, uid, now, safeError,
+  dispatchExpired, targetOf, NATIVE_ANSWER_REFUSALS, terminalRound, onceAwaitingCleanup, uid, now, safeError,
   normalizeTarget, effectiveTrustedCaller, assertName,
   isHeadlessCli, publicResult, textMessage, requireWritableTarget, ACTIVE, compactText,
   terminalNotice, MISSING_THREAD_CODE, ownedTree, attributedChanges, treeCoverage, publicTree,
@@ -718,18 +718,21 @@ export function createScopedInput({
       setReceiptOwner?.(owner);
       requireWritableTarget(record);
       const closing = ['cleaning', 'cleanup_failed', 'creating', 'supplement_blocked'];
-      if (record.closed || closing.includes(record.state)) throw new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+      const closingError = () => new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+      const closingMember = member => !member || member.closed || closing.includes(member.state)
+        || (assignmentOptions && onceAwaitingCleanup(member));
+      if (closingMember(record)) throw closingError();
       retainMissingTreeFailure(record);
       // A terminal row may still have a callback accepted by another process.
       // Fold it into that round before deciding whether this input is a new task.
       if (!ACTIVE.has(record.state) || terminalRound(record) || record.state === 'delivery_pending') {
         await drainSubmissions(record, { currentOnly: true, readOnDemand: true });
+        if (closingMember(record)) throw closingError();
       }
-      const closingError = () => new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
       const finalError = () => new Error('The agent has submitted its final report; wait for delivery or explicitly delete the agent.');
       const refresh = () => {
         const latest = store.get(record.agentId);
-        if (!latest || latest.closed || closing.includes(latest.state)) throw closingError();
+        if (closingMember(latest)) throw closingError();
         record = latest;
       };
       const wasDeliveryPending = record.state === 'delivery_pending';
@@ -741,10 +744,9 @@ export function createScopedInput({
         await settleDelivery(record);
         refresh();
       }
-      if (assignmentOptions && record.lifetime === 'once' && (previousEnded || finals.length)) throw closingError();
-      if (assignmentOptions && previousEnded && record.lifetime === 'persistent') {
+      if (assignmentOptions && previousEnded) {
         if (!terminalRound(record) && !['idle', 'delivery_pending'].includes(record.state)) throw finalError();
-        const abandoned = abandonPreviousDelivery(record);
+        const abandoned = abandonPreviousDelivery(record, closingError);
         if (abandoned) await settleDelivery(abandoned);
         refresh();
       } else if (!assignmentOptions && wasDeliveryPending) {

@@ -364,7 +364,7 @@ export function createScopedMonitor({
     if (record?.state === 'cleanup_failed') return !record.callbackBlocked && Number.isFinite(deliveryDue(record));
     if (!record || record.closed) return false;
     if (hasSubmission) return true;
-    if (record.sleep) return false;
+    if (record.sleep) return !record.callbackBlocked && deliveryDue(record) <= Date.now();
     if (record.autoCleanupPending === true || record.task?.autoCleanupPending === true) return true;
     if (pendingCancellation(record)) return true;
     if (record.state === 'delivery_pending') {
@@ -379,7 +379,7 @@ export function createScopedMonitor({
     // and takes the queries below.
     if (record.hasSupplement === true) return true;
     if (record.pendingReports !== undefined) {
-      if (!record.callbackBlocked && record.pendingReports > 0) return true;
+      if (!record.callbackBlocked && (record.pendingReports > 0 || Number.isFinite(deliveryDue(record)))) return true;
       // A finished round may still hold a release re-check; the caller reads it whole.
       return mayHoldReleaseSchedule(record);
     }
@@ -409,13 +409,14 @@ export function createScopedMonitor({
       if (child.closed) continue;
       if (deliveryDue(child) <= Date.now() || store.submissionWork(child.agentId, child.task?.taskId).some(row =>
         row.delivery?.state === 'pull_ready' && pullReadyPushDue(store, child, row.taskId, row.created))) {
+        if (child.sleep) store.wake(child.agentId, child.sleep.taskId);
         announceWork(child.agentId);
       }
     }
   }
 
   async function persistRoundFailure(record, view, cause, requestId, {
-    missingCallback = false, interrupted = false, exhaustedHandoff = false,
+    missingCallback = false, exhaustedHandoff = false,
   } = {}) {
     const task = record.task;
     if (!task || task.cancelRequested) return false;
@@ -459,8 +460,8 @@ export function createScopedMonitor({
             || activeManagedRequestId(previous.task) !== requestId
             || store.openQuestions(previous).unanswered > 0)) return false;
         if (callbackImpossible && previous.task.dispatches.find(dispatch => dispatch.requestId === requestId)?.expired) return false;
-        // A supplement committed after the last drain still owns the zero-exit handoff.
-        if ((missingCallback || interrupted) && (store.hasUndeliveredCliSupplement(previous, requestId)
+        // A supplement committed after the last drain still owns the handoff.
+        if (missingCallback && (store.hasUndeliveredCliSupplement(previous, requestId)
             || store.readCliHandoff(previous))) return false;
       }
       if ((modelSource || callbackImpossible) && request?.state === 'failed') request.failure = failure;
@@ -1316,18 +1317,6 @@ export function createScopedMonitor({
         }
         return publicResult(store.get(record.agentId) ?? record);
       }
-      if (headless && !task.cancelRequested && !view.running && failedDispatch?.state === 'cancelled'
-          && !task.reports?.some(report => report.final)
-          && !store.hasUndeliveredCliSupplement(record, failedDispatch.requestId) && !store.readCliHandoff(record)) {
-        const cause = { ...failedDispatch.failure,
-          code: failedDispatch.failure?.code ?? 'headless-turn-interrupted',
-          message: failedDispatch.failure?.message ?? 'The CLI exited after an unexpected interruption.' };
-        if (await persistRoundFailure(record, view, cause, failedDispatch.requestId, { interrupted: true })) {
-          await notifyFailure(record, 'failed', view, failedDispatch, options);
-          return await settleFinishedRound(record, options);
-        }
-        return publicResult(store.get(record.agentId) ?? record);
-      }
       // A reminder is best-effort: its own dispatch never decides how the task ended,
       // and an undecided outcome for it is not work the task is still waiting on. A
       // reminder that did arrive starts a turn, which view.running already reports.
@@ -1355,7 +1344,9 @@ export function createScopedMonitor({
       }
       const finalReport = task.reports?.find(report => report.final);
       const finalDispatch = task.dispatches.filter(dispatch => !dispatch.reminder).at(-1);
-      if (headless && !task.cancelRequested && !finalReport && finalDispatch?.state === 'completed') {
+      const cliExitWithoutFinal = headless && !task.cancelRequested && !view.running && !finalReport
+        && ['completed', 'cancelled'].includes(finalDispatch?.state);
+      if (cliExitWithoutFinal) {
         // The early drain can see a live CLI or miss a concurrent enqueue. The
         // normal queue now gets another chance to resume the exited request.
         await drainSupplements(record);
@@ -1369,7 +1360,7 @@ export function createScopedMonitor({
         const handoff = store.readCliHandoff(store.get(record.agentId));
         if (handoff) {
           const original = task.dispatches.find(dispatch => dispatch.requestId === handoff.requestId);
-          if (original?.state === 'completed' && view.running === false && !view.stale && !view.observationError
+          if (['completed', 'cancelled'].includes(original?.state) && view.running === false && !view.stale && !view.observationError
               && !view.tree?.running && !view.tree?.stale && !view.tree?.observationError
               && handoff.supplements.some(item => item.status === 'blocked' && item.reason === 'dispatch-expired'
                 && item.receipt?.verifiedNotSent === true)) {
@@ -1385,8 +1376,11 @@ export function createScopedMonitor({
           return publicResult(record);
         }
       }
-      if (headless && !task.cancelRequested && !finalReport && finalDispatch?.state === 'completed') {
-        const cause = { code: 'headless-callback-missing', message: 'The CLI exited without a final report or an unanswered question.' };
+      if (cliExitWithoutFinal) {
+        const cause = finalDispatch.state === 'cancelled'
+          ? { ...finalDispatch.failure, code: finalDispatch.failure?.code ?? 'headless-turn-interrupted',
+            message: finalDispatch.failure?.message ?? 'The CLI exited after an unexpected interruption.' }
+          : { code: 'headless-callback-missing', message: 'The CLI exited without a final report or an unanswered question.' };
         if (await persistRoundFailure(record, view, cause, finalDispatch.requestId, { missingCallback: true })) {
           await notifyFailure(record, 'failed', view, finalDispatch, options);
           return await settleFinishedRound(record, options);
@@ -1525,6 +1519,7 @@ export function createScopedMonitor({
         scheduled.workDue = needsPoll(record, scheduled.hasSubmission)
           && Math.min(scheduled.inboxAt, workAt(record, scheduled.named)) <= Date.now();
         if (!scheduled.board && !scheduled.workDue) return publicResult(record);
+        if (scheduled.workDue && record.sleep && store.wake(agentId, record.sleep.taskId)) delete record.sleep;
       }
       const beforeWork = immediateWork(record), version = store.dataVersion?.(), revision = store.agentChanges?.();
       let result = record ? await pollLocked(record, { dueOnly: Boolean(scheduled) }, scheduled) : { removed: true };

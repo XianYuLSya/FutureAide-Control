@@ -197,9 +197,17 @@ async function readHostSelector(config, identities, workspace, selector, { antig
       const tables = new Set(db?.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
       const agents = tables.has('agents') ? db.prepare('SELECT body FROM agents WHERE owner=?') : undefined;
       const agentById = agents ? db.prepare('SELECT body FROM agents WHERE id=?') : undefined;
-      const pending = tables.has('submissions') ? db.prepare(`
-        SELECT 1 FROM submissions WHERE owner=? AND kind='report' AND final=1
-          AND (state='pending' OR json_extract(delivery,'$.state')='pull_ready') LIMIT 1`) : undefined;
+      const pending = agents && tables.has('submissions') ? db.prepare(`
+        SELECT 1 FROM submissions AS s WHERE s.owner=?
+          AND (s.state='pending' OR json_extract(s.delivery,'$.state') IN ('pending','pull_ready'))
+          AND ((s.kind='report' AND s.final=1) OR (s.kind='ask' AND EXISTS (
+            SELECT 1 FROM agents AS a WHERE a.id=s.agent AND a.owner=s.owner
+              AND json_extract(a.body,'$.task.taskId')=s.task AND coalesce(json_extract(a.body,'$.closed'),0)=0
+              AND coalesce(json_extract(a.body,'$.task.cancelRequested'),0)=0
+              AND json_extract(a.body,'$.task.failure') IS NULL
+              AND coalesce(json_extract(a.body,'$.state'),'') NOT IN ('completed','failed','cancelled','cleanup_failed')
+              AND coalesce(json_extract(a.body,'$.task.state'),'') NOT IN ('completed','failed','cancelled')
+          ))) LIMIT 1`) : undefined;
       const tracksFailureClaims = tables.has('task_keys') && db.prepare(
         "SELECT 1 FROM pragma_table_info('task_keys') WHERE name='waitFailureClaimed'",
       ).get();

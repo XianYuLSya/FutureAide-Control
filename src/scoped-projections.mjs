@@ -91,6 +91,7 @@ function terminalRound(record) {
   if (task?.treeUnavailable === MISSING_THREAD_CODE) return 'failed';
   const missingThread = record.state === 'failed' && record.error?.code === MISSING_THREAD_CODE;
   if (missingThread) return 'failed';
+  if (task?.failure) return 'failed';
   if (['failed', 'cancelled'].includes(record.state)) return record.state;
   if (task && ['failed', 'cancelled'].includes(task.state)) return task.state;
   // A completed task never produces another turn, whatever its final notice still owes:
@@ -100,6 +101,20 @@ function terminalRound(record) {
 }
 
 const failedOrCancelledRound = record => ['failed', 'cancelled'].includes(terminalRound(record));
+
+function hasActiveHeadlessDispatch(record) {
+  return ACTIVE.has(record?.state) && isHeadlessCli(targetOf(record))
+    && record.task?.dispatches?.some(dispatch => dispatch.state === 'running');
+}
+
+function stoppedHeadlessDelivery(record, view = record.observation) {
+  return record.state === 'delivery_pending' && isHeadlessCli(targetOf(record)) && Boolean(terminalRound(record))
+    && view?.running !== true && view?.tree?.running !== true && !hasActiveHeadlessDispatch(record)
+    && !view?.tree?.nodes?.some(node => !node.archived && node.status === 'running');
+}
+
+const blocksParentFinal = child => !child.closed && ACTIVE.has(child.state)
+  && !(terminalRound(child) === 'completed' && stoppedHeadlessDelivery(child));
 
 // A helper's round that can still call its own wait.
 const READING_STATES = new Set(['creating', 'running', 'awaiting_input', 'awaiting_report', 'reconnecting']);
@@ -141,6 +156,12 @@ function readsMemberNotices(store, owner, record, taskId, legacy = false) {
   return owner.callerAgentId
     ? reader?.agentId === owner.callerAgentId && (!owner.callerTaskId || reader.task.taskId === owner.callerTaskId)
     : !reader;
+}
+
+function pullReadyPushDue(store, record, taskId, createdAt) {
+  const owner = store.owner(record.ownerId);
+  return Boolean(owner && !isPullOwner(owner) && !managedReader(store, record, taskId)
+    && !store.waitHeld(record.agentId, taskId, createdAt));
 }
 
 /** Local-only identity of the process that read a receipt; never a chat address. */
@@ -869,6 +890,7 @@ function taskInputs(store, record) {
 export {
   answerProjection,
   terminalRound, failedOrCancelledRound, managedReader, readsMemberNotices, awaitingNoticeReceipt,
+  hasActiveHeadlessDispatch, stoppedHeadlessDelivery, blocksParentFinal, pullReadyPushDue,
   normalizeTarget, wait, targetOf, isHeadlessCli,
   requireWritableTarget, TREE_PROTOCOL, treeProtocolError, REPORT_PROTOCOL, reportProtocolError,
   effectiveTrustedCaller, assertMemberPath, assertName, safeError,

@@ -167,6 +167,7 @@ export function createScopedAgents(config, {
     settleDelivery: (...args) => reports.settleDelivery(...args),
     notifyFailure: (...args) => reports.notifyFailure(...args),
     requireSettledSubmissions: (...args) => reports.requireSettledSubmissions(...args),
+    abandonPreviousDelivery: (...args) => reports.abandonPreviousDelivery(...args),
     blockUndelivered: (...args) => reports.blockUndelivered(...args),
     urgentSend: (...args) => dispatch.urgentSend(...args),
     modeUnsupported: (...args) => dispatch.modeUnsupported(...args),
@@ -214,6 +215,7 @@ export function createScopedAgents(config, {
     clearRecord: (...args) => team.clearRecord(...args),
     workspaceDiff: (...args) => projections.workspaceDiff(...args), settlementInflight, baselineWrites,
     wakeWaiters: (...args) => wait.wakeWaiters(...args),
+    wakeParentReaders: (...args) => monitor.wakeParentReaders(...args),
     announceWork: (...args) => monitor.announceWork(...args),
   });
   const monitor = createScopedMonitor({

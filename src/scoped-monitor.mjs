@@ -3,6 +3,7 @@ import {
   terminalNotice, awaitingNoticeReceipt, EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, now, uid, treeSettled, publicResult, MISSING_THREAD_CODE, terminalRound,
   releaseDueFinals, REPORT_PROTOCOL, hasWaitingTreeFinal, isHeadlessCli, NATIVE_ANSWER_REFUSALS,
   rootSummary, attributedChanges, treeCoverage, publicTree, managedReader, hasRunningDescendants,
+  hasActiveHeadlessDispatch, stoppedHeadlessDelivery, pullReadyPushDue,
 } from './scoped-projections.mjs';
 import { createHash } from 'node:crypto';
 import { withCodexInstrumentation } from './codex-instrumentation.mjs';
@@ -36,11 +37,6 @@ export const HEADLESS_POLL_MS = 500;
 // next ordinary monitor tick. The admission checks still own the actual slot.
 export function workerCapacityRetryMs(dispatch) {
   return dispatch.kind === 'answer' && dispatch.error?.reason === 'slots' ? 1000 : 5000;
-}
-
-function hasActiveHeadlessDispatch(record) {
-  return ACTIVE.has(record?.state) && isHeadlessCli(targetOf(record))
-    && record.task?.dispatches?.some(dispatch => dispatch.state === 'running');
 }
 
 const hasLiveNodes = tree => tree?.nodes?.some(node => !node.archived && node.status === 'running');
@@ -89,13 +85,13 @@ function noticeDue(notice, createdAt = notice?.createdAt) {
     awaitingNoticeReceipt(notice) && Number.isFinite(attempted) ? attempted + UNCONFIRMED_AFTER_MS : Infinity);
 }
 
-function deliveryDue(record) {
+function recordDeliveryDue(record, dueFor = noticeDue) {
   let due = Infinity;
   for (const report of record.task?.reports ?? []) {
     if (record.state === 'cleanup_failed' && !report.failure) continue;
-    due = Math.min(due, noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt));
+    due = Math.min(due, dueFor(report.delivery, report.createdAt ?? report.delivery?.createdAt));
   }
-  if (!record.closed) for (const notice of Object.values(record.task?.questionNotices ?? {})) due = Math.min(due, noticeDue(notice));
+  if (!record.closed) for (const notice of Object.values(record.task?.questionNotices ?? {})) due = Math.min(due, dueFor(notice));
   return due;
 }
 
@@ -130,7 +126,7 @@ function canResumeCleanup(record) {
 function owesFastPoll(record, at = Date.now()) {
   if (!record || record.sleep || (record.closed && record.state !== 'cleanup_failed')) return false;
   if (hasActiveHeadlessDispatch(record) || record.task?.cancelRequested && !record.task.cancelTreeSettled) return true;
-  return Math.min(deliveryDue(record), dispatchDue(record)) <= at + FAST_POLL_DUE_MS;
+  return Math.min(recordDeliveryDue(record), dispatchDue(record)) <= at + FAST_POLL_DUE_MS;
 }
 
 export {
@@ -248,6 +244,10 @@ export function createScopedMonitor({
     return Math.max(releaseStamp ? 0 : record.nextAttemptAt ?? 0, record.transportNextAttemptAt ?? 0);
   }
 
+  const dueFor = (record, notice, createdAt = notice?.createdAt) => notice?.state === 'pull_ready'
+    && pullReadyPushDue(store, record, record.task?.taskId, createdAt) ? 0 : noticeDue(notice, createdAt);
+  const deliveryDue = record => recordDeliveryDue(record, (notice, createdAt) => dueFor(record, notice, createdAt));
+
   function workAt(record, namedEvent = false) {
     const hostAt = businessRetryAt(record);
     if (record.state === 'cleaning') return canResumeCleanup(record) ? hostAt : Infinity;
@@ -272,22 +272,26 @@ export function createScopedMonitor({
     const keys = new Set();
     if (!record) return keys;
     for (const report of record.task?.reports ?? []) {
-      if (noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt) <= Date.now()) keys.add('r:' + report.id);
+      if (dueFor(record, report.delivery, report.createdAt ?? report.delivery?.createdAt) <= Date.now()) keys.add('r:' + report.id);
     }
     for (const [id, notice] of Object.entries(record.task?.questionNotices ?? {})) {
-      if (noticeDue(notice) <= Date.now()) keys.add('q:' + id);
+      if (dueFor(record, notice) <= Date.now()) keys.add('q:' + id);
     }
     if (owesFastPoll(record) && workAt(record) <= Date.now()) keys.add('fast');
     return keys;
   }
 
   function pendingInbox() {
-    return new Map((store.pendingSubmissionAgents?.() ?? []).map(({ agentId, dueAt }) => [agentId, dueAt]));
+    return new Map((store.pendingSubmissionAgents?.((agentId, taskId, createdAt) => {
+      const record = store.get(agentId);
+      return record && pullReadyPushDue(store, record, taskId, createdAt);
+    }) ?? []).map(({ agentId, dueAt }) => [agentId, dueAt]));
   }
 
   function pendingCancellation(record) {
     const task = record.task;
-    return task?.cancelRequested === true && (!task.cancelVerified || !task.cancelTreeSettled || task.cancelPending);
+    return task?.cancelRequested === true && terminalRound(record) !== 'failed'
+      && (!task.cancelVerified || !task.cancelTreeSettled || task.cancelPending);
   }
 
   async function deferCapacityWait(record) {
@@ -398,7 +402,21 @@ export function createScopedMonitor({
   /** Tell a listener in this process that a name now owes work. */
   function announceWork(agentId) { wakeWaiters(); try { if (agentId) onWorkQueued(agentId); } catch { /* a hint is never worth failing a call for */ } }
 
-  async function persistRoundFailure(record, view, cause, requestId, { missingCallback = false, exhaustedHandoff = false } = {}) {
+  function wakeParentReaders(record) {
+    wakeWaiters();
+    if (!isHeadlessCli(targetOf(record))) return;
+    for (const child of store.childrenOf(record.agentId)) {
+      if (child.closed) continue;
+      if (deliveryDue(child) <= Date.now() || store.submissionWork(child.agentId, child.task?.taskId).some(row =>
+        row.delivery?.state === 'pull_ready' && pullReadyPushDue(store, child, row.taskId, row.created))) {
+        announceWork(child.agentId);
+      }
+    }
+  }
+
+  async function persistRoundFailure(record, view, cause, requestId, {
+    missingCallback = false, interrupted = false, exhaustedHandoff = false,
+  } = {}) {
     const task = record.task;
     if (!task || task.cancelRequested) return false;
     const { code, message } = safeError(cause);
@@ -442,7 +460,7 @@ export function createScopedMonitor({
             || store.openQuestions(previous).unanswered > 0)) return false;
         if (callbackImpossible && previous.task.dispatches.find(dispatch => dispatch.requestId === requestId)?.expired) return false;
         // A supplement committed after the last drain still owns the zero-exit handoff.
-        if (missingCallback && (store.hasUndeliveredCliSupplement(previous, requestId)
+        if ((missingCallback || interrupted) && (store.hasUndeliveredCliSupplement(previous, requestId)
             || store.readCliHandoff(previous))) return false;
       }
       if ((modelSource || callbackImpossible) && request?.state === 'failed') request.failure = failure;
@@ -465,7 +483,7 @@ export function createScopedMonitor({
         throw error;
       }
     } else saved = saveFailure();
-    if (saved) wakeWaiters();
+    if (saved) wakeParentReaders(record);
     else if (headless && !exhaustedHandoff) announceWork(record.agentId);
     return saved;
   }
@@ -605,8 +623,9 @@ export function createScopedMonitor({
       const observedStopped = entry.view?.running === false && !entry.view.stale && !entry.view.observationError
         && (tree == null ? !own.running && !parents.has(child.agentId) && !managedReader(store, child)
           : tree.settled === true && tree.running === false && !tree.stale && !tree.observationError && !hasLiveNodes(tree));
-      const pullReadyBypass = !own.running && !own.stale && !own.tree?.stale && Boolean(child.task) && observedStopped
-        && ['completed', 'failed', 'cancelled'].includes(child.task.state);
+      const childEnded = ['completed', 'failed', 'cancelled'].includes(child.task?.state);
+      const stoppedDelivery = childEnded && stoppedHeadlessDelivery(child, entry.view ?? {});
+      const pullReadyBypass = stoppedDelivery || (!own.running && !own.stale && !own.tree?.stale && observedStopped && childEnded);
       const noticeSettled = notice => terminalNotice(notice) || (pullReadyBypass && notice?.state === 'pull_ready');
       const pendingReports = (child.task?.reports ?? []).some(report => !noticeSettled(report.delivery));
       const pendingQuestions = (entry.view?.questions ?? []).some(question => question.state === 'pending');
@@ -614,9 +633,9 @@ export function createScopedMonitor({
         ? store.submissionWork(child.agentId).some(item => !(item.state === 'consumed' && item.delivery?.state === 'pull_ready'))
         : store.submissionDebt(child.agentId) > 0;
       const childActive = ACTIVE.has(child.state) && !(pullReadyBypass && child.state === 'delivery_pending');
-      const busy = hasSubmissionDebt || childActive || (Boolean(child.task) && (!observedStopped || pendingReports || pendingQuestions
-        || child.state === 'cleanup_failed'
-        || !['completed', 'failed', 'cancelled'].includes(child.task.state)));
+      const busy = hasSubmissionDebt || childActive || (Boolean(child.task)
+        && (!(observedStopped || stoppedDelivery) || pendingReports || pendingQuestions
+          || child.state === 'cleanup_failed' || !childEnded));
       const childSettled = !busy && (!child.task || (entry.view?.capturedAt && entry.view.tree?.settled === true)
         || pullReadyBypass);
       settled = settled && childSettled;
@@ -921,6 +940,7 @@ export function createScopedMonitor({
     // belongs to something else and is left exactly as it is.
     stopRecheck(record);
     if (changed) store.save(record);
+    wakeParentReaders(record);
     // The final a finished round still owes is settled by the same code a live round uses,
     // from one read-only observation: nothing is dispatched here and nothing waits for a
     // send. A tree that cannot be read keeps its notice for the usual delivery path.
@@ -1094,7 +1114,7 @@ export function createScopedMonitor({
         if (deliveryDue(record) <= Date.now()) {
           await deliverReports(record, options);
           await deliverQuestions(record, (record.observation?.questions ?? []).filter(q => q.state === 'pending'
-            && noticeDue(task?.questionNotices?.[q.id] ?? {}) <= Date.now()));
+            && dueFor(record, task?.questionNotices?.[q.id] ?? {}) <= Date.now()));
         }
         return publicResult(record);
       }
@@ -1258,7 +1278,7 @@ export function createScopedMonitor({
         answerDispatchedThisPoll = await dispatchAnswers(record, view);
       }
       const unanswered = (view.questions ?? []).filter(question => question.state === 'pending');
-      await deliverQuestions(record, unanswered.filter(q => noticeDue(task.questionNotices?.[q.id] ?? {}) <= Date.now()));
+      await deliverQuestions(record, unanswered.filter(q => dueFor(record, task.questionNotices?.[q.id] ?? {}) <= Date.now()));
       for (const dispatch of task.dispatches) {
         // An answer registered by this poll is recovered by the next poll: its own
         // proven rejection must not be retried before inspect, cancel or expiry can
@@ -1284,11 +1304,24 @@ export function createScopedMonitor({
       }
       const failedDispatch = task.dispatches.filter(dispatch => !dispatch.reminder).at(-1);
       if (!expiredReadback && !task.cancelRequested && !view.running && (isHeadlessCli(targetOf(record)) || treeSettled(record, view))
-          && (failedDispatch?.state === 'failed' || (rootSummary(view)?.state === 'failed'
+          && (failedDispatch?.state === 'failed' || (failedDispatch?.kind === 'answer'
+            && failedDispatch.state === 'blocked' && failedDispatch.accepted !== true) || (rootSummary(view)?.state === 'failed'
             && (!failedDispatch?.compactSwitchFrom || view.turnFailure?.requestId === failedDispatch.requestId)))) {
         const cause = failedDispatch?.failure ?? failedDispatch?.error
           ?? { code: 'turn-failed', message: rootSummary(view)?.reply ?? 'The turn failed.' };
         if (await persistRoundFailure(record, view, cause, failedDispatch?.requestId ?? task.requestId)) {
+          await notifyFailure(record, 'failed', view, failedDispatch, options);
+          return await settleFinishedRound(record, options);
+        }
+        return publicResult(store.get(record.agentId) ?? record);
+      }
+      if (headless && !task.cancelRequested && !view.running && failedDispatch?.state === 'cancelled'
+          && !task.reports?.some(report => report.final)
+          && !store.hasUndeliveredCliSupplement(record, failedDispatch.requestId) && !store.readCliHandoff(record)) {
+        const cause = { ...failedDispatch.failure,
+          code: failedDispatch.failure?.code ?? 'headless-turn-interrupted',
+          message: failedDispatch.failure?.message ?? 'The CLI exited after an unexpected interruption.' };
+        if (await persistRoundFailure(record, view, cause, failedDispatch.requestId, { interrupted: true })) {
           await notifyFailure(record, 'failed', view, failedDispatch, options);
           return await settleFinishedRound(record, options);
         }
@@ -1773,7 +1806,7 @@ export function createScopedMonitor({
   }
 
   return {
-    invalidateRelease, supersededRead, announceWork, owesWork, observeOwn, observe, ensureWorker,
+    invalidateRelease, supersededRead, announceWork, wakeParentReaders, owesWork, observeOwn, observe, ensureWorker,
     afterTerminal, retainMissingTreeFailure, ensureMonitor, entryTransportRecovered, entryPoll,
     entryResume, entryMonitorScan, entryDrainPolls, entryGc, entryEnsureIdleMonitor, entryFastPollNames,
     entryReleaseWakeAt, entryWake, entryTrySleep, entryClose,

@@ -6,6 +6,7 @@ import {
   sumTwoUsages, assertMemberPath,
 } from './scoped-projections.mjs';
 import { submissionRef } from './roster-store.mjs';
+import { finalReportReady } from './report-delivery.mjs';
 import { actualModelName } from './model-selection.mjs';
 import {
   fullSha, worktreeError, createWorktree, withWorktreeLock, preflightWorktree,
@@ -26,6 +27,7 @@ import {
 
 const preflightBinding = Symbol('run workdir preflight');
 const initialMessage = Symbol('run initial message');
+const runAssignment = Symbol('run assignment');
 // Only the service sets a member's team folder: removing the member deletes it.
 const teamFolderBinding = Symbol('run team folder');
 
@@ -42,7 +44,7 @@ export function createScopedInput({
   effortReceipt, hasModelRequest, context, queryContext, resolveTeamRootOwnerId,
   config, ensureTargetBackend, resolveRequestedPin, nameModelPin, prepare, normalizeRequestedMode,
   saveSupplementReceipt, retainMissingTreeFailure, drainSubmissions, settleDelivery, notifyFailure,
-  requireSettledSubmissions, blockUndelivered, urgentSend, modeUnsupported,
+  requireSettledSubmissions, abandonPreviousDelivery, blockUndelivered, urgentSend, modeUnsupported,
   assertExplicitSelectionForRunning, supplementReceipt, drainSupplements, selectionRequest,
   invalidateRelease, withName, named, callSendUnkeyed, callCreate, callSend, capacityWatermarks,
   teamForOwner, visibleRecords,
@@ -235,10 +237,22 @@ export function createScopedInput({
       ? { model: last.modelSelection, freezeModel: true,
         selectionExplicit: last.selectionExplicit === true,
         ...(last.created ? { requestedAt: last.created } : {}) } : {};
-    const dispatch = await sendDispatch(record, ready.map(answer => answer.continuation).join('\n\n'), 'answer',
-      ready.flatMap(answer => answer.questionIds), queuedAnswer?.requestId ?? last.answerId, view,
-      { ...frozen, nativeAnswerIds: ready.map(answer => answer.answerId) });
+    const priorState = record.state, priorTaskState = task.state;
+    const requestId = queuedAnswer?.requestId ?? last.answerId;
+    let dispatch;
+    try {
+      dispatch = await sendDispatch(record, ready.map(answer => answer.continuation).join('\n\n'), 'answer',
+        ready.flatMap(answer => answer.questionIds), requestId, view,
+        { ...frozen, nativeAnswerIds: ready.map(answer => answer.answerId) });
+    } catch (error) {
+      dispatch = task.dispatches.find(entry => entry.requestId === requestId);
+      if (!answerDispatchFailed(dispatch)) throw error;
+    }
     if (!dispatch) return undefined;
+    if (answerDispatchFailed(dispatch) && !task.cancelRequested) {
+      record.state = priorState;
+      task.state = priorTaskState;
+    }
     // The answer's own inspect row must carry the route the native write actually took.
     // A later poll cannot reconstruct which turn received the text from the name state.
     for (const answer of ready) {
@@ -268,6 +282,12 @@ export function createScopedInput({
         : 'The question was already consumed or is no longer pending, so this answer was not sent.' };
   }
 
+  const answerDispatchFailed = dispatch => ['failed', 'blocked'].includes(dispatch?.state) && dispatch.accepted !== true;
+  const answerDispatchError = (record, answer, dispatch) => ({
+    name: record.name, answered: false, state: record.state, answerId: answer.answerId,
+    error: safeError(dispatch.failure ?? dispatch.error ?? { code: 'dispatch-failed', message: 'The answer could not be delivered.' }),
+  });
+
   async function answerLocked(record, message, answerId, { questionIds, modelSelection } = {}) {
     if (!record.task || record.closed || record.task.cancelRequested) throw new Error('This subagent has no open task waiting for an answer.');
     // A finished round cannot be answered: its question is only information by then.
@@ -287,8 +307,13 @@ export function createScopedInput({
           || !questionIds.every(id => existing.questionIdsSeen.includes(id)))))) {
       return consumedAnswer(record, view, "question-changed");
     }
-    if (existing?.questionIds) return { name: record.name, answered: true, state: record.state, questionIds: existing.questionIds,
-      answerId: existing.answerId, ...(existing.nativeAnswered ? { delivery: "native-question" } : {}) };
+    if (existing?.questionIds) {
+      const dispatch = record.task.dispatches?.findLast(dispatch => dispatch.kind === 'answer'
+        && (dispatch.requestId === existing.answerId || existing.questionIds.some(id => dispatch.answerIds?.includes(id))));
+      if (answerDispatchFailed(dispatch)) return answerDispatchError(record, existing, dispatch);
+      return { name: record.name, answered: true, state: record.state, questionIds: existing.questionIds,
+        answerId: existing.answerId, ...(existing.nativeAnswered ? { delivery: "native-question" } : {}) };
+    }
     const ordered = store.submissionsInOrder(record.agentId, record.task.taskId)
       .filter(item => item.kind === "ask").map(item => submissionRef(item.id));
     const selected = existing?.questionIdsSeen ?? questionIds ?? [ordered.find(id => pending.some(question => question.id === id))
@@ -346,6 +371,14 @@ export function createScopedInput({
       await ensureWorker(record, { wake: true });
       return { name: record.name, answered: false, state: record.state, answerId: answer.answerId,
         error: { code: 'answer-not-delivered', message: `“${record.name}” had already submitted its final report, so this answer was not delivered. The final report is released to you now; if the work should continue, assign it again with FAC_run.` } };
+    }
+    if (isHeadlessCli(targetOf(record)) && !answer.nativeAnswered && view.running === false
+        && pending.every(question => answer.questionIds?.includes(question.id))) {
+      const dispatch = await dispatchAnswers(record, view);
+      if (answerDispatchFailed(dispatch)) {
+        await ensureWorker(record, { wake: true });
+        return answerDispatchError(record, answer, dispatch);
+      }
     }
     record.state = 'running'; record.task.state = 'running'; store.save(record);
     await ensureWorker(record, { wake: true });
@@ -606,7 +639,8 @@ export function createScopedInput({
     });
   }
 
-  async function entrySendUnkeyed({ name, message, model, effort, mode, priority, defaultPriority, surface, requestId: inputId }, extra, setReceiptOwner) {
+  async function entrySendUnkeyed({ name, message, model, effort, mode, priority, defaultPriority, surface, requestId: inputId,
+    [runAssignment]: assignmentOptions }, extra, setReceiptOwner) {
     store.assertIntakeOpen();
     textMessage(message);
     const requestedMode = normalizeRequestedMode(mode, surface);
@@ -688,56 +722,66 @@ export function createScopedInput({
       retainMissingTreeFailure(record);
       // A terminal row may still have a callback accepted by another process.
       // Fold it into that round before deciding whether this input is a new task.
-      if (!ACTIVE.has(record.state) || terminalRound(record)) {
+      if (!ACTIVE.has(record.state) || terminalRound(record) || record.state === 'delivery_pending') {
         await drainSubmissions(record, { currentOnly: true, readOnDemand: true });
       }
-      let previousReport;
-      if (record.state === 'delivery_pending') {
-        const prior = (record.task?.reports ?? []).filter(report => !report.failure).at(-1);
-        previousReport = prior ? { delivered: prior.delivery.state === 'delivered',
-          summary: compactText(prior.message, 299) } : undefined;
+      const closingError = () => new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+      const finalError = () => new Error('The agent has submitted its final report; wait for delivery or explicitly delete the agent.');
+      const refresh = () => {
+        const latest = store.get(record.agentId);
+        if (!latest || latest.closed || closing.includes(latest.state)) throw closingError();
+        record = latest;
+      };
+      const wasDeliveryPending = record.state === 'delivery_pending';
+      const stopped = Boolean(terminalRound(record));
+      const final = record.task?.reports?.find(report => report.final && !report.failure);
+      if (!stopped && final && !finalReportReady(final)) throw finalError();
+      const previousEnded = Boolean(record.task && (wasDeliveryPending || stopped || record.state === 'idle'));
+      if (wasDeliveryPending || (assignmentOptions && previousEnded)) {
         await settleDelivery(record);
-        // Settling a one-shot agent's final finishes its task and removes the name on
-        // the spot, so the ordinary closing error applies instead of a new dispatch.
-        if (record.closed || !store.get(record.agentId) || closing.includes(record.state)) throw new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
+        refresh();
+      }
+      if (assignmentOptions && record.lifetime === 'once' && (previousEnded || final)) throw closingError();
+      if (assignmentOptions && previousEnded && record.lifetime === 'persistent') {
+        if (!terminalRound(record) && !['idle', 'delivery_pending'].includes(record.state)) throw finalError();
+        const abandoned = abandonPreviousDelivery(record);
+        if (abandoned) await settleDelivery(abandoned);
+        refresh();
+      } else if (!assignmentOptions && wasDeliveryPending) {
         await requireSettledSubmissions(record);
         if (record.state === 'delivery_pending') {
-          // The caller is demonstrably still here (it just called send). Stop
-          // waiting for confirmation, keep the body, and let the new task start.
-          for (const report of record.task?.reports ?? []) {
+          for (const report of record.task.reports ?? []) {
             if (!terminalNotice(report.delivery)) blockUndelivered(report.delivery, 'unconfirmed',
               'A new task was assigned before this report’s delivery was confirmed. Its body is kept.');
           }
           await settleDelivery(record);
-          const latest = store.get(record.agentId);
-          if (!latest || latest.closed || closing.includes(latest.state)) throw new Error('This subagent is closing, has blocked supplements, or is not yet ready.');
-          record = latest;
+          refresh();
         }
-        const latest = store.get(record.agentId);
-        if (latest) record = latest;
-        if (previousReport) previousReport.delivered = previousReport.delivered === true
-          || (record.task?.reports ?? []).filter(report => !report.failure).at(-1)?.delivery.state === 'delivered';
       }
       if (!record.created) throw new Error('This subagent is still connecting; check its list status before sending a task.');
 
-      const stoppedTask = Boolean(terminalRound(record));
+      const prior = wasDeliveryPending && record.task.reports?.findLast(report => !report.failure);
+      const previousReport = prior ? {
+        delivered: prior.delivery?.state === 'delivered', summary: compactText(prior.message, 299),
+      } : undefined;
+      const stoppedTask = Boolean(terminalRound(record) || (assignmentOptions && previousEnded));
       if (!ACTIVE.has(record.state) || stoppedTask) await requireSettledSubmissions(record);
-      const pendingReports = (record.task?.reports ?? []).filter(report => !terminalNotice(report.delivery));
-      // A delivered final can leave an earlier callback in backoff. Keep that
-      // callback on this round until its delivery outcome is recorded.
-      const pendingIdleCallback = record.state === 'idle' && pendingReports.some(report => report.id?.startsWith('submission:'));
-      if ((stoppedTask && pendingReports.length) || pendingIdleCallback) {
-        if (pendingReports.length) await ensureWorker(record, { wake: true });
-        throw new Error('Wait for this task’s submitted reports before reusing the name.');
+      if (!assignmentOptions) {
+        const pendingReports = (record.task?.reports ?? []).filter(report => !terminalNotice(report.delivery));
+        if ((stoppedTask && pendingReports.length) || (record.state === 'idle'
+          && pendingReports.some(report => report.id?.startsWith('submission:')))) {
+          await ensureWorker(record, { wake: true });
+          throw new Error('Wait for this task’s submitted reports before reusing the name.');
+        }
       }
-      if (record.state !== 'idle' && !stoppedTask && record.task?.reports?.some(report => report.final)) {
-        // A final that is still waiting for its tree is still a sealed final. Its
-        // own pending submission must not mask the more specific final-report rule.
-        throw new Error('The agent has submitted its final report; wait for delivery or explicitly delete the agent.');
-      }
+      if (record.state !== 'idle' && !stoppedTask && final) throw finalError();
       const target = targetOf(record);
       if (record.worktreeMerge) throw worktreeError("worktree-busy", "Finish the worktree merge before assigning another turn.");
       const activeTask = record.task && !stoppedTask && ACTIVE.has(record.state);
+      if (activeTask && assignmentOptions?.lifetime && record.lifetime !== assignmentOptions.lifetime) {
+        record.lifetime = assignmentOptions.lifetime;
+        if (!store.save(record)) throw dispatchRefused();
+      }
       if (requestedMode === 'urgent' && activeTask) {
         if (isHeadlessCli(target)) {
           const pin = await resolveRequestedPin(record, request);
@@ -894,7 +938,8 @@ export function createScopedInput({
       const agy = target === 'agy-cli';
       const archivedUsage = agy ? undefined : sumTwoUsages(record.historicalUsage, record.task?.usage);
       const effectivePriority = priorityFor(record);
-      const next = { ...record, state: 'running', observation: undefined, error: undefined,
+      const next = { ...record, lifetime: assignmentOptions?.lifetime ?? record.lifetime,
+        state: 'running', observation: undefined, error: undefined,
         priority: effectivePriority,
         nextAttemptAt: undefined, retryAttempts: 0, sleep: undefined,
         ...(agy ? { historicalUsage: undefined, usage: undefined }
@@ -1200,6 +1245,7 @@ export function createScopedInput({
       ...effortReceipt(result, result.actualEffort ?? null, result.effortAdjustment, result.actualEffortSource),
       ...(result.modelLocked ? { modelLocked: true } : {}),
       ...(result.queued !== undefined ? { queued: result.queued === true } : {}), ...(result.retrying ? { retrying: true } : {}),
+      ...(result.previousReport ? { previousReport: result.previousReport } : {}),
       ...(result.callbackError ? { callbackError: result.callbackError } : {}), ...(result.error ? { error: result.error } : {}) });
     if (existing?.worktreeMerge) throw worktreeError("worktree-busy", "Finish the worktree merge before assigning another turn.");
     if (existing) {
@@ -1214,14 +1260,13 @@ export function createScopedInput({
       checkRunBinding(existing, { target, baseSha,
         workspaceMode: modern ? effectiveWorkspaceMode : undefined });
       await preflightRunWorkspace(owner, parent, { workdir, workspaceMode: effectiveWorkspaceMode, baseSha }, existing);
-      if (wantedLifetime !== undefined) existing = await setLifetime(existing, wantedLifetime);
       const result = await callSend({ name: trimmedName, message, model, effort,
-        mode: requestedMode, priority: forcedPriority, defaultPriority,
+        [runAssignment]: { lifetime: wantedLifetime }, mode: requestedMode, priority: forcedPriority, defaultPriority,
         surface: modern ? CURRENT_SURFACE : surface, requestId }, extra);
       const wakeCmd = result.wakeCmd ?? buildWakeCmd(owner, result.taskKey, { surface, extra });
       return {
         name: existing.name,
-        lifetime: existing.lifetime,
+        lifetime: wantedLifetime ?? existing.lifetime,
         target: boundTarget,
         ...sent(result),
         ...runReceipt(store.get(existing.agentId), result, extra),

@@ -116,7 +116,7 @@ function codexCli() {
 async function team(t, { source = 'claude-desktop', beforeSend, withLead = true } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa-parent-notices-'));
   const config = { workspace: dir, stateDirectory: path.join(dir, 'state'), configFile: path.join(dir, 'config.json'),
-    idleSessionCleanup: false };
+    idleSessionCleanup: false, antigravityColdStartMonitor: false };
   const store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite'));
   const session = claudeSession(beforeSend);
   const cli = codexCli();
@@ -268,17 +268,17 @@ test('a naked wait keeps an active original round pending after it changes reade
   const child = f.named('\u540e\u7aef1');
   const waiting = f.rootWait({ timeoutSeconds: 2 });
   await until(() => f.store.waitHeld(child.agentId, child.task.taskId));
-  await f.addLead();
+  const lead = await f.addLead();
   const peer = new RosterStore(f.store.location);
   try {
-    const moved = peer.reparentAgent(child.agentId, f.named('组长').agentId);
+    const moved = peer.reparentAgent(child.agentId, f.named(lead.name).agentId);
     assert.equal(moved.task.taskId, child.task.taskId);
   } finally { peer.close(); }
   f.service.notifyWait();
   const view = await waiting;
   assert.equal(f.named('\u540e\u7aef1').task.state, 'running');
   assert.deepEqual(view.events, []);
-  assert.deepEqual(view.items, []);
+  assert.deepEqual(view.items.map(item => item.name), [lead.name]);
   assert.equal(view.timedOut, true);
   assert.equal(view.reason, 'timeout');
 });
@@ -644,7 +644,7 @@ test('a settled final submission without a task mirror ends the parent readershi
   assert.ok(f.store.saveSubmissionDelivery(final.submissionId, { state: 'blocked' }));
   const lead = f.named('组长');
   assert.equal(f.store.hasFinalNotice(lead.agentId, lead.task.taskId), false);
-  assert.equal(lead.task.reports.some(report => report.final), false);
+  assert.equal((lead.task.reports ?? []).some(report => report.final), false);
   const question = await f.callback('\u540e\u7aef1', { kind: 'ask', message: '直属上级已交付。' });
   await f.settle('\u540e\u7aef1');
   assert.equal(f.row('\u540e\u7aef1', question.submissionId).delivery.state, 'delivered');

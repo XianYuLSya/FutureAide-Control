@@ -156,10 +156,11 @@ test('D1 final receipts fence progress by owner, recipient, task, agent and inse
     assert.equal(value.delivery.supersededByFinal, final);
     assert.deepEqual(f.peer.get(record.agentId).task.reports.find(report => report.sharedSubmission === id).delivery, value.delivery);
   }
-  for (const id of ['old-round', 'other-owner', 'other-recipient', 'other-agent', 'question', 'blocked', 'in-flight', 'later']) {
+  for (const id of ['old-round', 'other-owner', 'other-recipient', 'other-agent', 'blocked', 'in-flight', 'later']) {
     assert.equal(f.row(id).delivery.supersededByFinal, undefined, id);
   }
-  assert.deepEqual(f.peer.autoCleanupHold(record.agentId), { pending: 6, blocked: 1 });
+  assert.equal(f.row('question').delivery.supersededByFinal, final);
+  assert.deepEqual(f.peer.autoCleanupHold(record.agentId), { pending: 5, blocked: 1 });
 });
 
 test('D1 stored native evidence repairs a legacy row while a synthetic resume delivery stays ineligible', async t => {

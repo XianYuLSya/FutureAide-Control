@@ -6,7 +6,7 @@ import {
   terminalNotice, MISSING_CODEX_TREE, now, receiptProcessIdentity, rootSummary, compactText,
   EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, uid, isPullOwner, CONFIRM_ABSENCE_AFTER_MS, targetOf,
   publicResult, treeSettled, bareReportId, releaseDueFinals, attributedChanges, treeCoverage, publicTree,
-  isHeadlessCli, ACTIVE, effectiveTrustedCaller, textMessage, managedReader, readsMemberNotices,
+  isHeadlessCli, blocksParentFinal, pullReadyPushDue, effectiveTrustedCaller, textMessage, managedReader, readsMemberNotices,
 } from './scoped-projections.mjs';
 import { open, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -210,7 +210,7 @@ export function createScopedReports({
   notifyDesktop, config, claudeInbox, store, codexProbeRegistration, defaultCodexProbe, codexToolsStatus, codexReportReady,
   invalidateRelease, codexOwnerCall, nativeRequest, runtime, claudeBind, ensureWorker, observe,
   afterTerminal, cleanupProof, clearRecord, workspaceDiff, settlementInflight, baselineWrites,
-  wakeWaiters, announceWork,
+  wakeWaiters, wakeParentReaders = wakeWaiters, announceWork,
 }) {
   const notify = notifyDesktop ?? createDesktopToastNotifier();
 
@@ -443,12 +443,15 @@ export function createScopedReports({
     }
   }
 
+  const dueFor = (record, notice, createdAt = notice?.createdAt, taskId = record.task?.taskId) =>
+    notice?.state === 'pull_ready' && pullReadyPushDue(store, record, taskId, createdAt) ? 0 : noticeDue(notice, createdAt);
+
   // The submission owns delivery after absorption too. Current task bodies and
   // archives supply legacy evidence by submission ID, never a second sender.
   async function drainSubmissions(record, { currentOnly = false, readOnDemand = false, dueOnly = false } = {}) {
     if (record.closed || (currentOnly && !record.task)) return;
     const task = record.task;
-    if (store.reconcileFinalDeliveries(record)) mergeDeliveryProofs(task, store.get(record.agentId).task);
+    store.reconcileFinalDeliveries(record);
     // Some old report projections carry a submission ID but no inbox row.
     // Rehydrate them once so their old receipt can be adopted by this sender.
     for (const report of task?.reports ?? []) {
@@ -490,7 +493,7 @@ export function createScopedReports({
       const notice = submissionNotice(item, report?.delivery ?? round?.questionNotices?.[ref]);
       // A final waiting on its tree must still adopt an early settlement or a
       // corrected release deadline. Terminal mirrors retain the normal repair path.
-      if (dueOnly && !terminalNotice(notice) && !notice.waitingForTree && noticeDue(notice) > Date.now()) continue;
+      if (dueOnly && !terminalNotice(notice) && !notice.waitingForTree && dueFor(record, notice, notice.createdAt, item.taskId) > Date.now()) continue;
       let message;
       if (report?.treeRelease) Object.assign(notice, { treeRelease: report.treeRelease, treeReleaseAt: report.treeRelease.deadlineAt, treeReleased: true });
       const mirrorNotice = target => {
@@ -903,7 +906,7 @@ export function createScopedReports({
     if (index < 0) reports.push(failure);
     else reports[index] = failure;
     wakeWaiters();
-    if (!dueOnly || noticeDue(failure.delivery) <= Date.now()) {
+    if (!dueOnly || dueFor(record, failure.delivery) <= Date.now()) {
       await deliver(record, failure.delivery, failure.message, { escalation: true });
     }
   }
@@ -1351,7 +1354,7 @@ export function createScopedReports({
     for (const report of record.task?.reports ?? []) {
       if (dueOnly && record.state === 'cleanup_failed' && !report.failure) continue;
       if (fromSubmission(report.id) || (dueOnly && (!report.final || finalReportReady(report) || report.failure)
-          && noticeDue(report.delivery, report.createdAt ?? report.delivery?.createdAt ?? record.task.startedAt) > Date.now())) {
+          && dueFor(record, report.delivery, report.createdAt ?? report.delivery?.createdAt ?? record.task.startedAt) > Date.now())) {
         if (report.final && !terminalNotice(report.delivery)) finalTerminal = false;
         continue;
       }
@@ -1425,6 +1428,7 @@ export function createScopedReports({
    * so no report is ever written twice.
    */
   async function settleDelivery(record) {
+    store.reconcileFinalDeliveries(record);
     // A shared submission row is the durable owner of a delivery attempt. Bring its
     // current attempt clock into the task mirror before deciding whether the thirty-
     // minute gate or a fresh read-back applies. A terminal projection is never
@@ -1457,9 +1461,55 @@ export function createScopedReports({
         && task.reports.filter(report => report.final).every(report => terminalNotice(report.delivery))) return finishDeliveredReport(record);
   }
 
+  function abandonPreviousDelivery(record) {
+    return writeDeliveryTransaction(() => {
+      const fresh = currentDeliveryRecord(record);
+      if (!fresh) throw pullChanged();
+      const { ownerId, agentId, task } = fresh;
+      store.reconcileFinalDeliveries(fresh);
+      const rows = store.submissionsInOrder(agentId, task.taskId).filter(row => row.ownerId === ownerId);
+      const pending = rows.filter(row => row.state === 'pending' || !terminalNotice(row.delivery));
+      const reports = task.reports ?? [];
+      const questions = task.questionNotices ?? {};
+      if (!pending.length && reports.every(report => terminalNotice(report.delivery))
+          && Object.values(questions).every(terminalNotice)) return;
+      const block = notice => {
+        const blocked = { ...notice };
+        blockUndelivered(blocked, 'unconfirmed',
+          'A new task was assigned before this report’s delivery was confirmed. Its body is kept.');
+        return blocked;
+      };
+      for (const row of rows) {
+        if (row.kind === 'report') store.saveReportBody({ ownerId, agentId, taskId: task.taskId,
+          submissionId: row.id, body: row.message, created: row.created });
+      }
+      for (const report of reports) {
+        if (report.failure) continue;
+        store.saveReportBody({ ownerId, agentId, taskId: task.taskId,
+          submissionId: report.sharedSubmission ?? bareReportId(report.id), body: report.message, created: report.createdAt });
+      }
+      const blocked = new Map();
+      for (const row of pending) {
+        const notice = terminalNotice(row.delivery) ? row.delivery : block(submissionNotice(row));
+        if (!store.saveSubmissionDelivery(row.id, notice, { expected: row.deliveryVersion })) throw pullChanged();
+        blocked.set(row.id, notice);
+        if (row.kind === 'ask') (task.questionNotices ??= {})[submissionRef(row.id)] = notice;
+      }
+      for (const report of reports) {
+        if (!terminalNotice(report.delivery)) report.delivery = blocked.get(report.sharedSubmission ?? bareReportId(report.id))
+          ?? block(report.delivery);
+      }
+      for (const [id, notice] of Object.entries(questions)) {
+        if (!terminalNotice(notice)) questions[id] = block(notice);
+      }
+      if (!store.save(fresh)) throw pullChanged();
+      return fresh;
+    });
+  }
+
   async function requireSettledSubmissions(record) {
     const taskId = record.task?.taskId;
-    if (store.reconcileFinalDeliveries(record)) mergeDeliveryProofs(record.task, store.get(record.agentId).task);
+    store.reconcileFinalDeliveries(record);
     // The shared submission gate is the original one: an unconfirmed write keeps
     // its unknown occupation until its own thirty-minute limit or a terminal state.
     // The tree-release path is separate and must not turn that into a generic debt
@@ -1478,12 +1528,13 @@ export function createScopedReports({
       task.cancelRequested = true;
       task.cancelPending = current.task.cancelPending === true;
     }
-    if (task.cancelRequested && (!task.cancelVerified || task.cancelPending || !task.cancelTreeSettled)) {
+    if (terminalRound(record) !== 'failed' && task.cancelRequested
+        && (!task.cancelVerified || task.cancelPending || !task.cancelTreeSettled)) {
       record.state = task.state = 'running';
       store.save(record);
       return publicResult(record);
     }
-    if (targetOf(record) === 'agy-cli' && record.observation?.running === true) {
+    if (terminalRound(record) !== 'failed' && targetOf(record) === 'agy-cli' && record.observation?.running === true) {
       const latest = await observe(record).catch(() => undefined);
       if (latest?.running !== false) {
         record.state = task.state = 'running';
@@ -1491,7 +1542,7 @@ export function createScopedReports({
         return publicResult(record);
       }
     }
-    task.state = task.cancelRequested ? 'cancelled' : task.result.state;
+    task.state = terminalRound(record) === 'failed' ? 'failed' : task.cancelRequested ? 'cancelled' : task.result.state;
     task.finishedAt ??= now();
     const finalDelivered = task.reports.filter(report => report.final)
       .every(report => report.delivery.state === 'delivered');
@@ -1515,8 +1566,8 @@ export function createScopedReports({
     // Keep the name, task body and notification for the parent; a persistent name
     // returns to idle so it can accept work, and a one-shot stays listed for delete.
     if (!finalDelivered) {
-      record.state = 'idle';
-      store.save(record);
+      record.state = task.state === 'completed' ? 'idle' : task.state;
+      if (store.save(record)) wakeParentReaders(record);
       return afterTerminal(record);
     }
     if (record.lifetime === 'once' && task.state === 'completed' && finalDelivered) {
@@ -1566,7 +1617,7 @@ export function createScopedReports({
       return afterTerminal(record);
     }
     record.state = task.state === 'completed' ? 'idle' : task.state;
-    store.save(record);
+    if (store.save(record)) wakeParentReaders(record);
     return afterTerminal(record);
   }
 
@@ -1627,8 +1678,9 @@ export function createScopedReports({
       delete final.delivery.nextAttemptAt;
     }
     if (final && finalReportReady(final)) {
-      const outcome = task.cancelRequested || task.state === 'cancelled' || rootSummary(view)?.state === 'cancelled' ? 'cancelled'
-        : task.state === 'failed' || rootSummary(view)?.state === 'failed' ? 'failed' : 'completed';
+      const outcome = terminalRound(record) === 'failed' ? 'failed'
+        : task.cancelRequested || task.state === 'cancelled' || rootSummary(view)?.state === 'cancelled' ? 'cancelled'
+          : rootSummary(view)?.state === 'failed' ? 'failed' : 'completed';
       task.result = { state: outcome,
         reply: final.message, changes: attributedChanges(record, view), coverage: treeCoverage(record, view),
         tree: publicTree(record, view), ...(final.treeRelease ? { treeRelease: final.treeRelease } : {}) };
@@ -1636,7 +1688,7 @@ export function createScopedReports({
     }
     // The earlier submission wake can come before the tree is ready. Wake
     // again after committing the readiness proof, before workspace inspection.
-    if (store.save(record) && !wasReady && finalReportReady(final)) wakeWaiters();
+    if (store.save(record) && !wasReady && finalReportReady(final)) wakeParentReaders(record);
     const delivered = await deliverReports(record, { dueOnly });
     if (final && finalReportReady(final)) {
       // Compared only after the tree settled and only once, because polls repeat this
@@ -1697,7 +1749,7 @@ export function createScopedReports({
             const fresh = store.get(agentId);
             if (!fresh || fresh.closed || fresh.task?.taskId !== taskId || fresh.ownerId !== ownerId
                 || !(hasPullFinal(fresh) || store.hasFinalDeliveryReceipt(agentId, ownerId, taskId))) return;
-            if (store.reconcileFinalDeliveries(fresh)) mergeDeliveryProofs(fresh.task, store.get(agentId).task);
+            store.reconcileFinalDeliveries(fresh);
             if (fresh.state === 'idle' && !fresh.task.autoCleanupPending) return;
             if (isHeadlessCli(targetOf(fresh))) {
               try {
@@ -1755,7 +1807,7 @@ export function createScopedReports({
       store.submissionsInOrder(record.agentId, task.taskId));
     const headlessFinished = final && isHeadlessCli(targetOf(record)) && terminalRound(record) === 'completed'
       && record.observation?.running !== true
-      && !store.childrenOf(record.agentId).some(child => !child.closed && ACTIVE.has(child.state));
+      && !store.childrenOf(record.agentId).some(blocksParentFinal);
     if (final && !legacyFinished && !headlessFinished && !finalReportReady(report)
         && !['delivered', 'pull_ready'].includes(row?.delivery?.state)) {
       // A page can show the body before the final is ready to be delivered.
@@ -1795,16 +1847,6 @@ export function createScopedReports({
         coverage: treeCoverage(record, record.observation ?? {}), tree: publicTree(record, record.observation ?? {}),
       };
       task.state = 'completed';
-      const settlingDebt = row && row.state !== undefined
-        && (row.state === 'pending' || row.delivery?.state !== 'delivered') ? 1 : 0;
-      if (record.lifetime === 'persistent' && (legacyFinished || record.state === 'delivery_pending')
-          && store.submissionDebt(record.agentId) === settlingDebt
-          && task.reports.every(entry => terminalNotice(entry.delivery))) {
-        record.state = 'idle';
-        task.finishedAt ??= at;
-      } else if (record.lifetime === 'once' && task.state === 'completed') {
-        task.autoCleanupPending = true;
-      }
     }
     return notice;
   }
@@ -1879,7 +1921,18 @@ export function createScopedReports({
       || (final && row.delivery.pullAck?.ownerId !== owner.ownerId)) && !store.saveSubmissionDelivery(submissionId, notice, {
       expected: row.deliveryVersion, acknowledge: true,
     })) throw pullChanged();
-    if (final) mergeDeliveryProofs(record.task, store.get(record.agentId).task, submissionId);
+    const task = record.task;
+    if (final) {
+      mergeDeliveryProofs(task, store.get(record.agentId).task, submissionId);
+      if (task.state === 'completed' && task.result && !task.cancelRequested
+          && store.submissionDebt(record.agentId, task.taskId) === 0
+          && task.reports.every(entry => terminalNotice(entry.delivery))) {
+        if (record.lifetime === 'persistent') {
+          record.state = 'idle';
+          task.finishedAt ??= notice.deliveredAt;
+        } else if (record.lifetime === 'once') task.autoCleanupPending = true;
+      }
+    }
     if (!store.save(record)) throw pullChanged();
     return true;
   }
@@ -2120,7 +2173,7 @@ export function createScopedReports({
     beginCodexReports, readParentSubmissions, readCodexReportStatus, finishReports, deliverReports,
     finishDeliveredReport, drainSubmissions, deliver, deliverQuestions, waitForTree, notifyFailure,
     acknowledgePulledDeliveries, returnChannel, codexToolsDiagnostics, readCodexToolsStatus,
-    settleDelivery, requireSettledSubmissions, blockUndelivered, entryFeedbackScope,
+    settleDelivery, requireSettledSubmissions, abandonPreviousDelivery, blockUndelivered, entryFeedbackScope,
     entrySubmitCallerFeedback, entrySubmitManagedFeedback, entrySubmitToParent, entryFlushSettlements,
     entryHandleCliSubmission,
   };

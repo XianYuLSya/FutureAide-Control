@@ -113,7 +113,7 @@ function workerCandidate(record, hasSupplement) {
   const task = record.task ?? {};
   const pick = (value, keys) => Object.fromEntries(keys.filter(key => value?.[key] != null)
     .map(key => [key, value[key]]));
-  const notice = value => ({ ...pick(value, ['state', 'nextAttemptAt', 'transportNextAttemptAt', 'treeReleaseAt']),
+  const notice = value => ({ ...pick(value, ['state', 'createdAt', 'nextAttemptAt', 'transportNextAttemptAt', 'treeReleaseAt']),
     ...(value?.waitingForTree ? { waitingForTree: true } : {}) });
   const reports = (task.reports ?? []).map(report => ({
     ...pick(report, ['id', 'createdAt']), final: Boolean(report.final),
@@ -128,7 +128,7 @@ function workerCandidate(record, hasSupplement) {
     ['kind', 'state', 'accepted', 'nextAttemptAt', 'transportNextAttemptAt', 'compactSwitchFrom']));
   const questions = (record.observation?.questions ?? []).filter(question => question.state === 'pending');
   return {
-    ...pick(record, ['agentId', 'ownerId', 'sessionId', 'state', 'target', 'updatedAt', 'closed', 'callbackBlocked',
+    ...pick(record, ['agentId', 'ownerId', 'parentAgentId', 'sessionId', 'state', 'target', 'updatedAt', 'closed', 'callbackBlocked',
       'nextAttemptAt', 'transportNextAttemptAt', 'cleanupDestroyIntent', 'nativeDestroyed', 'autoCleanupClosed',
       'cleanupRosterTicket', 'cleanupReadRetries', 'retryAttempts', 'cleanupSingleOnly', 'lifetime']),
     ...(record.sleep ? { sleep: { ...record.sleep } } : {}),
@@ -2187,6 +2187,7 @@ export class RosterStore {
       return this.db.prepare(`WITH queued AS MATERIALIZED (
         SELECT agent, task FROM supplements WHERE status IN ('queued','sending','unknown')
       ) SELECT id AS agentId, owner AS ownerId, json_extract(body,'$.sessionId') AS sessionId,
+        json_extract(body,'$.parentAgentId') AS parentAgentId,
         json_extract(body,'$.target') AS target,
         json_extract(body,'$.state') AS state, json_extract(body,'$.closed') AS closed, json_extract(body,'$.callbackBlocked') AS callbackBlocked,
         json_extract(body,'$.sleep') AS sleep, json_extract(body,'$.task.taskId') AS taskId,
@@ -2207,7 +2208,7 @@ export class RosterStore {
         (SELECT json_group_array(json_object('kind',d.value->>'kind','state',d.value->>'state','accepted',d.value->>'accepted',
           'nextAttemptAt',d.value->>'nextAttemptAt','transportNextAttemptAt',d.value->>'transportNextAttemptAt','compactSwitchFrom',d.value->>'compactSwitchFrom'))
           FROM json_each(body,'$.task.dispatches') d) AS dispatches,
-        (SELECT json_group_object(q.value->>'id',json_object('state',n.value->>'state',
+        (SELECT json_group_object(q.value->>'id',json_object('state',n.value->>'state','createdAt',n.value->>'createdAt',
           'nextAttemptAt',n.value->>'nextAttemptAt','transportNextAttemptAt',n.value->>'transportNextAttemptAt'))
           FROM json_each(body,'$.observation.questions') q LEFT JOIN json_each(body,'$.task.questionNotices') n ON n.key=q.value->>'id'
           WHERE q.value->>'state'='pending' AND q.value->>'id' IS NOT NULL) AS notices, json_extract(body,'$.nextAttemptAt') AS nextAttemptAt,
@@ -2401,7 +2402,7 @@ export class RosterStore {
           else (record.task.reports ??= []).push(saved);
         }
         for (const [id, notice] of Object.entries(prior.task.questionNotices ?? {})) {
-          if (expiredQuestionNotice(notice)) (record.task.questionNotices ??= {})[id] = notice;
+          if (expiredQuestionNotice(notice) || notice.supersededByFinal) (record.task.questionNotices ??= {})[id] = notice;
         }
       }
       this.#hideExpiredQuestions(record);
@@ -2576,10 +2577,9 @@ export class RosterStore {
       AND json_type(body,'$.task.preemption') IS NULL
       AND json_extract(body,'$.task.preemptionEpoch') IS ?
       AND json_extract(body,'$.task.dispatches[#-1].requestId') IS ?
-      -- A round whose thread cannot be found was already marked failed: cancelling it
-      -- would only pull it back to running for a tree no read can confirm.
-      AND NOT (json_extract(body,'$.state')='failed'
-        AND coalesce(json_extract(body,'$.task.treeUnavailable'),'')='codex-thread-not-found')`)
+      AND coalesce(json_extract(body,'$.state'),'')<>'failed'
+      AND coalesce(json_extract(body,'$.task.state'),'')<>'failed'
+      AND json_extract(body,'$.task.failure') IS NULL`)
       .run(record.agentId, record.ownerId, record.name, record.sessionId, record.task?.taskId,
         record.task?.preemptionEpoch ?? null, record.task?.dispatches?.at(-1)?.requestId ?? null).changes === 1;
     if (changed) this.touched(record.agentId);
@@ -2667,9 +2667,9 @@ export class RosterStore {
       )
       SELECT coalesce(sum(CASE WHEN ${submissionDebtSql('s')} THEN 1 ELSE 0 END),0) AS pending,
         coalesce(sum(CASE WHEN json_extract(s.delivery,'$.state')='blocked'
-          AND NOT (s.kind='report' AND s.final=0 AND s.state='consumed' AND EXISTS (
+          AND NOT (((s.kind='report' AND s.final=0) OR s.kind='ask') AND s.state='consumed' AND EXISTS (
             SELECT 1 FROM submissions AS f WHERE f.id=json_extract(s.delivery,'$.supersededByFinal')
-              AND s.rowid<f.rowid AND ${sameRecipientSql('s', 'f')} AND ${realFinalSql('f')}
+              AND (s.kind='ask' OR s.rowid<f.rowid) AND ${sameRecipientSql('s', 'f')} AND ${realFinalSql('f')}
           )) THEN 1 ELSE 0 END),0) AS blocked
       FROM tree CROSS JOIN submissions AS s ON s.agent=tree.id`).get(agentId);
     // A supplement of any round in this tree is the caller's own text: queued ones are still
@@ -2772,7 +2772,10 @@ export class RosterStore {
   }
   confirmCancel(record, result = {}) {
     const changed = this.db.prepare(`UPDATE agents SET body=json_set(body,'$.task.cancelAccepted',json('true'),'$.task.cancelPending',json(?1))
-      WHERE id=?2 AND owner=?3 AND name=?4 AND ${turnMatches} AND json_extract(body,'$.task.cancelRequested')=1`)
+      WHERE id=?2 AND owner=?3 AND name=?4 AND ${turnMatches} AND json_extract(body,'$.task.cancelRequested')=1
+        AND coalesce(json_extract(body,'$.state'),'')<>'failed'
+        AND coalesce(json_extract(body,'$.task.state'),'')<>'failed'
+        AND json_extract(body,'$.task.failure') IS NULL`)
       .run(result.cancelPending === true ? 'true' : 'false', record.agentId, record.ownerId, record.name, ...turnOf(record)).changes === 1;
     if (changed) this.touched(record.agentId);
     return changed;
@@ -3077,13 +3080,11 @@ export class RosterStore {
       'SELECT 1 FROM wait_holds WHERE agent=? AND task=? AND expires>? AND since<=? LIMIT 1')
       .get(agentId, taskId, at, created));
   }
-  pendingSubmissionAgents() {
+  pendingSubmissionAgents(pullReadyDue) {
     // Earliest notice a name still owes, for whatever round wrote it. A notice of an older
     // round that is waiting for its tree is due at once: that round is over, so an ordinary
     // send may take it now instead of the tree's own six-hour expiry.
-    // A consumed submission in pull_ready state awaits an explicit caller wait/readReport pull
-    // rather than background chat push, so the monitor never spins on it.
-    return this.#pollStatement(`SELECT s.agent AS agentId,
+    const rows = this.#pollStatement(`SELECT s.agent AS agentId,
         min(CASE WHEN s.state='pending' THEN 0
             WHEN s.task<>json_extract(a.body,'$.task.taskId')
               AND json_extract(s.delivery,'$.waitingForTree')=1 THEN 0
@@ -3093,6 +3094,27 @@ export class RosterStore {
       WHERE ${backgroundSubmissionDebt}
         AND coalesce(json_extract(a.body,'$.closed'),0)=0
       GROUP BY s.agent`).all();
+    if (!pullReadyDue) return rows;
+    const due = new Map(rows.map(({ agentId, dueAt }) => [agentId, dueAt]));
+    const readied = this.#pollStatement(`SELECT s.agent AS agentId, s.task AS taskId, s.created
+      FROM submissions AS s JOIN agents AS a ON a.id=s.agent AND a.owner=s.owner
+      JOIN owners AS o ON o.id=s.owner
+      WHERE ${submissionDebtSql('s')} AND s.state='consumed' AND json_extract(s.delivery,'$.state')='pull_ready'
+        AND coalesce(json_extract(o.body,'$.source'),'') NOT IN ('antigravity','managed-cli')
+        AND coalesce(json_extract(a.body,'$.closed'),0)=0`).all();
+    for (const { agentId, taskId, created } of readied) {
+      if (due.get(agentId) !== 0 && pullReadyDue(agentId, taskId, created)) due.set(agentId, 0);
+    }
+    // A receipt may outlive the process that was going to reconcile its task mirror.
+    const staleFinals = this.#pollStatement(`SELECT DISTINCT a.id AS agentId FROM agents AS a
+      JOIN submissions AS f ON f.agent=a.id AND f.owner=a.owner AND f.task=json_extract(a.body,'$.task.taskId')
+      WHERE json_extract(a.body,'$.state')='delivery_pending' AND coalesce(json_extract(a.body,'$.closed'),0)=0
+        AND f.kind='report' AND f.final=1 AND json_extract(f.delivery,'$.state') IN ('delivered','blocked')
+        AND EXISTS (SELECT 1 FROM json_each(a.body,'$.task.reports') AS r WHERE json_extract(r.value,'$.final')=1
+          AND (json_extract(r.value,'$.sharedSubmission')=f.id OR json_extract(r.value,'$.id') IN (f.id,'submission:'||f.id))
+          AND coalesce(json_extract(r.value,'$.delivery.state'),'') NOT IN ('delivered','blocked'))`).all();
+    for (const { agentId } of staleFinals) due.set(agentId, 0);
+    return [...due].map(([agentId, dueAt]) => ({ agentId, dueAt }));
   }
   /**
    * Every parent message this roster still owes a delivery, in the order it was written.
@@ -3132,33 +3154,48 @@ export class RosterStore {
       .get(agentId, ownerId, taskId, submissionId ?? null, submissionId ?? null));
   }
 
+  #syncTerminalSubmissionNotices(record, rows) {
+    let changed = false;
+    const reports = new Map((record.task.reports ?? []).map(report =>
+      [report.sharedSubmission ?? report.id?.replace(/^submission:/, ''), report]));
+    for (const { id, kind, delivery } of rows) {
+      if (!['delivered', 'blocked'].includes(delivery?.state)) continue;
+      if (kind === 'ask') {
+        const ref = submissionRef(id);
+        const previous = record.task.questionNotices?.[ref];
+        if ((!previous && !delivery.supersededByFinal) || ['delivered', 'blocked'].includes(previous?.state)) continue;
+        (record.task.questionNotices ??= {})[ref] = delivery;
+        changed = true;
+      } else {
+        const report = reports.get(id);
+        if (!report || report.failure || ['delivered', 'blocked'].includes(report.delivery?.state)) continue;
+        report.delivery = delivery;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   // Called inside the same write transaction as the receipt, or recovering a
   // previously delivered final. Unknown writes retain their own read-back path.
   #supersedeProgress(agentId, ownerId, taskId) {
+    const finalFor = `SELECT f.id FROM submissions AS f WHERE ${sameRecipientSql('p', 'f')}
+      AND (p.kind='ask' OR p.rowid<f.rowid) AND ${realFinalSql('f')}`;
     const rows = this.db.prepare(`UPDATE submissions AS p
       SET state='consumed', consumed=coalesce(consumed, ?),
         delivery=json_set(coalesce(delivery,json_object('id','notice-'||p.id,'createdAt',p.created)),
-          '$.state','blocked','$.supersededByFinal',(
-          SELECT f.id FROM submissions AS f WHERE ${sameRecipientSql('p', 'f')}
-            AND p.rowid<f.rowid AND ${realFinalSql('f')} ORDER BY f.rowid LIMIT 1))
-      WHERE p.agent=? AND p.owner=? AND p.task=? AND p.kind='report' AND p.final=0
+          '$.state','blocked','$.supersededByFinal',(${finalFor} ORDER BY f.rowid LIMIT 1))
+      WHERE p.agent=? AND p.owner=? AND p.task=? AND ((p.kind='report' AND p.final=0) OR p.kind='ask')
         AND coalesce(json_extract(p.delivery,'$.state'),'pending') IN ('pending','pull_ready')
-        AND EXISTS (SELECT 1 FROM submissions AS f WHERE ${sameRecipientSql('p', 'f')}
-          AND p.rowid<f.rowid AND ${realFinalSql('f')})
-      RETURNING id,delivery`).all(new Date().toISOString(), agentId, ownerId, taskId);
+        AND EXISTS (${finalFor})
+      RETURNING id,kind,delivery`).all(new Date().toISOString(), agentId, ownerId, taskId);
     if (!rows.length) return false;
     const record = this.get(agentId);
     if (record?.ownerId === ownerId && record.task?.taskId === taskId) {
-      const notices = new Map(rows.map(row => [row.id, JSON.parse(row.delivery)]));
-      let changed = false;
-      for (const report of record.task.reports ?? []) {
-        const id = report.sharedSubmission ?? report.id?.replace(/^submission:/, '');
-        if (!report.final && notices.has(id)) {
-          report.delivery = notices.get(id);
-          changed = true;
-        }
+      const terminal = rows.map(row => ({ ...row, delivery: JSON.parse(row.delivery) }));
+      if (this.#syncTerminalSubmissionNotices(record, terminal) && !this.save(record)) {
+        throw new Error('Task changed while reconciling final delivery.');
       }
-      if (changed && !this.save(record)) throw new Error('Task changed while reconciling final delivery.');
     }
     this.settle(rows.length);
     return true;
@@ -3166,16 +3203,29 @@ export class RosterStore {
 
   reconcileFinalDeliveries(record) {
     const { agentId, ownerId, task } = record;
-    if (!task?.taskId || !this.hasFinalDeliveryReceipt(agentId, ownerId, task.taskId)) return false;
+    if (!task?.taskId) return false;
+    const rows = () => this.submissionsInOrder(agentId, task.taskId).filter(row => row.ownerId === ownerId);
+    const receipt = this.hasFinalDeliveryReceipt(agentId, ownerId, task.taskId);
+    if (!receipt && !this.#syncTerminalSubmissionNotices(record, rows())) return false;
     const reconcile = () => {
-      // Keep the verified receipt usable after this task leaves the current slot.
-      const promoted = this.db.prepare(`UPDATE submissions AS f
-        SET delivery=json_set(delivery,'$.pullAck',json_object('ownerId',owner))
-        WHERE f.agent=? AND f.owner=? AND f.task=?
-          AND NOT coalesce((${realFinalSql('f')}),0) AND ${legacyPullReceiptSql('f')}`)
-        .run(agentId, ownerId, task.taskId).changes;
-      this.settle(promoted);
-      return this.#supersedeProgress(agentId, ownerId, task.taskId);
+      if (!this.stillCurrentTurn(record)) return false;
+      let superseded = false;
+      if (receipt) {
+        // Keep the verified receipt usable after this task leaves the current slot.
+        const promoted = this.db.prepare(`UPDATE submissions AS f
+          SET delivery=json_set(delivery,'$.pullAck',json_object('ownerId',owner))
+          WHERE f.agent=? AND f.owner=? AND f.task=?
+            AND NOT coalesce((${realFinalSql('f')}),0) AND ${legacyPullReceiptSql('f')}`)
+          .run(agentId, ownerId, task.taskId).changes;
+        this.settle(promoted);
+        superseded = this.#supersedeProgress(agentId, ownerId, task.taskId);
+      }
+      const terminal = rows();
+      const fresh = this.get(agentId);
+      this.#syncTerminalSubmissionNotices(record, terminal);
+      if (!this.#syncTerminalSubmissionNotices(fresh, terminal)) return superseded;
+      if (!this.save(fresh)) throw new Error('Task changed while reconciling final delivery.');
+      return true;
     };
     return this.db.isTransaction ? reconcile() : this.#handoverTransaction(reconcile);
   }
@@ -3183,10 +3233,11 @@ export class RosterStore {
   expiredQuestionIds(record) {
     if (!record?.task?.taskId) return new Set();
     const rows = this.db.prepare(`SELECT q.id FROM submissions AS q
-      WHERE q.agent=? AND q.owner=? AND q.task=? AND q.kind='ask' AND ${expiredQuestionSql('q')}`)
+      WHERE q.agent=? AND q.owner=? AND q.task=? AND q.kind='ask'
+        AND (${expiredQuestionSql('q')} OR json_extract(q.delivery,'$.supersededByFinal') IS NOT NULL)`)
       .all(record.agentId, record.ownerId, record.task.taskId);
     return new Set([...rows.map(row => submissionRef(row.id)), ...Object.entries(record.task.questionNotices ?? {})
-      .filter(([, notice]) => expiredQuestionNotice(notice)).map(([id]) => id)]);
+      .filter(([, notice]) => expiredQuestionNotice(notice) || notice.supersededByFinal).map(([id]) => id)]);
   }
 
   #hideExpiredQuestions(record) {

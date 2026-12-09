@@ -3,7 +3,7 @@ import { watch } from 'node:fs';
 import {
   assertMemberPath, waitItem, activeChildCount, terminalRound as taskTerminalRound, failedOrCancelledRound, terminalNotice, compactText, isPullOwner, isHeadlessCli, targetOf, ACTIVE,
   bareReportId, assertName, storedBodyText, effectiveTrustedCaller, sameReportId,
-  answerProjection, ownedTree, managedReader, readsMemberNotices, awaitingNoticeReceipt,
+  answerProjection, ownedTree, managedReader, readsMemberNotices, awaitingNoticeReceipt, blocksParentFinal,
 } from './scoped-projections.mjs';
 import { createHmac, createHash, randomUUID } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -163,7 +163,7 @@ export function legacyAntigravityFinalReady(store, record, submission, submissio
       (!report.failure && (sameReportId(report.id, submission.id) || report.sharedSubmission === submission.id))
       || (!report.final && terminalNotice(report.delivery)))
     && store.submissionWork(record.agentId).every(row => row.id === submission.id)
-    && !store.childrenOf(record.agentId).some(child => !child.closed && ACTIVE.has(child.state));
+    && !store.childrenOf(record.agentId).some(blocksParentFinal);
 }
 
 export function hasRunningDescendants(store, record) {
@@ -198,7 +198,7 @@ export function createScopedWait({
   const ownsRound = (record, ownerId, taskId) =>
     Boolean(record && !record.closed && record.ownerId === ownerId && record.task?.taskId === taskId);
   const unblockedHeadlessFinal = record => isHeadlessCli(targetOf(record))
-    && !store.childrenOf(record.agentId).some(child => !child.closed && ACTIVE.has(child.state));
+    && !store.childrenOf(record.agentId).some(blocksParentFinal);
   const cliHeadlessFinal = record => terminalRound(record) === 'completed'
     && record.observation?.running !== true && unblockedHeadlessFinal(record);
   const readsMember = (owner, record, taskId) => record.ownerId !== owner.ownerId
@@ -403,16 +403,23 @@ export function createScopedWait({
     const mcpWait = currentContract && extra?.mcpWait && timeoutSeconds > 0 && isWakeConversationId(owner.ownerId);
     const caller = mcpWait && JSON.stringify([owner.ownerId, owner.callerAgentId]);
     const lastEmpty = mcpWait && emptyMcpWaits.get(caller);
-    let supplied = parsed?.identity[4] ?? (byKey ? taskKeys : names);
-    if (implicit && after === undefined) {
-      supplied = [...new Set(permittedRecords(owner, extra).filter(record => {
-        if ((record.closed && record.state !== 'cleanup_failed') || !record.task?.taskId || !canSee(record)) return false;
-        const state = terminalRound(record);
-        const pending = hasPendingFinal(owner, record, store.submissionsInOrder(record.agentId, record.task.taskId), true);
-        return pending || ((!state && ACTIVE.has(record.state) && record.state !== 'idle')
-          || (state === 'failed' && ownsFailure(owner, record, record.task.taskId) && !store.waitFailureClaimed(record)));
-      }).map(record => store.taskChainKey(record.agentId, record.task.taskId)).filter(Boolean))];
-    }
+    const implicitKeys = () => permittedRecords(owner, extra).flatMap(record => {
+      const task = record.task;
+      if ((record.closed && record.state !== 'cleanup_failed') || !task?.taskId || !canSee(record)) return [];
+      const state = terminalRound(record);
+      if (!state && ACTIVE.has(record.state)) return store.taskChainKey(record.agentId, task.taskId) ?? [];
+      if (state === 'failed' && ownsFailure(owner, record, task.taskId) && !store.waitFailureClaimed(record)) {
+        return store.taskChainKey(record.agentId, task.taskId) ?? [];
+      }
+      const submissions = store.submissionsInOrder(record.agentId, task.taskId);
+      const pendingFinal = hasPendingFinal(owner, record, submissions, true);
+      const { answered } = answerProjection(task);
+      const pendingAsk = !state && !task.cancelRequested && !task.preemption
+        && submissions.some(row => row.kind === 'ask' && row.ownerId === record.ownerId && !terminalNotice(row.delivery)
+          && !answered.has(submissionRef(row.id))) && ownsDelivery(owner, record, task.taskId);
+      return pendingFinal || pendingAsk ? store.taskChainKey(record.agentId, task.taskId) ?? [] : [];
+    });
+    let supplied = parsed?.identity[4] ?? (implicit ? [] : byKey ? taskKeys : names);
     if (implicit && after !== undefined && !parsed) {
       try {
         parsed = decodeChainCursor(store, owner, after);
@@ -472,6 +479,7 @@ export function createScopedWait({
     signal?.addEventListener('abort', notify, { once: true });
     try {
       bindings ??= selection.map(initialBinding);
+      const selectedKeys = new Set(selection);
       if (new Set(bindings.map(binding => binding.id + '/' + binding.task)).size !== bindings.length && !byKey) {
         throw Object.assign(new Error('Selection contains the same member twice.'), { code: 'invalid-arguments' });
       }
@@ -479,6 +487,18 @@ export function createScopedWait({
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         if (runtime.waitsClosed) throw Object.assign(new Error('The service closed while waiting.'), { code: 'transport-lost' });
         if (managedBinding && !store.managedWaitRecord(managedBinding)) throw unavailable();
+        if (implicit) {
+          for (const key of implicitKeys().sort()) {
+            if (selectedKeys.has(key)) continue;
+            const mapping = resolveKey(key);
+            if (!mapping) continue;
+            bindings.push(keyBinding(key, mapping));
+            selection.push(key);
+            selectedKeys.add(key);
+          }
+          // Identity uses a canonical selection. Bindings retain their order for positions.
+          selection.sort();
+        }
         const items = [], events = [], deliveries = [], rounds = [], heldRounds = [], inFlight = [];
         let blockers = false, settled = 0;
         const emitted = new Set();

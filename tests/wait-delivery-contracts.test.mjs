@@ -109,11 +109,11 @@ test('H1-02 concurrent unnamed any waits project only transaction events', async
   const member = f.seed('member');
   const { key } = member;
   let scanned = 0;
-  const original = f.store.submissionsInOrder.bind(f.store);
+  const original = f.store.taskChainKey.bind(f.store);
   let resolveRead;
   const selected = new Promise(resolve => { resolveRead = resolve; });
-  f.store.submissionsInOrder = (...args) => {
-    if (args[0] === member.record.agentId && ++scanned === 4) resolveRead();
+  f.store.taskChainKey = (...args) => {
+    if (args[0] === member.record.agentId && ++scanned === 2) resolveRead();
     return original(...args);
   };
   const pending = Promise.all([f.wait({ barrier: 'any', timeoutSeconds: 1 }), f.wait({ barrier: 'any', timeoutSeconds: 1 })]);

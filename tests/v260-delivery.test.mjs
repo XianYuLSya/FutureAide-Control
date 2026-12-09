@@ -329,7 +329,7 @@ test('compact CLI claims a backlog of 101 finals and raw can still resume a smal
   assert.deepEqual((await cliWait(f, '--raw', '--after', page.nextCursor)).events, []);
 });
 
-test('raw CLI resumes the original 64 rounds and acknowledges only each visible page', async t => {
+test('raw CLI resumes its original rounds, adds newly available rounds and acknowledges visible pages', async t => {
   const f = await fixture(t);
   await writeFile(f.config.configFile, JSON.stringify(f.config));
   const members = finishTeam(f, 64);
@@ -339,12 +339,12 @@ test('raw CLI resumes the original 64 rounds and acknowledges only each visible 
   const debt = () => members.reduce((sum, { record }) => sum + f.store.submissionDebt(record.agentId), 0);
   assert.equal(debt(), members.length - first.events.length);
   const late = f.seed('added-after-cursor');
-  f.complete(late.record, 'outside the selected rounds');
+  f.complete(late.record, 'Newly available final');
   const next = await cliWait(f, '--raw', '--after', first.nextCursor);
   const returned = [...first.events, ...next.events].map(event => event.taskKey).sort();
-  assert.deepEqual(returned, members.map(member => member.key).sort());
+  assert.deepEqual(returned, [...members, late].map(member => member.key).sort());
   assert.equal(debt(), 0);
-  assert.equal(f.store.submissionDebt(late.record.agentId), 1);
+  assert.equal(f.store.submissionDebt(late.record.agentId), 0);
 });
 
 test('MCP naked wait returns 64 finals and can resume its signed cursor', async t => {
@@ -696,7 +696,7 @@ test('a stale running child in the parent tree does not delay or repeat its fail
   assert.deepEqual(repeated.events, []);
 });
 
-test('naked parallel waits claim a ready result once and preserve their original selection', async t => {
+test('naked parallel waits claim ready results once, including new rounds', async t => {
   for (const raw of [true, false]) {
     await t.test(raw ? 'raw readers can both see the question' : 'compact delivers the question once', async t => {
       const f = await fixture(t);
@@ -715,15 +715,16 @@ test('naked parallel waits claim a ready result once and preserve their original
       const waits = [f.wait(args, f.extra), f.wait(args, f.extra)];
       await Promise.race([frozen.promise, Promise.race(waits).then(() => assert.fail('Both waits must select the active round'))]);
       const c = f.seed('new-after-start');
-      f.complete(c.record, 'Final outside the selection');
+      f.complete(c.record, 'Newly available final');
       const question = f.peer.submitParentMessage(b.record.agentId, { kind: 'ask', message: 'Question B?' });
       const results = await Promise.all(waits);
-      assert.equal(results.flatMap(result => result.events).filter(event => event.message === 'Final A').length, 1);
+      const events = results.flatMap(result => result.events);
+      assert.equal(events.filter(event => event.message === 'Final A').length, 1);
+      assert.equal(events.filter(event => event.taskKey === c.key).length, 1);
       const receivedQuestion = result => result.events.some(event => event.questionId === submissionRef(question.submissionId));
       for (const result of results) {
         if (raw) assert.ok(receivedQuestion(result));
-        assert.ok(!result.items.some(item => item.name === c.record.name));
-        assert.ok(!result.events.some(event => event.taskKey === c.key));
+
       }
       if (!raw) {
         assert.equal(results.filter(receivedQuestion).length, 1);
@@ -735,7 +736,7 @@ test('naked parallel waits claim a ready result once and preserve their original
       const delivered = results.find(receivedQuestion);
       const resumed = await f.wait({ timeoutSeconds: 0, raw, after: delivered.nextCursor }, f.extra);
       assert.deepEqual(resumed.events, []);
-      assert.ok(!resumed.items.some(item => item.name === c.record.name));
+      assert.equal(f.store.submissionDebt(c.record.agentId), 0);
     });
   }
 });

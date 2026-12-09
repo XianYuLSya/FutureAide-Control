@@ -52,7 +52,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { buildCliProxyEnv, publicRouteSummary } from './cli-proxy.mjs';
-import { cliLaunchConfig, resolveCliLaunchRoute } from './config.mjs';
+import { classifyCliFailure, cliCallbackTool } from './cli-transient-retry.mjs';
+import { cliLaunchConfig, resolveCliLaunchRoute, resolveCliTransientConfig } from './config.mjs';
 import { cliLoginGuidance } from './control-errors.mjs';
 import { canResumeClaudeSession, claudeHomeEntries, claudeHomePool, claudeHomesStatePath, homeKey, isHomeReadinessError, noAvailableClaudeHome,
   readClaudeHomesState, resolveClaudeHome, resolveClaudeHomeRoute, selectClaudeHome } from './claude-homes.mjs';
@@ -633,12 +634,34 @@ function contentText(content) {
 
 const AUTH_ERROR = /\b(?:authentication_(?:failed|error)|failed to authenticate|unauthorized|invalid (?:auth(?:entication)? (?:token|credentials)|oauth token)|not (?:logged|signed) in|please run \/login|oauth token (?:has )?(?:expired|revoked))\b/i;
 
+function claudeFailureKind(state, ...diagnostics) {
+  return classifyCliFailure(...diagnostics)
+    ?? (state.deterministicFailure ? 'deterministic' : state.transientFailure ? 'transient' : undefined);
+}
+
+function noteClaudeFailure(state, code, detail, ...diagnostics) {
+  const kind = classifyCliFailure({ code, message: detail }, ...diagnostics);
+  state.failureQuota ??= quotaTurnError(code, detail, { explicitOnly: true });
+  if (kind === 'quota') state.failureQuota ??= quotaTurnError('insufficient_quota');
+  if (kind === 'auth' || AUTH_ERROR.test(code) || AUTH_ERROR.test(detail)) state.failureAuth = true;
+  if (kind === 'transient') state.transientFailure = true;
+  if (kind === 'deterministic') state.deterministicFailure = true;
+  if (quotaTurnError(code, detail)) state.rateLimitRejected = true;
+}
+
+function claudeFailureQuota(state, evidence, kind) {
+  return state.failureQuota ?? (kind === 'quota' ? quotaTurnError('insufficient_quota')
+    : !kind && !state.failureAuth && !AUTH_ERROR.test(evidence)
+      ? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence) : undefined);
+}
+
 export function claudePreSendError(state, stderr, controlError) {
   const evidence = [stderr, controlError?.message, ...(state.rawTail ?? []),
     ...(state.resultIsError ? [state.resultText, ...(state.resultErrors ?? [])] : [])].filter(Boolean).join(' ');
-  const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence);
+  const kind = claudeFailureKind(state, evidence);
+  const quota = claudeFailureQuota(state, evidence, kind);
   if (quota) return { ...quota, notSent: true };
-  if (state.failureAuth || AUTH_ERROR.test(evidence)) {
+  if (state.failureAuth || kind === 'auth' || AUTH_ERROR.test(evidence)) {
     return { code: 'claude-cli-auth-required', message: 'Claude rejected the subscription sign-in before receiving the task.', notSent: true };
   }
   return controlError;
@@ -788,14 +811,13 @@ function applyResultEvent(state, value) {
   if (isError) {
     const code = value.api_error ?? value.api_error_type ?? value.error?.code ?? value.error?.type ?? value.error_code ?? subtype;
     const detail = [value.result, value.error?.message, ...(Array.isArray(value.errors) ? value.errors : [])].filter(Boolean).join(' ');
-    state.failureQuota ??= quotaTurnError(code, detail);
-    if (value.api_error_status === 401 || AUTH_ERROR.test(String(code ?? '')) || AUTH_ERROR.test(detail)) {
-      state.failureAuth = true;
-    }
+    noteClaudeFailure(state, code, detail, value);
   } else {
     // Claude can recover from a rejected request inside the same process.
     delete state.failureQuota;
     delete state.failureAuth;
+    delete state.transientFailure;
+    delete state.deterministicFailure;
     state.rateLimitRejected = false;
   }
   state.lastStep = state.resultIsError
@@ -850,24 +872,27 @@ export function applyClaudeLine(state, line) {
   if (value.type === 'system') { applySystemEvent(state, value); return { kind: 'system' }; }
   if (value.type === 'rate_limit_event') {
     state.rateLimitRejected = value.rate_limit_info?.status === 'rejected';
+    if (state.rateLimitRejected) noteClaudeFailure(state, undefined, '', value.rate_limit_info);
     return { kind: 'other' };
   }
   const businessSession = state.cliSessionId ?? state.sessionId;
   if (value.type === 'user' && state.businessSubmitted === true && state.inputUuid
       && value.uuid === state.inputUuid && value.session_id === businessSession) state.businessAccepted = true;
   if (value.type === 'assistant') {
-    if (value.isReplay !== true && Array.isArray(value.message?.content)
-        && value.message.content.some(part => part?.type === 'mcp_tool_use' || part?.type === 'server_tool_use'
-          || (part?.type === 'tool_use' && !['Read', 'Glob', 'Grep'].includes(part.name)))) {
-      state.toolMayHaveSideEffects = true;
+    if (value.isReplay !== true && Array.isArray(value.message?.content)) {
+      for (const part of value.message.content) {
+        if (!['tool_use', 'mcp_tool_use', 'server_tool_use'].includes(part?.type)) continue;
+        state.toolActivitySeen = true;
+        if (part.type !== 'tool_use' || !['Read', 'Glob', 'Grep'].includes(part.name)) state.toolMayHaveSideEffects = true;
+        if (cliCallbackTool(part.name)) state.callbackToolSeen = true;
+      }
     }
     const error = value.error ?? value.message?.error;
     if (error) {
       clearInFlightWaits(state);
       const code = error?.code ?? error?.type ?? error;
       const detail = [error?.message, contentText(value.message?.content)].filter(Boolean).join(' ');
-      state.failureQuota ??= quotaTurnError(code, detail);
-      if (AUTH_ERROR.test(code) || AUTH_ERROR.test(detail)) state.failureAuth = true;
+      noteClaudeFailure(state, code, detail, error, value);
     }
     if (!error) applyAssistantEvent(state, value);
     return { kind: 'assistant' };
@@ -966,9 +991,10 @@ export function claudeTurnOutcome({ state, exitCode = null, cancelled = false, s
     : '';
   if (exitCode !== 0 || state.resultIsError || !state.resultSeen) {
     const evidence = [stderrTail, ...(state.rawTail ?? []), reported].filter(Boolean).join(' ');
-    const quota = state.failureQuota ?? quotaTurnError(state.rateLimitRejected ? 'rate_limit' : undefined, evidence);
+    const kind = claudeFailureKind(state, evidence);
+    const quota = claudeFailureQuota(state, evidence, kind);
     if (quota) return { state: 'failed', error: quota };
-    if (state.failureAuth || AUTH_ERROR.test(evidence)) {
+    if (state.failureAuth || kind === 'auth' || AUTH_ERROR.test(evidence)) {
       return { state: 'failed', error: { code: 'claude-cli-auth-required',
         message: 'Claude rejected the subscription sign-in' + (reported ? ': ' + reported.slice(0, 600) : '.') } };
     }
@@ -1051,6 +1077,10 @@ async function startClaudeTurnWithSlot(input, deps) {
   const baseEnv = deps.env ?? process.env;
   const prepared = deps.resolveRoute?.prepareTurn ? await deps.resolveRoute.prepareTurn() : { config, resolveRoute: deps.resolveRoute };
   const launchConfig = prepared.config;
+  const transientConfig = resolveCliTransientConfig(launchConfig, baseEnv, {
+    transientRetries: deps.transientRetries ?? input.transientRetries,
+    transientRetryDelayMs: deps.transientRetryDelayMs ?? input.transientRetryDelayMs,
+  });
   const routeConfig = cliLaunchConfig(launchConfig, explicitRoute, 'claude-cli');
   const statePath = input.claudeHomesStatePath ?? deps.claudeHomesStatePath;
   const pool = await claudeHomePool({ config: launchConfig, env: baseEnv, directory: workspace, statePath });
@@ -1159,7 +1189,7 @@ async function startClaudeTurnWithSlot(input, deps) {
     }
     await writeFile(path.join(directory, CLAUDE_TURN_FILES.prompt), message, { encoding: 'utf8' });
     turn = {
-      version: 1, requestId, sessionId: boundSession, resume: boundResume, workspace, name: nameValue ?? null,
+      version: 1, requestId, sessionId: boundSession, callbackSessionId: sessionId, resume: boundResume, workspace, name: nameValue ?? null,
       ...(compactSwitchFrom ? { compactSwitchFrom } : {}),
       command: command.command, prefixArgs: command.prefixArgs,
       args: claudeTurnArguments({
@@ -1173,6 +1203,7 @@ async function startClaudeTurnWithSlot(input, deps) {
       inputUuid: input.stagedControl === true ? randomUUID() : null,
       mcpServer: serverName ?? null,
       route: resolvedRoute, routeConfig,
+      ...transientConfig,
       // An implicit default selects Claude's default Keychain service on macOS.
       ...(pool || launchConfig?.claudeConfigDir || baseEnv.CLAUDE_CONFIG_DIR ? { claudeConfigDir: currentHome } : {}),
       ...(pool ? { claudeHomePool: pool, previousHome: input.previousHome } : {}),
@@ -1216,6 +1247,7 @@ async function startClaudeTurnWithSlot(input, deps) {
     worker = await (deps.spawnWorker ?? startDetachedWorker)(directory, {
       env: workerEnv, route: resolvedRoute, config, managedResources: input.managedResources,
       admission: deps.admission, priority: input.priority, writeBlockReason: input.writeBlockReason,
+      ...(deps.sleep && { sleep: deps.sleep }),
     });
   } catch (error) {
     if (error.notSent === true) throw error;

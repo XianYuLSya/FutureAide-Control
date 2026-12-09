@@ -768,7 +768,7 @@ if (args[0] === '--version') {
       emit({ type: 'error', error });
       emit({ type: 'turn.failed', error });
     } else if (mode === 'delayed-failure') {
-      emit({ type: 'turn.failed', error: { code: 'server_error', message: 'Request rejected' } });
+      emit({ type: 'turn.failed', error: { code: 'invalid_request_error', message: 'Request rejected' } });
       await new Promise(resolve => setTimeout(resolve, 900));
     } else if (mode === 'raw-stderr') {
       console.error("You've hit your usage limit");
@@ -776,11 +776,11 @@ if (args[0] === '--version') {
       console.error('.'.repeat(5000));
     } else if (mode === 'bare-proxy-diagnostic') {
       emit({ type: 'item.completed', item: { type: 'agent_message', text: 'Retry via ${NATIVE_PROXY_USER_INFO}' } });
-      emit({ type: 'turn.failed', error: { code: 'server_error', message: 'Rejected ${NATIVE_PROXY_USER_INFO}' } });
+      emit({ type: 'turn.failed', error: { code: 'invalid_request_error', message: 'Rejected ${NATIVE_PROXY_USER_INFO}' } });
       console.error('Proxy URL: http://${NATIVE_PROXY_USER_INFO}@proxy.example');
     } else if (mode === 'diagnostic') {
       const proxy = '${TEST_PROXY_URL}';
-      emit({ type: 'turn.failed', error: { code: 'server_error',
+      emit({ type: 'turn.failed', error: { code: 'invalid_request_error',
         message: 'Rejected ' + home + ' via ' + proxy + ' ' + process.env.FA_TEST_DIAGNOSTIC } });
       console.log('stdout ' + home.replaceAll('\\\\', '/') + ' via ' + proxy);
       console.error('stderr ' + JSON.stringify(home) + ' via ' + proxy);

@@ -15,7 +15,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildCliProxyEnv, publicRouteSummary, redactProxyCredentials } from './cli-proxy.mjs';
-import { cliLaunchConfig, prepareCliTurnRoute, resolveCliLaunchRoute } from './config.mjs';
+import { classifyCliFailure, cliCallbackTool } from './cli-transient-retry.mjs';
+import { cliLaunchConfig, prepareCliTurnRoute, resolveCliLaunchRoute, resolveCliTransientConfig } from './config.mjs';
 import { previousTurnActivity, quotaTurnError, statusProbeRouteGuard } from './codex-cli-runner.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
 import { headlessWorkerEnvironment, killProcessCage, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
@@ -605,7 +606,32 @@ function pushMessage(state, message) {
 function recordRawLine(state, line) {
   const value = String(line ?? '').trim();
   if (!value) return;
-  state.rawTail = [...(state.rawTail ?? []), value.slice(0, 500)].slice(-20);
+  state.rawTail = [...(state.rawTail ?? []), redactProxyCredentials(value).slice(0, 500)].slice(-20);
+}
+
+export function agyAccountError(code, message, kind = classifyCliFailure({ code, message })) {
+  if (kind === 'auth' || /^(?:401|403|UNAUTHENTICATED|PERMISSION_DENIED|invalid_api_key)$/i.test(code)
+    || /\b(?:UNAUTHENTICATED|invalid[_ ]api[_ ]key|authentication (?:failed|required)|not (?:logged|signed) in|(?:HTTP(?: status(?: code)?)?|status(?: code)?)\s*[:=]?\s*(?:401|403))\b/i.test(message)) {
+    return { code: 'agy-cli-auth-required', message: 'Antigravity CLI authentication is required.' };
+  }
+  if (kind === 'quota' || (kind !== 'transient' && /^(?:RESOURCE_EXHAUSTED|QUOTA_EXCEEDED)$/i.test(code))
+    || /\b(?:insufficient[ _-]quota|quota[ _-]exceeded|exceeded (?:your |the )?(?:current )?quota|out of credits|billing_hard_limit_reached|usage_limit_reached)\b/i.test(message)) {
+    return quotaTurnError('insufficient_quota', message);
+  }
+}
+
+function noteAgyTool(state, ...names) {
+  state.toolMayHaveSideEffects = true;
+  if (names.some(cliCallbackTool)) {
+    state.callbackToolCalled = true;
+  }
+}
+
+function noteAgyFailure(state, code, message, ...diagnostics) {
+  const kind = classifyCliFailure({ code, message }, ...diagnostics);
+  state.accountError ??= agyAccountError(code, message, kind);
+  if (kind === 'transient') state.transientFailure = true;
+  if (kind === 'deterministic') state.deterministicFailure = true;
 }
 
 export function agyCallbackHandshakeError(stderr) {
@@ -740,11 +766,14 @@ export function applyAgyLine(state, line) {
   if (eventType === 'step_update') {
     state.sessionStarted = true;
     if (state.phase === 'starting') state.phase = 'streaming';
-    const cid = value.conversation_id ?? value.step_update?.conversation_id;
+    const cid = value.conversation_id ?? value.conversationId ?? value.step_update?.conversation_id ?? value.step_update?.conversationId;
     if (typeof cid === 'string' && cid.trim()) state.conversationId = cid.trim();
     const step = value.step_update && typeof value.step_update === 'object' ? value.step_update : value;
     const stepType = String(step.step_type ?? (step !== value ? step.type : '') ?? '').trim();
-    const toolName = step.tool_name ?? step.tool ?? step.name ?? step.tool_info?.name ?? null;
+    const tool = step.tool ?? step.tool_info ?? step.toolInfo ?? step.tool_call ?? step.toolCall;
+    const hasCommand = [step.command, step.command_line, step.commandLine, step.cmd, step.CommandLine].some(Boolean);
+    const toolName = step.tool_name ?? step.toolName ?? (typeof tool === 'string' ? tool : undefined)
+      ?? tool?.name ?? tool?.tool_name ?? tool?.toolName ?? tool?.function?.name ?? null;
     const stepKeyRaw = step.step_index !== undefined && step.step_index !== null ? step.step_index
       : value.step_index !== undefined && value.step_index !== null ? value.step_index
       : step.stepIndex !== undefined && step.stepIndex !== null ? step.stepIndex
@@ -781,8 +810,10 @@ export function applyAgyLine(state, line) {
       removeInFlightWait(state, ANONYMOUS_WAIT_ID);
     }
 
-    if (toolName || /tool|command|exec/i.test(stepType)) {
-      const label = String(toolName || stepType || 'tool');
+    if (tool || toolName || isWaitStep || hasCommand || cliCallbackTool(step.name) || /tool|command|exec|shell/i.test(stepType)) {
+      noteAgyTool(state, toolName, step.name, step.tool_name, step.toolName, tool?.name, tool?.tool_name,
+        tool?.toolName, tool?.function?.name, stepType);
+      const label = redactProxyCredentials(toolName || step.name || stepType || 'tool');
       state.lastActivity = state.lastStep = clipLastStep(`tool: ${label}`);
       state.toolCalls ??= [];
       state.toolCalls.push({ name: label.slice(0, 120), state: stepStatus || 'running' });
@@ -806,7 +837,8 @@ export function applyAgyLine(state, line) {
     const res = value.result && typeof value.result === 'object' ? value.result : value;
     const status = typeof res.status === 'string' ? res.status.trim().toUpperCase() : '';
     const error = typeof res.error === 'string' ? res.error : res.error?.message;
-    const isError = res.is_error === true || (typeof error === 'string' && Boolean(error.trim()))
+    const code = res.error?.code ?? res.error?.status ?? res.error?.statusCode ?? res.error_code;
+    const isError = res.is_error === true || code != null || (typeof error === 'string' && Boolean(error.trim()))
       || (status !== '' && !['SUCCESS', 'OK', 'COMPLETED', 'DONE'].includes(status));
     if (!isError && (!status || typeof res.response !== 'string')) return { kind: 'other' };
     if (state.resultSeen) return { kind: 'result' };
@@ -826,7 +858,7 @@ export function applyAgyLine(state, line) {
       : (typeof state._streamingText === 'string' && state._streamingText.trim() ? state._streamingText : '');
     delete state._streamingText;
     if (responseText) {
-      const clipped = bounded(responseText);
+      const clipped = bounded(isError ? redactProxyCredentials(responseText) : responseText);
       state.resultText = clipped.text;
       pushMessage(state, {
         role: 'assistant',
@@ -841,8 +873,8 @@ export function applyAgyLine(state, line) {
       state.turnFailed = true;
       const errMsg = (typeof error === 'string' && error.trim() ? error : responseText)
         || (status ? `Antigravity CLI finished with status ${status}.` : 'Antigravity CLI reported turn failure.');
-      state.failureMessage = errMsg.slice(0, 1200);
-      state.failureQuota ??= quotaTurnError(res.error?.code ?? res.error_code, errMsg);
+      state.failureMessage = redactProxyCredentials(errMsg).slice(0, 1200);
+      noteAgyFailure(state, code ?? status, errMsg, res);
       state.callbackError ??= agyCallbackHandshakeError(errMsg);
       state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     } else {
@@ -867,13 +899,19 @@ export function applyAgyLine(state, line) {
         ? value.error.message
         : (typeof value.message === 'string' ? value.message : 'Antigravity CLI error.'));
     state.turnFailed = true;
-    state.failureMessage = errMsg.slice(0, 1200);
-    state.failureQuota ??= quotaTurnError(value.error?.code ?? value.code, errMsg);
+    state.failureMessage = redactProxyCredentials(errMsg).slice(0, 1200);
+    noteAgyFailure(state, value.error?.code ?? value.error?.status ?? value.error?.statusCode
+      ?? value.error_code ?? value.code ?? value.status, errMsg, value);
     state.callbackError ??= agyCallbackHandshakeError(errMsg);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     return { kind: 'error' };
   }
 
+  if (/^(?:(?:mcp[_.-])?tool|command|shell|exec)(?:[_.-](?:use|call|result|start(?:ed)?|update(?:d)?|end(?:ed)?|execution|completed))?$/i.test(eventType)) {
+    const tool = value[eventType] ?? value.tool ?? value.tool_info ?? value.toolInfo ?? value.tool_call ?? value.toolCall ?? value.command ?? value.item;
+    noteAgyTool(state, value.name, value.tool_name, value.toolName, typeof tool === 'string' ? tool : tool?.name,
+      tool?.tool_name, tool?.toolName, tool?.function?.name);
+  }
   return { kind: 'other' };
 }
 
@@ -887,7 +925,8 @@ function tailText(state, stderrTail) {
 export function agyTurnOutcome({ state, exitCode = null, cancelled = false, stderrTail = '' } = {}) {
   if (cancelled) return { state: 'cancelled' };
   const tail = tailText(state, stderrTail);
-  if (state.failureQuota) return { state: 'failed', error: state.failureQuota };
+  const accountError = state.accountError ?? state.failureQuota ?? agyAccountError(undefined, [stderrTail, ...(state.rawTail ?? [])].join('\n'));
+  if (accountError) return { state: 'failed', error: accountError };
   if (state.callbackError) return { state: 'failed', error: state.callbackError };
   if (state.turnFailed) {
     return {
@@ -959,8 +998,11 @@ async function startAgyTurnWithSlot({
   managedResources,
   priority,
   writeBlockReason,
+  transientRetries,
+  transientRetryDelayMs,
 } = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission,
-  resolveRoute, checkProxy } = {}) {
+  resolveRoute, checkProxy, transientRetries: depsRetries = transientRetries,
+  transientRetryDelayMs: depsRetryDelay = transientRetryDelayMs, sleep } = {}) {
   const spec = normalizeCliSpec(cli);
   if (!spec) throw fail('invalid-cli', 'An Antigravity CLI (agy) path is required.');
   if (!directory || !path.isAbsolute(directory)) throw fail('invalid-turn-dir', 'Turn directory must be an absolute path.');
@@ -971,12 +1013,15 @@ async function startAgyTurnWithSlot({
     throw fail(blocked, `Nothing was dispatched: ${blocked}.`, { terminal: true, notSent: true });
   }
 
-  const { routeConfig, route } = await prepareCliTurnRoute({ target: 'agy-cli', config, inputRoute, env, resolveRoute, checkProxy });
+  const { routeConfig, route, config: launchConfig } = await prepareCliTurnRoute({ target: 'agy-cli', config, inputRoute, env, resolveRoute, checkProxy });
   if (route.ok === false) {
     throw fail(route.code || 'proxy-unavailable', route.error || 'Antigravity CLI proxy route is unavailable.',
       { terminal: true, notSent: true, route: publicRouteSummary(route) });
   }
 
+  const transientConfig = resolveCliTransientConfig(launchConfig, env, {
+    transientRetries: depsRetries, transientRetryDelayMs: depsRetryDelay,
+  });
   const fullPrompt = agyCallbackPrompt({
     name,
     message,
@@ -1022,6 +1067,7 @@ async function startAgyTurnWithSlot({
     agentId: agentId ?? null,
     taskId: taskId ?? null,
     sessionId: sessionId ?? null,
+    callbackSessionId: sessionId ?? null,
     workspace,
     prompt: fullPrompt,
     rawMessage: message,
@@ -1032,6 +1078,7 @@ async function startAgyTurnWithSlot({
     reportConfig: reportConfig ?? null,
     callerEnv: resolvedCallerEnv,
     route, routeConfig,
+    ...transientConfig,
     command: spec.command,
     prefixArgs: spec.prefixArgs,
     startedAt,
@@ -1045,7 +1092,8 @@ async function startAgyTurnWithSlot({
   const workerEnv = headlessWorkerEnvironment(buildCliProxyEnv(managedCliEnv(env), route));
   let worker;
   try {
-    worker = await spawnWorker(directory, { env: workerEnv, route, config, managedResources, admission, priority, writeBlockReason });
+    worker = await spawnWorker(directory, { env: workerEnv, route, config, managedResources, admission, priority,
+      writeBlockReason, ...(sleep && { sleep }) });
   } catch (error) {
     if (!error.notSent && (error.syscall?.startsWith('spawn') || error.code === 'ENOENT')) {
       Object.assign(state, { state: 'failed', phase: 'exited', endedAt: new Date().toISOString(),

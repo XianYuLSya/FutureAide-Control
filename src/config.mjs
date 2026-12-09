@@ -3,6 +3,7 @@ import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/prom
 import { homedir, totalmem } from 'node:os';
 import path from 'node:path';
 import { claudeCallbackReminderMs } from './claude-report-reminder.mjs';
+import { DEFAULT_CLI_TRANSIENT_RETRIES, DEFAULT_CLI_TRANSIENT_RETRY_DELAY_MS } from './cli-transient-retry.mjs';
 import { normalizeProxySpec, resolveCliRoute } from './cli-proxy.mjs';
 import { normalizeProxyLaunch } from './proxy-launch.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
@@ -65,7 +66,26 @@ const claudeHomeFields = ['claudeFallbackHomes', 'claudeHomes', 'claudeHomeCoold
 // Preserve which field supplied the normalized list through profile inheritance.
 const EXPLICIT_CODEX_HOMES = Symbol('explicitCodexHomes');
 const EXPLICIT_CLAUDE_HOMES = Symbol('explicitClaudeHomes');
-const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, ...claudeHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
+const retrySettings = {
+  cliTransientRetries: ['FUTUREAIDE_CLI_TRANSIENT_RETRIES', DEFAULT_CLI_TRANSIENT_RETRIES, 20],
+  cliTransientRetryDelayMs: ['FUTUREAIDE_CLI_TRANSIENT_RETRY_DELAY_MS', DEFAULT_CLI_TRANSIENT_RETRY_DELAY_MS, Number.MAX_SAFE_INTEGER],
+};
+const behaviorFields = ['idleSessionCleanup', 'teamBoard', 'compactSwitchMcpEntry', 'claudeCallbackReminderMs', 'disabledTargets', 'antigravityCallerTokenFile', 'antigravityColdStartMonitor', ...Object.keys(retrySettings), ...cliRouteFields, ...Object.keys(cleanupDefaults), ...resourceFields, ...codexServiceTierFields, ...codexHomeFields, ...claudeHomeFields, 'defaultEffort', 'modelDefaultEfforts', 'presets'];
+
+export function resolveCliTransientConfig(config = {}, env = process.env, { transientRetries, transientRetryDelayMs } = {}) {
+  const settings = {};
+  for (const [field, [variable, fallback, maximum]] of Object.entries(retrySettings)) {
+    const injected = field === 'cliTransientRetries' ? transientRetries : transientRetryDelayMs;
+    const override = env[variable];
+    const value = injected ?? (override === undefined ? (config[field] === undefined ? fallback : config[field])
+      : /^\d+$/.test(override.trim()) ? Number(override) : NaN);
+    if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+      throw new Error((override === undefined ? field : variable) + ' must be an integer between 0 and ' + maximum + '.');
+    }
+    settings[field] = value;
+  }
+  return settings;
+}
 
 export function normalizeDisabledTargets(value) {
   if (!Array.isArray(value)) return [];
@@ -319,6 +339,7 @@ export function matchPreset(assignedName, presets = {}) {
 }
 
 function cliConfig(value, filename, profile) {
+  resolveCliTransientConfig(value, {});
   for (const [field, { min, max }] of Object.entries(resourceLimits)) {
     const limit = value[field];
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < min || limit > max)) {
@@ -486,9 +507,10 @@ export async function loadConfig(filename, profile) {
     return {
       hostBridgeFile: path.join(path.dirname(filename), 'state', 'futureaide-local.json'),
       ...resourceDefaults,
-      ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields, 'compactSwitchMcpEntry']),
+      ...pick(supplied, [...transportFields, ...cliRouteFields, ...resourceFields, ...Object.keys(retrySettings), 'compactSwitchMcpEntry']),
       ...inheritedServiceTiers,
       ...selected,
+      ...resolveCliTransientConfig({ ...supplied, ...selected }),
       ...homeSettings('codexFallbackHomes', EXPLICIT_CODEX_HOMES, envCodexHomes, selected, supplied),
       ...homeSettings('claudeFallbackHomes', EXPLICIT_CLAUDE_HOMES, envClaudeHomes, selected, supplied),
       codexHomeCooldownMs: resolveCodexHomeCooldownMs({ ...supplied, ...selected }),
@@ -524,6 +546,7 @@ export async function loadConfig(filename, profile) {
     workspace: process.cwd(),
     ...resourceDefaults,
     ...supplied,
+    ...resolveCliTransientConfig(supplied),
     ...homeSettings('codexFallbackHomes', EXPLICIT_CODEX_HOMES, envCodexHomes, supplied),
     ...homeSettings('claudeFallbackHomes', EXPLICIT_CLAUDE_HOMES, envClaudeHomes, supplied),
     codexHomeCooldownMs: resolveCodexHomeCooldownMs(supplied),

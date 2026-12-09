@@ -12,6 +12,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { publicRouteSummary, buildCliProxyEnv } from './cli-proxy.mjs';
+import { carryCliAttemptHistory, classifyCliFailure, clearCliAttemptLogs, createTransientRetry, TRANSIENT_RESUME_PROMPT } from './cli-transient-retry.mjs';
 import { cliTurnConfig, resolveCliLaunchRoute } from './config.mjs';
 import { attachCurrentProcessToJobCage, killProcessCage } from './process-cage.mjs';
 import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
@@ -38,8 +39,9 @@ const STDERR_TAIL_BYTES = 4000;
 const STATE_PUBLISH_RETRY_MS = 30000;
 
 function nativeConversationId(event) {
-  return event.conversation_id ?? event.step_update?.conversation_id
-    ?? event.result?.conversation_id ?? event.init?.conversation_id;
+  return event.conversation_id ?? event.conversationId ?? event.step_update?.conversation_id
+    ?? event.step_update?.conversationId ?? event.result?.conversation_id ?? event.result?.conversationId
+    ?? event.init?.conversation_id ?? event.init?.conversationId;
 }
 
 async function readJsonOptional(filename) {
@@ -73,14 +75,13 @@ function addWarning(state, code, error) {
   ];
 }
 
-async function finalize(directory, state, {
+function finalize(state, {
   exitCode,
   cancelled,
   stderrTail = '',
   spawnFailure,
   preflightError,
   completedByProtocol,
-  retryMs,
 }) {
   const outcome = cancelled ? { state: 'cancelled' } : completedByProtocol ? { state: 'ended' } : preflightError
     ? { state: 'failed', error: preflightError }
@@ -106,16 +107,80 @@ async function finalize(directory, state, {
     endedAt: state.endedAt ?? now,
     error: outcome.error ?? null,
   });
-  try {
-    await writeJsonFile(directory, AGY_TURN_FILES.state, state, { retryMs });
-  } catch (error) {
-    if (!isAgyStateFileBusy(error)) throw error;
-    await writeJsonFile(directory, AGY_TURN_FILES.terminal, state);
-  }
-  return { state: outcome.state, exitCode, ...(outcome.error ? { error: outcome.error } : {}) };
+  return state;
 }
 
-export async function runAgyTurn({
+export async function runAgyTurn(options = {}) {
+  const { directory, heartbeatMs = WORKER_HEARTBEAT_MS, statePublishRetryMs = STATE_PUBLISH_RETRY_MS } = options;
+  const readTurn = name => readJsonOptional(path.join(directory, name));
+  let turn = await readTurn(AGY_TURN_FILES.turn);
+  let state = await readInitialState(directory, turn);
+  const retry = createTransientRetry(turn, options);
+  let launched = false;
+  using receipt = await openTurnFinalReceipt(turn, 'agy-cli', {
+    activeManagedRequestId, isCancelledRound,
+    onReadError: () => addWarning(state, 'agy-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
+  });
+  const isCancelled = async () => {
+    const marker = await readTurn(AGY_TURN_FILES.cancel);
+    return marker != null && marker.requestId === (turn.requestId ?? null);
+  };
+  const stop = async snapshot => {
+    if (await isCancelled()) return finalize(snapshot, { exitCode: null, cancelled: true });
+    if (receipt?.found()) return finalize(snapshot, { exitCode: snapshot.exitCode, completedByProtocol: true });
+  };
+  const beforeLaunch = async () => {
+    const stopped = await stop(state);
+    if (stopped) return stopped;
+    if (!launched) {
+      receipt?.beforeLaunch();
+      launched = true;
+    }
+  };
+  const save = async (snapshot, retryMs) => {
+    try { await writeJsonFile(directory, AGY_TURN_FILES.state, snapshot, { retryMs }); }
+    catch (error) {
+      if (!isAgyStateFileBusy(error)) throw error;
+      if (snapshot.phase === 'exited') await writeJsonFile(directory, AGY_TURN_FILES.terminal, snapshot);
+    }
+  };
+  const publish = async snapshot => {
+    await save(snapshot, statePublishRetryMs);
+    return { state: snapshot.state, exitCode: snapshot.exitCode, ...(snapshot.error && { error: snapshot.error }) };
+  };
+  for (;;) {
+    const stopped = await stop(state);
+    if (stopped) return publish(stopped);
+    const { snapshot, transient } = await runAgyAttempt(options, turn, state, receipt, beforeLaunch);
+    if (snapshot.state === 'failed') await stop(snapshot);
+    if (retry.count && snapshot.error?.notSent) snapshot.error = { ...snapshot.error, notSent: false };
+    if (snapshot.state !== 'failed' || !transient || snapshot.callbackToolCalled
+        || snapshot.streamReadFailed || retry.count >= retry.maxRetries) return publish(snapshot);
+
+    const resumeOnly = snapshot.toolMayHaveSideEffects || turn.resumeOnly;
+    const conversationId = resumeOnly ? snapshot.conversationId : turn.resume ? turn.conversationId : null;
+    if (resumeOnly && (typeof conversationId !== 'string' || !conversationId.trim()
+        || (turn.resumeOnly && conversationId !== turn.conversationId))) return publish(snapshot);
+
+    const waiting = { ...snapshot };
+    const waited = await retry.wait({ state: waiting, isCancelled, heartbeatMs, writeState: next => save(next, 0) });
+    snapshot.retryCount = retry.count;
+    if (!waited || await stop(snapshot)) {
+      if (!waited) finalize(snapshot, { exitCode: null, cancelled: true });
+      return publish(snapshot);
+    }
+
+    turn = { ...turn, conversationId, resume: Boolean(conversationId), resumeOnly, args: undefined,
+      compactSwitchFrom: undefined, prompt: resumeOnly ? TRANSIENT_RESUME_PROMPT : turn.prompt };
+    state = carryCliAttemptHistory(createAgyTurnState({
+      ...turn, message: turn.rawMessage, requestedModel: turn.model, requestedEffort: turn.effort,
+    }), snapshot);
+    Object.assign(state, { startedAt: snapshot.startedAt, retryCount: retry.count });
+    await clearCliAttemptLogs(directory, AGY_TURN_FILES);
+  }
+}
+
+async function runAgyAttempt({
   directory,
   spawn: spawnImpl = spawn,
   checkProxy,
@@ -125,9 +190,7 @@ export async function runAgyTurn({
   heartbeatMs = WORKER_HEARTBEAT_MS,
   statePublishRetryMs = STATE_PUBLISH_RETRY_MS,
   env = process.env,
-} = {}) {
-  const turn = JSON.parse(await readFile(path.join(directory, AGY_TURN_FILES.turn), 'utf8'));
-  const state = await readInitialState(directory, turn);
+} = {}, turn, state, receipt, beforeLaunch) {
   let child;
   const cageOptions = () => ({
     pids: Number.isSafeInteger(child?.pid) && child.pid > 0 && child.exitCode == null && child.signalCode == null ? [child.pid] : [],
@@ -139,9 +202,19 @@ export async function runAgyTurn({
     const stopped = await confirmTurnCage(killCage, cageOptions());
     if (!stopped) throw await persistTurnCleanupPending(directory, state, 'agy', 'Antigravity CLI');
   };
+  const complete = (options, snapshot = state) => {
+    snapshot.toolMayHaveSideEffects ||= state.toolMayHaveSideEffects;
+    snapshot.callbackToolCalled ||= state.callbackToolCalled;
+    snapshot.streamReadFailed ||= state.streamReadFailed;
+    const kind = classifyCliFailure(options.stderrTail, ...(state.rawTail ?? []));
+    finalize(snapshot, options);
+    const transient = !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure))
+      && ['agy-cli-turn-failed', 'agy-cli-exit-nonzero', 'agy-cli-no-events', 'agy-cli-result-missing'].includes(snapshot.error?.code);
+    return { snapshot, transient };
+  };
   const finish = async options => {
     await reap();
-    return finalize(directory, state, { ...options, retryMs: statePublishRetryMs });
+    return complete(options);
   };
 
   turn.workerPid = Number.isSafeInteger(process.pid) ? process.pid : (turn.workerPid ?? null);
@@ -166,10 +239,6 @@ export async function runAgyTurn({
   const stdout = await open(path.join(directory, AGY_TURN_FILES.stdout), 'a');
   const stderr = await open(path.join(directory, AGY_TURN_FILES.stderr), 'a+');
   const exitGrace = createWorkerExitGrace();
-  using receipt = await openTurnFinalReceipt(turn, 'agy-cli', {
-    activeManagedRequestId, isCancelledRound,
-    onReadError: () => addWarning(state, 'agy-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
-  });
   let conversationId = turn.resume ? turn.conversationId : undefined;
   const drain = createWorkerStdoutReader(path.join(directory, AGY_TURN_FILES.stdout), {
     state, exitGrace,
@@ -210,7 +279,11 @@ export async function runAgyTurn({
   childEnv.FUTUREAIDE_TURN_DIR = directory;
   childEnv.FUTUREAIDE_RUN_ID = String(turn.requestId || turn.taskId || '');
   const cwd = turn.workspace || directory;
-  receipt?.beforeLaunch();
+  const stopped = await beforeLaunch();
+  if (stopped) {
+    await closeAll();
+    return { snapshot: stopped };
+  }
   try {
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...args], {
       cwd,
@@ -278,6 +351,7 @@ export async function runAgyTurn({
       if (await drain()) pendingState = true;
       if (!state.callbackError) await observeStderr();
     } catch (error) {
+      state.streamReadFailed = true;
       addWarning(state, 'agy-stream-read-failed', error);
     }
     finalReceipt ||= receipt?.found() === true;
@@ -295,8 +369,8 @@ export async function runAgyTurn({
         if (shortDeadline !== Infinity) break;
         return await finishWorkerExitGrace({
           child, killCage, cageOptions, closeAll,
-          publish: async () => finalize(directory, exitGrace.completed,
-            { exitCode: null, cancelled: await cancelled(), completedByProtocol: true, retryMs: 0 }),
+          publish: async () => complete(
+            { exitCode: null, cancelled: await cancelled(), completedByProtocol: true }, exitGrace.completed),
         });
       }
       if (now - lastBeat >= heartbeatMs) {
@@ -316,16 +390,16 @@ export async function runAgyTurn({
       await drain({ final: true });
       await observeStderr();
     } catch (error) {
+      state.streamReadFailed = true;
       addWarning(state, 'agy-stream-read-failed', error);
     }
     finalReceipt ||= receipt?.found() === true;
     const completedByProtocol = finalReceipt || successfulResult();
     const spawnError = result?.spawnError;
-    return await finalize(directory, successfulResult() && completedByProtocol ? exitGrace.completed : state, {
+    return complete({
       exitCode: result?.code ?? null, cancelled: await cancelled(), stderrTail, completedByProtocol,
-      retryMs: statePublishRetryMs,
       ...(spawnError ? { spawnFailure: `The Antigravity CLI could not be started: ${String(spawnError.message ?? spawnError)}` } : {}),
-    });
+    }, successfulResult() && completedByProtocol ? exitGrace.completed : state);
   } finally {
     await closeAll();
   }

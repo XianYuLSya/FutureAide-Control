@@ -22,9 +22,10 @@ import {
   buildCliProxyEnv, findCredentialedProxyUrls, redactConfiguredProxyUrl, redactProxyCredentials,
   publicRouteSummary, splitProxyUrlUserInfo,
 } from './cli-proxy.mjs';
-import { cliLaunchConfig, cliTurnConfig, loadConfig, prepareCliTurnRoute, recheckCliProbeRoute, resolveCliLaunchRoute, resolveCodexFallbackHomes,
+import { cliLaunchConfig, cliTurnConfig, loadConfig, prepareCliTurnRoute, recheckCliProbeRoute, resolveCliLaunchRoute, resolveCliTransientConfig, resolveCodexFallbackHomes,
   resolveCodexHomeCooldownMs, usesExplicitCodexHomes } from './config.mjs';
 import { managedCliEnv } from './managed-cli-policy.mjs';
+import { carryCliAttemptHistory, classifyCliFailure, cliCallbackTool, clearCliAttemptLogs } from './cli-transient-retry.mjs';
 import { attachCurrentProcessToJobCage, headlessWorkerEnvironment, killProcessCage, killVerifiedProcessTree, spawnHeadlessWorker, withWorkerAdmission } from './process-cage.mjs';
 import { replaceStateFile } from './replace-state-file.mjs';
 import { modelTurnError } from './control-errors.mjs';
@@ -32,8 +33,9 @@ import {
   ANONYMOUS_WAIT_ID, addInFlightWait, clearInFlightWaits, isWaitInvocation, removeInFlightWait,
 } from './wait-invocation.mjs';
 
-const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|rate_limit_exceeded|rate_limit_error|hit your limit|out of extra usage|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|(?:hit|reached) your (?:[\w-]+ )?limit|(?:usage|5-hour|weekly) limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
-const CODEX_AUTH_FAILURE = /\b(?:not\s+logged\s+in|needs?\s+a\s+login|codex-cli-auth-required|authentication\s+required|401\s+unauthorized)\b/i;
+const CODEX_QUOTA_PATTERN = /\b(?:insufficient_quota|hit your limit|out of extra usage|no_healthy_account|usage_limit_reached|billing_hard_limit_reached|quota_exceeded|(?:hit|reached) your (?:[\w-]+ )?limit|(?:usage|5-hour|weekly) limit reached|exceeded your current quota|out of credits|plan usage limit)\b/i;
+const CODEX_RATE_LIMIT_PATTERN = /\b(?:rate_limit_exceeded|rate_limit_error)\b/i;
+const CODEX_AUTH_FAILURE = /\b(?:not\s+logged\s+in|needs?\s+a\s+login|codex-cli-auth-required|authentication[_\s](?:required|error)|invalid_api_key|401\s+unauthorized)\b/i;
 const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 
 function validWeeklyReset(at, exhaustedAt) {
@@ -70,9 +72,10 @@ function recordCodexWeeklyReset(state, error, text) {
   return reset;
 }
 
-export function quotaTurnError(code, message) {
+export function quotaTurnError(code, message, { explicitOnly = false } = {}) {
   const error = modelTurnError({ kind: 'error', error: { code, message } });
-  if (code === 'rate_limit' || CODEX_QUOTA_PATTERN.test(error.code) || CODEX_QUOTA_PATTERN.test(code) || CODEX_QUOTA_PATTERN.test(message)) {
+  if (CODEX_QUOTA_PATTERN.test(error.code) || CODEX_QUOTA_PATTERN.test(code) || CODEX_QUOTA_PATTERN.test(message)
+      || (!explicitOnly && (code === 'rate_limit' || CODEX_RATE_LIMIT_PATTERN.test(code) || CODEX_RATE_LIMIT_PATTERN.test(message)))) {
     return { ...error, code: 'insufficient_quota', message: 'The model provider reports insufficient quota.' };
   }
 }
@@ -163,15 +166,9 @@ export async function writeJsonFile(directory, name, value, { retryMs = 0, mode,
   const attempt = codexAttemptState.getStore();
   if ((name === CODEX_TURN_FILES.state || name === CODEX_TURN_FILES.terminal) && typeof value.state === 'string') {
     if (attempt?.directory === directory) {
-      if (await attempt.beforePublish(value)) return;
+      if (await attempt.beforePublish?.(value)) return;
       diagnostics = attempt.diagnostics;
-      if (value.phase === 'exited') {
-        const logProxies = await readDiagnosticLogProxies(directory);
-        if (logProxies.size) {
-          diagnostics = { ...diagnostics,
-            redactProxies: compileProxyRedactor([...diagnostics.proxies, ...logProxies]) };
-        }
-      }
+      if (value.phase === 'exited') diagnostics = await codexAttemptDiagnostics(directory, diagnostics);
     }
     if (!diagnostics) {
       const turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn);
@@ -1147,6 +1144,17 @@ function redactCodexSnapshot(snapshot, diagnostics) {
     if (typeof safe.route.codexHome === 'string') safe.route.codexHome = diagnostics.redactHomes(safe.route.codexHome);
   }
   return safe;
+}
+
+async function codexAttemptDiagnostics(directory, diagnostics) {
+  const logProxies = await readDiagnosticLogProxies(directory);
+  return logProxies.size ? { ...diagnostics,
+    redactProxies: compileProxyRedactor([...diagnostics.proxies, ...logProxies]) } : diagnostics;
+}
+
+export async function carryCodexAttemptHistory(directory, turn, state, previous) {
+  const diagnostics = await codexAttemptDiagnostics(directory, codexDiagnosticContext(turn));
+  return carryCliAttemptHistory(state, redactCodexSnapshot(previous, diagnostics));
 }
 
 export function codexStateDiagnostic(value, state, diagnostics = codexAttemptState.getStore()?.diagnostics, options) {
@@ -2320,6 +2328,8 @@ function appendRawDiagnostic(state, value, raw) {
   if (!safe) return;
   const reset = recordCodexWeeklyReset(state, undefined, value);
   if (reset || CODEX_QUOTA_PATTERN.test(safe)) state.rawQuota ??= quotaTurnError(undefined, reset ? value : safe);
+  if (CODEX_RATE_LIMIT_PATTERN.test(safe)) state.failureRateLimit = true;
+  noteCodexFailureKind(state, classifyCliFailure(value));
   state.rawTail = [...(state.rawTail ?? []), previewRawDiagnostic(safe)].slice(-20);
 }
 
@@ -2390,6 +2400,13 @@ export function createCodexTurnState({
  * Fold one JSONL event from `codex exec --json` into normalized turn state.
  * Unknown or non-JSON lines never throw and are kept in `rawTail`.
  */
+function noteCodexFailureKind(state, kind) {
+  if (kind === 'quota') state.failureQuota ??= quotaTurnError('insufficient_quota');
+  if (kind === 'auth') state.failureAuth = true;
+  if (kind === 'deterministic') state.deterministicFailure = true;
+  if (kind === 'transient') state.transientFailure = true;
+}
+
 export function applyCodexLine(state, line) {
   line = String(line ?? '');
   const separator = line.endsWith('\r') ? '\r\n' : '\n';
@@ -2411,6 +2428,15 @@ export function applyCodexLine(state, line) {
   state.updatedAt = new Date().toISOString();
   state.lastEventAt = state.updatedAt;
   const type = value.type;
+  const tool = value.item ?? value;
+  const toolType = tool.type ?? '';
+  if (/^(?:command_execution|file_change|.*(?:tool_(?:call|use)|function_call))$/.test(toolType)) {
+    state.toolMayHaveSideEffects = true;
+    const names = [tool.tool, tool.tool?.name, tool.name, tool.tool_name, tool.function?.name];
+    if (names.some(cliCallbackTool)) {
+      state.callbackInvoked = true;
+    }
+  }
 
   if (type === 'thread.started' || type === 'session_configured') {
     state.sessionStarted = true;
@@ -2442,8 +2468,6 @@ export function applyCodexLine(state, line) {
   if (type === 'item.completed' || type === 'item.updated' || type === 'item.started') {
     const item = value.item && typeof value.item === 'object' ? value.item : value;
     const itemType = item.type ?? '';
-    // A process or MCP call may already have made changes before its result arrives.
-    if (/^(?:command_execution|file_change|.*_tool_call)$/.test(itemType)) state.toolMayHaveSideEffects = true;
     if (itemType === 'agent_message' || itemType === 'assistant_message') {
       removeInFlightWait(state, ANONYMOUS_WAIT_ID);
       state.lastActivity = state.lastStep = '输出回复中';
@@ -2559,8 +2583,10 @@ export function applyCodexLine(state, line) {
     const nativeError = value.error && typeof value.error === 'object' ? value.error : value;
     if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, nativeError, message);
     const quotaCode = nativeError.type === 'usage_limit_reached' ? nativeError.type : value.error?.code ?? value.code;
-    state.failureQuota ??= quotaTurnError(quotaCode, message);
-    if (CODEX_AUTH_FAILURE.test(value.error?.code ?? value.code) || CODEX_AUTH_FAILURE.test(message)) state.failureAuth = true;
+    state.failureQuota ??= quotaTurnError(quotaCode, message, { explicitOnly: true });
+    if (!state.failureQuota && quotaTurnError(quotaCode, message)) state.failureRateLimit = true;
+    if ([quotaCode, nativeError.type, message].some(detail => CODEX_AUTH_FAILURE.test(detail))) state.failureAuth = true;
+    noteCodexFailureKind(state, classifyCliFailure(nativeError, value, message));
     state.failureMessage = codexStateDiagnostic(message, state).slice(0, 1200);
     state.lastStep = clipLastStep(`错误: ${state.failureMessage}`);
     return { kind: 'error' };
@@ -2589,16 +2615,23 @@ export function codexTurnOutcome({ state, exitCode = null, cancelled = false, st
   if (cancelled) return { state: 'cancelled' };
   const pending = rawDiagnosticContexts.get(state);
   if (pending?.json) flushRawJson(state, pending);
-  if (state.turnFailed || (exitCode !== 0 && !state.turnCompleted)) {
+  const kind = classifyCliFailure(stderrTail);
+  const transient = !state.deterministicFailure && (kind === 'transient' || (!kind && state.transientFailure));
+  if (state.turnFailed || (!state.turnCompleted && (exitCode !== 0 || transient))) {
     if (state.weeklyResetAt === undefined) recordCodexWeeklyReset(state, undefined, stderrTail);
-    state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail);
+    state.failureQuota ??= state.rawQuota ?? quotaTurnError(undefined, stderrTail, { explicitOnly: true })
+      ?? (kind === 'quota' ? quotaTurnError('insufficient_quota') : undefined);
   }
-  if (state.failureQuota && (state.turnFailed || !state.turnCompleted)) {
-    return { state: 'failed', error: state.failureQuota };
+  const authFailed = state.failureAuth || kind === 'auth' || CODEX_AUTH_FAILURE.test(stderrTail);
+  const quota = state.failureQuota ?? (!transient && !state.deterministicFailure && !kind && !authFailed
+    && (state.failureRateLimit || CODEX_RATE_LIMIT_PATTERN.test(stderrTail)) ? quotaTurnError('rate_limit') : undefined);
+  if (quota && (state.turnFailed || !state.turnCompleted)) {
+    return { state: 'failed', error: quota };
   }
+  if (authFailed && (state.turnFailed || !state.turnCompleted)) state.failureAuth = true;
   const tail = codexStateDiagnostic(tailText(state, stderrTail), state).slice(0, 700);
   const failure = state.failureMessage && codexStateDiagnostic(state.failureMessage, state);
-  if (state.turnFailed) {
+  if (state.turnFailed || ((transient || authFailed) && !state.turnCompleted && exitCode === 0)) {
     return {
       state: 'failed',
       error: {
@@ -2705,6 +2738,7 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
   let resume = Boolean(turn.resume && turn.threadId
     && await canResumeCodexThread(home.codexHome, turn.threadId, initial.threadHomes));
   let anyLaunched = false;
+  let previousAttempt;
   for (;;) {
     const codexHome = home.codexHome;
     const route = { ...(pool.baseRoute ?? {}), codexHome };
@@ -2720,6 +2754,10 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       requestedModel: turn.model, requestedEffort: turn.effort }, diagnostics);
     state.startedAt = turn.startedAt;
     state.workerPid = process.pid;
+    if (previousAttempt) {
+      await carryCodexAttemptHistory(directory, { ...turn, route: previousAttempt.route }, state, previousAttempt);
+      state.retryCount = previousAttempt.retryCount ?? 0;
+    }
     if (await readTurnCancellation(directory)) {
       const now = new Date().toISOString();
       await writeJsonFile(directory, CODEX_TURN_FILES.state, {
@@ -2739,11 +2777,10 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
     attempted.add(codexHome);
     if (isRetry) {
       // The worker's reader starts at byte zero on each attempt.
-      await writeFile(path.join(directory, CODEX_TURN_FILES.stdout), '');
-      await writeFile(path.join(directory, CODEX_TURN_FILES.stderr), '');
+      await clearCliAttemptLogs(directory, CODEX_TURN_FILES);
     }
     await writeJsonFile(directory, CODEX_TURN_FILES.turn, {
-      ...turn, workerPid: process.pid, args, route, threadId, resume, prompt, reportConfig,
+      ...turn, workerPid: process.pid, args, route, threadId, resume, prompt, reportConfig, retryCount: state.retryCount,
       callerEnv,
       // The initial attempt already claimed the one-shot compact-switch grant.
       ...(isRetry ? { compactSwitchFrom: undefined } : {}),
@@ -2767,12 +2804,13 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       const proxyNotSent = terminal && snapshot.state === 'failed' && ['proxy-unavailable', 'proxy-required', 'invalid-proxy-config'].includes(snapshot.error?.code)
         && notSent && !snapshot.sessionStarted;
       const canRetry = (quota || authFailed || proxyNotSent) && !snapshot.toolMayHaveSideEffects
+        && !snapshot.callbackInvoked && !snapshot.resumeOnly && !snapshot.streamReadFailed
         && !(await readTurnCancellation(directory));
       if (terminal && notSent && anyLaunched) {
         if (snapshot.notSent === true) snapshot.notSent = false;
         if (snapshot.error?.notSent === true) snapshot.error = { ...snapshot.error, notSent: false };
       }
-      if (!newThread && !quota && !succeeded && !canRetry) return false;
+      if (!newThread && !quota && !authFailed && !succeeded && !canRetry) return false;
       nextHome = await updateCodexHomesState(pool.statePath, state => {
         if (newThread) rememberCodexThread(state, newThread, codexHome);
         const previous = state.exhaustedHomes[codexHome];
@@ -2824,6 +2862,7 @@ async function runCodexHomeTurn(directory, turn, runCodexTurn) {
       await writeJsonFile(directory, CODEX_TURN_FILES.state, deferredState, { retryMs: 3000, diagnostics });
       return;
     }
+    previousAttempt = deferredState;
     home = nextHome;
     resume = false;
   }
@@ -2862,8 +2901,11 @@ async function startCodexTurnWithSlot({
   managedResources,
   priority,
   writeBlockReason,
+  transientRetries,
+  transientRetryDelayMs,
 } = {}, { spawnWorker = defaultSpawnWorker, env = process.env, admission, priority: depsPriority,
-  codexHomesStatePath: depsStatePath, resolveRoute, checkProxy } = {}) {
+  codexHomesStatePath: depsStatePath, resolveRoute, checkProxy,
+  transientRetries: depsRetries = transientRetries, transientRetryDelayMs: depsRetryDelay = transientRetryDelayMs, sleep } = {}) {
   const spec = normalizeCliSpec(cli);
   if (!spec) throw fail('invalid-cli', 'A Codex CLI path is required.');
   if (!directory || !path.isAbsolute(directory)) throw fail('invalid-turn-dir', 'Turn directory must be an absolute path.');
@@ -2888,6 +2930,9 @@ async function startCodexTurnWithSlot({
   const route = inputRoute?.[BASE_CODEX_ROUTE] && inputRoute.codexHome ? { ...baseRoute, codexHome: inputRoute.codexHome } : baseRoute;
   const configFile = config?.configFile || env.FUTUREAIDE_CONFIG;
   const entries = resolveCodexFallbackHomes(launchConfig, env, configFile ? path.dirname(path.resolve(configFile)) : workspace);
+  const transientConfig = resolveCliTransientConfig(launchConfig, env, {
+    transientRetries: depsRetries, transientRetryDelayMs: depsRetryDelay,
+  });
   const routeFailure = failed => fail(failed.code || 'proxy-unavailable',
     failed.error || 'Codex CLI proxy route is unavailable.',
     { terminal: true, notSent: true, route: publicRouteSummary(failed) });
@@ -2952,6 +2997,7 @@ async function startCodexTurnWithSlot({
     agentId: agentId ?? null,
     taskId: taskId ?? null,
     sessionId: sessionId ?? null,
+    callbackSessionId: sessionId ?? null,
     workspace,
     name, compactSwitch,
     ...(typeof presetPrompt === 'string' && presetPrompt.trim() ? { presetPrompt: presetPrompt.trim() } : {}),
@@ -2969,6 +3015,7 @@ async function startCodexTurnWithSlot({
     args,
     callerEnv: resolvedCallerEnv,
     route, routeConfig,
+    ...transientConfig,
     command: spec.command,
     prefixArgs: spec.prefixArgs,
     startedAt,
@@ -2994,6 +3041,7 @@ async function startCodexTurnWithSlot({
       managedResources,
       admission,
       writeBlockReason,
+      ...(sleep && { sleep }),
       ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     });
   } catch (error) {

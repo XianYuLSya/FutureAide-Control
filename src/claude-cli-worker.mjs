@@ -24,16 +24,18 @@
 import { compactSwitchLaunchRefusal, compactSwitchRefusal } from './compact-switch-managed.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, open, readFile, rename } from 'node:fs/promises';
+import { appendFile, open, readFile, rename, truncate, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { publicRouteSummary } from './cli-proxy.mjs';
+import { publicRouteSummary, redactProxyCredentials } from './cli-proxy.mjs';
+import { carryCliAttemptHistory, classifyCliFailure, createTransientRetry, isTransientCliFailure, TRANSIENT_RESUME_PROMPT } from './cli-transient-retry.mjs';
 import { cliTurnConfig, recheckCliProbeRoute, resolveCliLaunchRoute } from './config.mjs';
+import { redact } from './feedback-inbox.mjs';
 import { attachCurrentProcessToJobCage, killProcessCage } from './process-cage.mjs';
 import { activeManagedRequestId, isCancelledRound } from './roster-store.mjs';
 import { openTurnFinalReceipt, watchTurnLines } from './turn-final-receipt.mjs';
-import { createWorkerExitGrace, createWorkerStdoutReader, finishWorkerExitGrace } from './worker-exit-grace.mjs';
+import { confirmTurnCage, createWorkerExitGrace, createWorkerStdoutReader } from './worker-exit-grace.mjs';
 import { watchWorkerExit } from './worker-exit-signal.mjs';
 import {
   claudeLaunchEnvironment, probeClaudeHome,
@@ -42,22 +44,56 @@ import {
   mcpToolName, stopClaudeTree, writeJsonFile,
 } from './claude-cli-runner.mjs';
 
-import { canResumeClaudeSession, homeKey, isHomeReadinessError, noAvailableClaudeHome,
+import { canResumeClaudeSession, homeKey, isHomeReadinessError, noAvailableClaudeHome, resolveClaudeHome,
   selectClaudeHome, updateClaudeHomesState } from './claude-homes.mjs';
 const POLL_MS = 120;
 const STDERR_TAIL_BYTES = 4000;
 const STATE_PUBLISH_RETRY_MS = 30000;
 const CLAUDE_SESSION_HOME_LIMIT = 500;
+const RESUME_PROMPT_FILE = 'prompt.resume.txt';
+const TRANSIENT_OUTCOMES = new Set([
+  'claude-turn-failed', 'claude-exit-nonzero', 'claude-result-missing', 'claude-capabilities-unconfirmed',
+]);
 
 async function archiveAttemptLog(filename, attempt) {
   const destination = filename + '.attempt-' + attempt;
-  for (let retry = 0; ; retry++) {
-    try { return await rename(filename, destination); }
-    catch (error) {
-      if (!isClaudeStateFileBusy(error) || retry === 4) throw error;
-      await delay(20 * (retry + 1));
+  const temporary = destination + '.' + randomUUID() + '.tmp';
+  try {
+    const log = await readFile(filename, 'utf8');
+    const sanitized = log.split(/\r?\n/).map(line => {
+      try {
+        return JSON.stringify(JSON.parse(line, (key, value) => {
+          if (/^(?:authorization|(?:set-)?cookie|(?:api|access|refresh|client)[_-]?(?:key|token|secret)|token|password)$/i.test(key)) return '[redacted]';
+          return typeof value === 'string' ? redact(redactProxyCredentials(value)) : value;
+        }));
+      } catch { return redact(redactProxyCredentials(line)); }
+    }).join('\n');
+    await writeFile(temporary, sanitized, { mode: 0o600, flag: 'wx' });
+    for (let retry = 0; ; retry++) {
+      try { await rename(temporary, destination); break; }
+      catch (error) {
+        if (!isClaudeStateFileBusy(error) || retry === 4) throw error;
+        await delay(20 * (retry + 1));
+      }
     }
+  } finally {
+    await unlink(temporary).catch(() => undefined);
   }
+}
+
+function claudeAttemptTurn(original, { sessionId, resume, home, replay, resumeOnly }) {
+  if (!home && !replay) return { ...original };
+  const args = [...(original.args ?? [])];
+  const index = args.findIndex(arg => arg === '--resume' || arg === '--session-id');
+  args.splice(index < 0 ? args.length : index, index < 0 ? 0 : 2, resume ? '--resume' : '--session-id', sessionId);
+  return {
+    ...original, sessionId, resume, args,
+    callbackSessionId: original.callbackSessionId ?? original.sessionId,
+    ...(home && { claudeConfigDir: home.claudeConfigDir }),
+    ...(replay && { compactSwitchFrom: undefined }),
+    ...(resumeOnly && { resumeOnly: true }),
+    ...(replay && original.stagedControl && { inputUuid: randomUUID() }),
+  };
 }
 
 function claudeActivityContent(event) {
@@ -102,59 +138,100 @@ export async function runClaudeTurn(options = {}) {
   const { directory } = options;
   const original = JSON.parse(await readFile(path.join(directory, CLAUDE_TURN_FILES.turn), 'utf8'));
   const pool = original.claudeHomePool;
-  if (!pool) return runClaudeAttempt(options, original, await readState(directory, original));
-
   const initial = await readState(directory, original);
+  const retry = createTransientRetry(original, options);
   const attempted = new Set();
-  const cancelRequested = async () => (await readJsonOptional(path.join(directory, CLAUDE_TURN_FILES.cancel)))?.requestId === original.requestId;
+  const fileName = name => path.join(directory, name);
+  const cancelRequested = async () => {
+    const marker = await readJsonOptional(fileName(CLAUDE_TURN_FILES.cancel));
+    return marker != null && marker.requestId === (original.requestId ?? null);
+  };
+  const publishRetryMs = options.statePublishRetryMs ?? STATE_PUBLISH_RETRY_MS;
+  const writeState = (state, retryMs = publishRetryMs) => writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs });
+  let attemptNumber = 0;
+  let home;
+  let sessionId = original.sessionId;
+  let resume = original.resume;
+  let resumeOnly = original.resumeOnly === true;
+  let retryHome;
   let anySent = false;
+  let lastTurn;
   let finalState = initial;
-  const publish = async () => publishTerminal(directory, finalState, options.statePublishRetryMs ?? STATE_PUBLISH_RETRY_MS);
+  let receiptState = initial;
+  let receiptStarted = false;
+  using receipt = await openTurnFinalReceipt(original, 'claude-cli', {
+    activeManagedRequestId, isCancelledRound,
+    onReadError: () => addWarning(receiptState, 'claude-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
+  });
+  const publish = () => publishTerminal(directory, finalState, publishRetryMs);
+  const publishCancelled = () => {
+    finalize(finalState, { cancelled: true, exitCode: null });
+    return publish();
+  };
+  const publishReceipt = async () => {
+    finalize(finalState, { completedByProtocol: true, exitCode: finalState.exitCode });
+    return publish();
+  };
+  const canLaunch = async () => {
+    if (await cancelRequested()) return 'cancelled';
+    if (receipt?.found()) return 'receipt';
+    if (receipt && !receiptStarted) {
+      receipt.beforeLaunch();
+      receiptStarted = true;
+    }
+    return null;
+  };
   for (;;) {
-    if (await cancelRequested()) {
-      await finalize(directory, finalState, { cancelled: true, exitCode: null, capture: () => {} });
-      return publish();
-    }
-    const selected = await updateClaudeHomesState(pool.statePath, state => {
-      const home = selectClaudeHome(pool, state, attempted);
-      if (home) {
-        state.activeHome = home.claudeConfigDir;
-        if (homeKey(home.claudeConfigDir) !== homeKey(pool.defaultHome)) state.hasSwitched = true;
+    if (await cancelRequested()) return publishCancelled();
+    if (pool && !home) {
+      const selected = await updateClaudeHomesState(pool.statePath, state => {
+        const home = selectClaudeHome(pool, state, attempted);
+        if (home) {
+          state.activeHome = home.claudeConfigDir;
+          if (homeKey(home.claudeConfigDir) !== homeKey(pool.defaultHome)) state.hasSwitched = true;
+        }
+        return { home, sessionHomes: state.sessionHomes, unavailable: home ? undefined : noAvailableClaudeHome(pool, state) };
+      });
+      home = selected.home;
+      if (!home) {
+        if (!attemptNumber) {
+          const { code, message } = selected.unavailable;
+          finalize(initial, { stopError: { code, message, notSent: true }, exitCode: null });
+        }
+        return publish();
       }
-      return { home, sessionHomes: state.sessionHomes, unavailable: home ? undefined : noAvailableClaudeHome(pool, state) };
-    });
-    const { home } = selected;
-    if (!home) {
-      if (!attempted.size) {
-        const { code, message } = selected.unavailable;
-        await finalize(directory, initial, { stopError: { code, message, notSent: true }, exitCode: null, capture: () => {} });
-      }
-      return publish();
+      resume = (original.resume || attemptNumber > 0) && await canResumeClaudeSession(home.claudeConfigDir, original.sessionId,
+        selected.sessionHomes, original.resume ? original.previousHome : undefined);
+      sessionId = (original.resume || attemptNumber > 0) && !resume ? randomUUID() : original.sessionId;
+      attempted.add(homeKey(home.claudeConfigDir));
     }
-    const retry = attempted.size > 0;
-    const canResume = (original.resume || retry) && await canResumeClaudeSession(home.claudeConfigDir, original.sessionId,
-      selected.sessionHomes, original.resume ? original.previousHome : undefined);
-    const sessionId = (original.resume || retry) && !canResume ? randomUUID() : original.sessionId;
-    const args = [...original.args];
-    const sessionArg = args.indexOf(original.resume ? '--resume' : '--session-id');
-    args.splice(sessionArg, 2, canResume ? '--resume' : '--session-id', sessionId);
-    const turn = { ...original, callbackSessionId: original.sessionId, sessionId, resume: canResume, args, claudeConfigDir: home.claudeConfigDir,
-      ...(retry && { compactSwitchFrom: undefined }) };
+    const turn = claudeAttemptTurn(original, { sessionId, resume, home, replay: attemptNumber > 0, resumeOnly });
     const attemptStarted = Date.now();
-    const state = structuredClone(initial);
-    Object.assign(state, { sessionId, claudeConfigDir: home.claudeConfigDir });
-    if (retry) {
-      // Each reader starts at offset zero. Keep previous attempts for diagnostics.
-      for (const filename of [CLAUDE_TURN_FILES.stdout, CLAUDE_TURN_FILES.stderr]) {
-        const current = path.join(directory, filename);
-        await archiveAttemptLog(current, attempted.size);
+    const state = carryCliAttemptHistory(structuredClone(initial), finalState);
+    Object.assign(state, { sessionId, retryCount: retry.count });
+    if (home) state.claudeConfigDir = home.claudeConfigDir;
+    if (resumeOnly) state.toolActivitySeen = true;
+    if (attemptNumber) {
+      // A notice reader and a new worker fold both start at byte zero for the next attempt.
+      const logs = [CLAUDE_TURN_FILES.stdout, CLAUDE_TURN_FILES.stderr].map(fileName);
+      try {
+        for (const log of logs) await archiveAttemptLog(log, attemptNumber);
+        for (const log of logs) await truncate(log, 0);
+      } catch (error) {
+        addWarning(finalState, 'claude-attempt-archive-failed', redact(redactProxyCredentials(error.message)));
+        return publish();
       }
     }
-    attempted.add(homeKey(home.claudeConfigDir));
-    let cleaned = false;
-    let terminal;
-    const outcome = await runClaudeAttempt(options, turn, state, home, snapshot => { terminal = snapshot; }, ok => { cleaned = ok; });
+    attemptNumber++;
+    receiptState = state;
+    const { outcome, terminal, cleaned, transient, launchBlocked, launchHome } =
+      await runClaudeAttempt(options, turn, state, home, receipt, canLaunch, retryHome);
+    if (launchBlocked) {
+      if (lastTurn) await writeJsonFile(directory, CLAUDE_TURN_FILES.turn, lastTurn, { retryMs: publishRetryMs });
+      return launchBlocked === 'cancelled' ? publishCancelled() : publishReceipt();
+    }
     if (!terminal) return outcome;
+    lastTurn = turn;
     finalState = terminal;
     const notSent = terminal.error?.notSent === true;
     anySent ||= !notSent && terminal.state !== 'cancelled';
@@ -163,8 +240,11 @@ export async function runClaudeTurn(options = {}) {
     const authFailed = terminal.state === 'failed'
       && ['claude-cli-auth-required', 'claude-cli-auth-unsupported'].includes(terminal.error?.code);
     const unavailable = quota || authFailed || (notSent && isHomeReadinessError(terminal.error));
-    const canRetry = unavailable && cleaned && !terminal.toolMayHaveSideEffects && !await cancelRequested();
-    const next = await updateClaudeHomesState(pool.statePath, saved => {
+    const finalReceipt = terminal.state === 'failed' && receipt?.found();
+    const safeToRetry = cleaned && !terminal.callbackToolSeen && !terminal.streamReadFailed && !finalReceipt;
+    if (await cancelRequested()) return publishCancelled();
+    if (finalReceipt) return publishReceipt();
+    const next = pool && await updateClaudeHomesState(pool.statePath, saved => {
       if (!notSent && terminal.sessionStarted && terminal.cliSessionId) {
         const sessions = Object.entries(saved.sessionHomes).filter(([id]) => id !== terminal.cliSessionId);
         sessions.push([terminal.cliSessionId, home.claudeConfigDir]);
@@ -177,14 +257,43 @@ export async function runClaudeTurn(options = {}) {
         const exhaustedAt = Date.now();
         saved.exhaustedHomes[key] = { code: terminal.error.code, exhaustedAt, cooldownUntil: exhaustedAt + pool.cooldownMs };
         const replacement = selectClaudeHome(pool, saved, attempted);
-        if (replacement && homeKey(saved.activeHome) === homeKey(home.claudeConfigDir)) {
+        if (replacement && !resumeOnly && homeKey(saved.activeHome) === homeKey(home.claudeConfigDir)) {
           saved.activeHome = replacement.claudeConfigDir;
           if (homeKey(replacement.claudeConfigDir) !== homeKey(pool.defaultHome)) saved.hasSwitched = true;
         }
         return replacement;
       }
     });
-    if (!canRetry || !next) return publish();
+    if (unavailable) {
+      if (!safeToRetry || !next || resumeOnly || terminal.toolMayHaveSideEffects) return publish();
+      home = undefined;
+      retryHome = undefined;
+      continue;
+    }
+    if (!safeToRetry || !transient || retry.count >= retry.maxRetries) return publish();
+
+    retryHome = launchHome;
+    if (terminal.toolActivitySeen || resumeOnly) {
+      const nativeSession = terminal.cliSessionId ?? (resumeOnly ? sessionId : undefined);
+      if (!nativeSession || (resumeOnly && nativeSession !== sessionId) || !retryHome
+          || !await canResumeClaudeSession(retryHome, nativeSession).catch(() => false)) return publish();
+      sessionId = nativeSession;
+      resume = true;
+      resumeOnly = true;
+      if (!turn.resumeOnly) await writeFile(fileName(RESUME_PROMPT_FILE), TRANSIENT_RESUME_PROMPT, { mode: 0o600 });
+    } else if (!resume) {
+      // A new session may already have a transcript containing the failed input.
+      sessionId = randomUUID();
+    }
+    const waiting = { ...finalState };
+    const waited = await retry.wait({ state: waiting, isCancelled: cancelRequested,
+      heartbeatMs: options.heartbeatMs ?? WORKER_HEARTBEAT_MS, writeState: async () => {
+        try { await writeState(waiting, 0); }
+        catch (error) { if (!isClaudeStateFileBusy(error)) throw error; }
+      } });
+    finalState.retryCount = retry.count;
+    if (!waited) return publishCancelled();
+    if (receipt?.found()) return publishReceipt();
   }
 }
 
@@ -193,20 +302,24 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   pollMs = POLL_MS, heartbeatMs = WORKER_HEARTBEAT_MS,
   killTree = stopClaudeTree,
   killCage = (spawnImpl === spawn && killTree === stopClaudeTree) ? killProcessCage : async () => ({ ok: true, killed: [] }),
-  statePublishRetryMs = STATE_PUBLISH_RETRY_MS, env = process.env } = {}, turn, state, home, capture, recordCleanup) {
+  statePublishRetryMs = STATE_PUBLISH_RETRY_MS, env = process.env } = {}, turn, state, home, receipt, canLaunch, retryHome) {
   let child;
+  let launchHome;
   const cageOptions = () => ({
     pids: Number.isSafeInteger(child?.pid) && child.pid > 0 ? [child.pid] : [],
     turnDir: directory,
     runId: turn.requestId ?? turn.taskId ?? undefined,
     sessionId: turn.sessionId ?? undefined,
   });
-  const finish = async (options, finalState = state) => {
+  const finish = async (options, finalState = state, cleaned, transient = false) => {
     finalState.toolMayHaveSideEffects ||= state.toolMayHaveSideEffects;
-    const outcome = await finalize(directory, finalState, { ...options, retryMs: statePublishRetryMs, capture });
-    const cleanup = await killCage(cageOptions()).catch(() => undefined);
-    recordCleanup?.(cleanup?.ok === true);
-    return outcome;
+    finalState.toolActivitySeen ||= state.toolActivitySeen;
+    finalState.callbackToolSeen ||= state.callbackToolSeen;
+    finalState.streamReadFailed ||= state.streamReadFailed;
+    if (cleaned === undefined) cleaned = (await killCage(cageOptions()).catch(() => undefined))?.ok === true;
+    const outcome = finalize(finalState, options);
+    return { outcome, terminal: finalState, cleaned, launchHome,
+      transient: transient && outcome.state === 'failed' && TRANSIENT_OUTCOMES.has(outcome.error?.code) };
   };
   // This process owns the turn from here on, so it records its own pid before anything else
   // runs: the caller normally writes the same pid right after spawning, but it can die in that
@@ -218,17 +331,13 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   await writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
 
   const fileName = name => path.join(directory, name);
-  const stdin = await open(fileName(CLAUDE_TURN_FILES.prompt), 'r');
-  const stdout = await open(fileName(CLAUDE_TURN_FILES.stdout), 'a');
-  const stderr = await open(fileName(CLAUDE_TURN_FILES.stderr), 'a');
+  const promptFile = fileName(turn.resumeOnly ? RESUME_PROMPT_FILE : CLAUDE_TURN_FILES.prompt);
+  await using stdin = await open(promptFile, 'r');
+  await using stdout = await open(fileName(CLAUDE_TURN_FILES.stdout), 'a');
+  await using stderr = await open(fileName(CLAUDE_TURN_FILES.stderr), 'a');
   const responses = new Map();
   const exitGrace = createWorkerExitGrace();
   const finalGrace = createWorkerExitGrace();
-  const receiptTurn = turn.callbackSessionId ? { ...turn, sessionId: turn.callbackSessionId } : turn;
-  using receipt = await openTurnFinalReceipt(receiptTurn, 'claude-cli', {
-    activeManagedRequestId, isCancelledRound,
-    onReadError: () => addWarning(state, 'claude-final-receipt-read-failed', 'The managed final report inbox could not be read.'),
-  });
   const reportTools = turn.mcpServer
     ? new Set([mcpToolName(turn.mcpServer, 'FAC_report')])
     : undefined;
@@ -251,14 +360,15 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
       }
     },
   });
-  const closeAll = () => {
-    child?.stdin?.destroy();
-    return Promise.allSettled([stdin.close(), stdout.close(), stderr.close(), drain.close()]);
+  await using reader = {
+    async [Symbol.asyncDispose]() {
+      child?.stdin?.destroy();
+      await drain.close();
+    },
   };
 
   const blocked = await compactSwitchLaunchRefusal(turn, 'claude-cli');
   if (blocked) {
-    await closeAll();
     return finish({ exitCode: null, cancelled: false, stopError: compactSwitchRefusal(blocked) });
   }
   const config = await cliTurnConfig(turn, env, 'claude-cli');
@@ -271,26 +381,27 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
         guard: { config, recheck: recheckCliProbeRoute }, findCli: () => ({ command: turn.command, prefixArgs: turn.prefixArgs }) });
       route = probed.route;
     } catch (error) {
-      await closeAll();
       return finish({ exitCode: null, stopError: { code: error.code ?? 'claude-cli-probe-failed', message: error.message, notSent: true } });
-    }
-    if ((await readJsonOptional(fileName(CLAUDE_TURN_FILES.cancel)))?.requestId === turn.requestId) {
-      await closeAll();
-      return finish({ exitCode: null, cancelled: true });
     }
   } else route = await resolveCliLaunchRoute({ target: 'claude-cli', config, route: turn.route, env, checkProxy });
   state.route = publicRouteSummary(route);
   if (!route.ok) {
-    await closeAll();
     return finish({ exitCode: null, cancelled: false, stopError: {
       code: route.code ?? 'proxy-unavailable', notSent: true,
       message: route.error || 'Claude CLI proxy route is unavailable.',
     } });
   }
   const childEnv = claudeLaunchEnvironment(env, route, turn.claudeConfigDir ?? config?.claudeConfigDir, turn.reportConfig?.callerEnv, turn.callerEnv, turn.reportConfig?.env);
+  launchHome = resolveClaudeHome({ env: childEnv });
+  state.claudeConfigDir = turn.claudeConfigDir ?? state.claudeConfigDir ?? launchHome;
+  if (retryHome && homeKey(retryHome) !== homeKey(launchHome)) {
+    return finish({ exitCode: null, stopError: { code: 'claude-cli-retry-home-changed', notSent: true,
+      message: 'The Claude Home changed before the transient retry.' } });
+  }
   childEnv.FUTUREAIDE_TURN_DIR = directory;
   childEnv.FUTUREAIDE_RUN_ID = String(turn.requestId || turn.taskId || '');
-  receipt?.beforeLaunch();
+  const launchBlocked = await canLaunch();
+  if (launchBlocked) return { launchBlocked };
   try {
     // The prompt arrives on stdin: `-p` with no positional prompt reads it from there.
     child = spawnImpl(turn.command, [...(turn.prefixArgs ?? []), ...(turn.args ?? []),
@@ -301,7 +412,6 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
       windowsHide: true,
     });
   } catch (error) {
-    await closeAll();
     return finish({ exitCode: null, cancelled: false,
       spawnFailure: 'The Claude CLI could not be started: ' + String(error?.message ?? error) });
   }
@@ -329,12 +439,14 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   let lastBeat = Date.now();
   let result;
   let initError;
+  let cleaned;
+  let transientControl = false;
   const cancelled = async () => {
     const marker = await readJsonOptional(fileName(CLAUDE_TURN_FILES.cancel));
     return marker?.stopped === true && marker.requestId === (turn.requestId ?? null);
   };
   const refreshFinal = () => {
-    if (!exitGrace.completed && !finalGrace.completed && receipt?.found()) finalGrace.accept(true);
+    if ((!exitGrace.completed || exitGrace.completed.resultIsError) && !finalGrace.completed && receipt?.found()) finalGrace.accept(true);
   };
   const remaining = () => Math.min(exitGrace.remainingMs, finalGrace.remainingMs);
   if (turn.stagedControl) {
@@ -348,7 +460,10 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
         await drain({ force: remaining <= 0 });
         const response = responses.get(id);
         if (response) {
-          if (response.subtype !== 'success') throw new Error(`${subtype}: ${response.error ?? 'refused'}`);
+          if (response.subtype !== 'success') {
+            transientControl = isTransientCliFailure(response.error);
+            throw new Error(`${subtype}: ${response.error?.message ?? response.error ?? 'refused'}`);
+          }
           return response.response ?? {};
         }
         if (remaining <= 0) break;
@@ -380,7 +495,7 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
       state.actualEffort = applied.effort ?? null;
       state.inputUuid = turn.inputUuid;
       await writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
-      const prompt = await readFile(fileName(CLAUDE_TURN_FILES.prompt), 'utf8');
+      const prompt = await readFile(promptFile, 'utf8');
       child.stdin.end(JSON.stringify({ type: 'user', uuid: turn.inputUuid, message: { role: 'user', content: prompt },
         parent_tool_use_id: null, session_id: state.cliSessionId ?? turn.sessionId }) + '\n');
       state.businessSubmitted = true;
@@ -391,7 +506,10 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   for (;;) {
     if (initError) break;
     try { if (await drain()) pendingState = true; }
-    catch (error) { addWarning(state, 'claude-stream-read-failed', error); }
+    catch (error) {
+      state.streamReadFailed = true;
+      addWarning(state, 'claude-stream-read-failed', error);
+    }
     // The first system/init already says whether this CLI may keep running: a permission mode
     // other than the auto mode that was asked for, no mode at all, or a rejected callback server
     // means the turn is wrong, and the model must not keep acting under it. The check is the
@@ -403,18 +521,15 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
     if (remaining() <= 0) {
       result = childExit.result;
       if (result) break;
-      const outcome = await finishWorkerExitGrace({
-        child, killCage, cageOptions, closeAll,
-        publish: async () => {
-          const stopped = await cancelled();
-          const snapshot = exitGrace.completed || state;
-          snapshot.toolMayHaveSideEffects ||= state.toolMayHaveSideEffects;
-          return finalize(directory, snapshot,
-            { exitCode: null, cancelled: stopped, completedByProtocol: Boolean(finalGrace.completed || (exitGrace.completed && !exitGrace.completed.resultIsError)), retryMs: 0, capture });
-        },
-      });
-      recordCleanup?.(true);
-      return outcome;
+      cleaned = await confirmTurnCage(killCage, cageOptions());
+      result = childExit.result ?? { code: null };
+      if (!cleaned && !childExit.result) {
+        addWarning(state, 'claude-cli-stop-unconfirmed', 'The Claude CLI process cage could not be reaped.');
+        state.heartbeatAt = new Date().toISOString();
+        await writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
+        return { outcome: { state: 'running', exitCode: null } };
+      }
+      break;
     }
     if (now - lastBeat >= heartbeatMs) {
       lastBeat = now;
@@ -439,17 +554,18 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
         'The Claude CLI did not stop after system/init reported ' + initError.code + '; the turn stays open so a cancel can stop this tree.');
       state.heartbeatAt = new Date().toISOString();
       await writeJsonFile(directory, CLAUDE_TURN_FILES.state, state, { retryMs: statePublishRetryMs });
-      await closeAll();
-      return { state: 'running', exitCode: null, error: initError };
+      return { outcome: { state: 'running', exitCode: null, error: initError } };
     }
   }
 
   // The CLI may flush its final result line just before it dies, and that line may have no
   // trailing newline: drain everything that is left before deciding the outcome.
   try { await drain({ final: true }); }
-  catch (error) { addWarning(state, 'claude-stream-read-failed', error); }
+  catch (error) {
+    state.streamReadFailed = true;
+    addWarning(state, 'claude-stream-read-failed', error);
+  }
   if (!initError) refreshFinal();
-  await closeAll();
 
   if (result.spawnError && !exitGrace.completed) {
     return await finish({ exitCode: null, cancelled: false,
@@ -462,8 +578,12 @@ async function runClaudeAttempt({ directory, spawn: spawnImpl = spawn, sleep = d
   const completed = !stopped && !initError && Boolean(finalGrace.completed
     || (exitGrace.completed && !exitGrace.completed.resultIsError && !exitedQuota));
   const finalState = stopped || initError ? state : exitGrace.completed || state;
+  const kind = classifyCliFailure(stderrTail, ...(state.rawTail ?? []), initError,
+    ...(state.resultIsError ? [state.resultText, ...(state.resultErrors ?? [])] : []));
+  const transient = !state.deterministicFailure && (kind === 'transient'
+    || (!kind && (transientControl || state.transientFailure === true)));
   return await finish({ exitCode: result.code ?? null,
-    cancelled: stopped, completedByProtocol: completed, stderrTail, stopError: initError }, finalState);
+    cancelled: stopped, completedByProtocol: completed, stderrTail, stopError: initError }, finalState, cleaned, transient);
 }
 
 async function readJsonOptional(filename) {
@@ -475,7 +595,7 @@ function addWarning(state, code, error) {
   state.warnings = [...(state.warnings ?? []), { code, message: String(error?.message ?? error).slice(0, 400) }];
 }
 
-async function finalize(directory, state, { exitCode, cancelled, stderrTail = '', spawnFailure, stopError, completedByProtocol, retryMs, capture }) {
+function finalize(state, { exitCode, cancelled, stderrTail = '', spawnFailure, stopError, completedByProtocol }) {
   const outcome = cancelled ? { state: 'cancelled' } : completedByProtocol ? { state: 'ended' } : spawnFailure
     ? { state: 'failed', error: { code: 'claude-cli-spawn-failed',
       message: spawnFailure.slice(0, 700) + ' The turn never reached the model.' } }
@@ -495,11 +615,7 @@ async function finalize(directory, state, { exitCode, cancelled, stderrTail = ''
     exitCode, updatedAt: now, heartbeatAt: now,
     endedAt: state.endedAt ?? now, error: outcome.error ?? null,
   });
-  if (capture) {
-    capture(state);
-    return { state: state.state, exitCode: state.exitCode, ...(state.error && { error: state.error }) };
-  }
-  return publishTerminal(directory, state, retryMs);
+  return outcome;
 }
 
 async function publishTerminal(directory, state, retryMs) {

@@ -34,7 +34,7 @@ async function setup(t, ...scenarios) {
     await writeJson(path.join(home, '.credentials.json'), { claudeAiOauth: { accessToken: 'fixture-only' } });
   }
   const statePath = path.join(workspace, 'claude-homes-state.json');
-  const config = { cliRoutes: { 'claude-cli': 'direct' }, claudeConfigDir: homes[0],
+  const config = { cliRoutes: { 'claude-cli': 'direct' }, claudeConfigDir: homes[0], cliTransientRetryDelayMs: 0,
     claudeFallbackHomes: homes.slice(1), claudeHomeCooldownMs: 1800000 };
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(FUTUREAIDE_|CLAUDE_|ANTHROPIC_|CODEX_|.*_PROXY$)/i.test(key)));
@@ -327,7 +327,8 @@ test('overloaded and successful text that quotes a usage error leave the busines
   const native = await pool.run('busy');
   assert.equal(native.state, 'failed');
   assert.notEqual(native.error?.code, 'insufficient_quota');
-  assert.deepEqual((await pool.inputs()).map(item => item.home), [pool.homes[0]]);
+  assert.deepEqual((await pool.inputs()).map(item => item.home), Array(6).fill(pool.homes[0]));
+  assert.deepEqual((await readJson(pool.statePath)).exhaustedHomes, {});
 
   const state = createClaudeTurnState({ sessionId: randomUUID() });
   applyClaudeLine(state, JSON.stringify({ type: 'system', subtype: 'init', session_id: state.sessionId, permissionMode: 'auto' }));

@@ -48,7 +48,8 @@ test('all three headless callback entries carry the shared contracts word for wo
 
 test('the Codex surface carries both contracts in its parent tools', async () => {
   const service = { async resume() {}, async ensureIdleMonitor() {}, async submitToParent(args) { return { accepted: true, ...args }; } };
-  const server = makeScopedServer({ configPath: path.join(root, 'clean', 'report-contract-config-absent.json'), scopedFactory: () => service });
+  const server = makeScopedServer({ configPath: path.join(root, 'clean', 'report-contract-config-absent.json'),
+    scopedFactory: () => service, env: {} });
   const { client, close } = await connected(server);
   try {
     const tools = (await client.listTools()).tools;

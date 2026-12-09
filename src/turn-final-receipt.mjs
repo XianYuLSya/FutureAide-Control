@@ -25,7 +25,7 @@ export async function openTurnFinalReceipt(turn, target, { activeManagedRequestI
     FUTUREAIDE_PARENT_REQUEST_ID: requestId, FUTUREAIDE_SESSION_ID: sessionId } = caller;
   if (caller.FUTUREAIDE_MANAGED_CLI !== '1' || !path.isAbsolute(roster ?? '')
       || ![ownerId, agentId, taskId, requestId, sessionId].every(value => typeof value === 'string' && value)
-      || requestId !== turn.requestId || sessionId !== turn.sessionId
+      || requestId !== turn.requestId || sessionId !== (turn.callbackSessionId ?? turn.sessionId)
       || (turn.agentId != null && turn.agentId !== agentId) || (turn.taskId != null && turn.taskId !== taskId)) return;
 
   const { DatabaseSync } = await import('node:sqlite');

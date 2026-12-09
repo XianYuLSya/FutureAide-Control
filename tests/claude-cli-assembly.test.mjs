@@ -3,7 +3,7 @@
 // Real code only: createScopedAgents and its one state machine, RosterStore, the
 // production adapter (src/claude-cli-backend.mjs), the production runner
 // (src/claude-cli-runner.mjs) with its detached worker, and the real
-// ask_parent/report_parent stdio MCP server (server name `futureaide`) that the
+// FAC_ask/FAC_report stdio MCP server (server name `fac`) that the
 // runner configures for every dispatch.
 //
 // Two seams are replaced, both of them the ones the runner itself declares for tests:
@@ -33,9 +33,9 @@ import { ownerIdFor, ownerIdForSource } from '../src/calling-context.mjs';
 import { startHttpService } from '../src/claude-report-server.mjs';
 import { scopedManagement } from '../src/mcp-server.mjs';
 import { connectHttpMcp, callTool } from '../test/assembly/fixture.mjs';
-import { CLAUDE_CLI_MODELS, createClaudeCliBackend } from '../src/claude-cli-backend.mjs';
+import { createClaudeCliBackend } from '../src/claude-cli-backend.mjs';
 import {
-  cancelClaudeTurn, probeClaudeCli, readClaudeTurn, startClaudeTurn,
+  cancelClaudeTurn, discoverClaudeModels, probeClaudeCli, readClaudeTurn, startClaudeTurn,
 } from '../src/claude-cli-runner.mjs';
 import {
   CLI_MODELS, latestTurnDirectory, pidAlive, readInvocations, writeAuthState,
@@ -50,12 +50,12 @@ const extra = { _meta: { threadId: THREAD } };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
- * The stand-in executable, wired through the seams the runner documents. The CLI path
- * the adapter sees is a plain string; the process it actually starts is this file.
+ * Both the readiness probe and the worker invoke the same fixture through Node.
  */
 const runner = {
-  probeClaudeCli: options => probeClaudeCli({ ...options, findCli: async () => FAKE_CLI,
-    exec: (cli, args, execOptions) => execFileAsync(process.execPath, [cli, ...args], { windowsHide: true, ...execOptions }) }),
+  discoverClaudeModels,
+  probeClaudeCli: options => probeClaudeCli({ ...options,
+    findCli: async () => ({ command: process.execPath, prefixArgs: [FAKE_CLI] }) }),
   startClaudeTurn: (input, deps) => startClaudeTurn({ ...input,
     cli: { command: process.execPath, prefixArgs: [FAKE_CLI] } }, deps),
   readClaudeTurn,
@@ -96,9 +96,12 @@ async function assembly(label, { steps = [], loggedIn = true, nativeRequestFacto
   };
   const store = new RosterStore(path.join(stateDirectory, 'roster.sqlite'));
   const nativeRequest = nativeRequestFactory?.({ workspace, root, stateDirectory });
-  const service = createScopedAgents({
-    stateDirectory, workspace, configFile: path.join(stateDirectory, 'config.json'), target: 'dsh',
-  }, {
+  const config = {
+    stateDirectory, workspace, configFile: path.join(root, 'config.json'), target: 'dsh',
+    cliRoutes: { 'claude-cli': 'direct' }, claudeConfigDir: home, idleSessionCleanup: false,
+  };
+  await writeFile(config.configFile, JSON.stringify(config));
+  const service = createScopedAgents(config, {
     store,
     ...(nativeRequest ? { nativeRequest } : { callCodex }),
     startSharedMonitor: () => true,
@@ -254,10 +257,9 @@ test('a logged-out CLI refuses the name with its own reason while the four model
   assert.equal(diagnosed.ready, false);
   assert.equal(diagnosed.reason.code, 'claude-cli-auth-required', JSON.stringify(diagnosed.reason));
   assert.match(diagnosed.reason.message, /claude auth login|sign in/i);
-  assert.deepEqual(diagnosed.models, [...CLAUDE_CLI_MODELS], 'the four declared models are still listed while logged out');
+  assert.deepEqual(diagnosed.models, [...CLI_MODELS], 'the fixture catalog is still listed while logged out');
   assert.equal(diagnosed.models.length, 4);
   assert.equal(diagnosed.defaultModel, null, 'no default model is invented before a real turn reports one');
-  assert.deepEqual([...CLAUDE_CLI_MODELS], [...CLI_MODELS], 'the stand-in and the adapter declare the same catalog');
 
   // Creating a name is refused before the name exists, with that same reason.
   await assert.rejects(() => f.service.create({ name: '待登录', lifetime: 'persistent', target: 'claude-cli' }, extra),
@@ -280,7 +282,7 @@ test('a logged-out CLI refuses the name with its own reason while the four model
     'creation never ran a turn');
 });
 
-test('the first dispatch names the session, ask_parent reaches the caller, answer resumes that id, report_parent final delivers', async t => {
+test('the first dispatch names the session, FAC_ask reaches the caller, answer resumes that id, FAC_report final delivers', async t => {
   const f = await assembly('ask-answer', { steps: [
     { mode: 'ask', message: 'Which directory should I write to?' },
     { mode: 'final', message: 'Delivered after the answer.' },
@@ -313,10 +315,10 @@ test('the first dispatch names the session, ask_parent reaches the caller, answe
   assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-/, 'the turn carries a real session UUID');
 
   // The question reached the caller, and it arrived through the real MCP server the
-  // runner configured (the stand-in connected to `futureaide` and called the tool).
+  // runner configured (the stand-in connected to `fac` and called the tool).
   assert.match(callerText(f.calls), /Which directory should I write to\?/);
-  assert.deepEqual(first.calls?.map(call => [call.tool, call.ok]), [['ask_parent', true]],
-    `the child really called ask_parent over MCP: ${JSON.stringify(first.calls)}`);
+  assert.deepEqual(first.calls?.map(call => [call.tool, call.ok]), [['FAC_ask', true]],
+    `the child really called FAC_ask over MCP: ${JSON.stringify(first.calls)}`);
   const notices = Object.values(asked.task.questionNotices ?? {});
   assert.equal(notices.length, 1);
   assert.equal(notices[0].state, 'delivered', JSON.stringify(notices[0]));
@@ -334,8 +336,8 @@ test('the first dispatch names the session, ask_parent reaches the caller, answe
   assert.equal(resumed.sessionId, sessionId, 'the answer resumes the original session UUID');
   assert.match(resumed.prompt, /Write under the project workspace/);
 
-  // report_parent(final) is what finished the task, and it is what the caller saw.
-  assert.deepEqual(resumed.calls?.map(call => [call.tool, call.ok]), [['report_parent', true]],
+  // FAC_report(final) is what finished the task, and it is what the caller saw.
+  assert.deepEqual(resumed.calls?.map(call => [call.tool, call.ok]), [['FAC_report', true]],
     `the child really reported over MCP: ${JSON.stringify(resumed.calls)}`);
   const report = done.task.reports.at(-1);
   assert.equal(report.final, true);

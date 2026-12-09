@@ -835,7 +835,7 @@ export function createScopedWait({
     if (!['any', 'all'].includes(barrier)) {
       throw Object.assign(new Error('barrier must be "any" or "all".'), { code: 'invalid-barrier' });
     }
-    if (names && taskKeys) throw new Error('Use names or taskKeys, not both.');
+    if (names && taskKeys) throw Object.assign(new Error('Use names or taskKeys, not both.'), { code: 'invalid-arguments' });
     if (followChain || (names !== undefined && surface === 'v2.5')
         || (currentContract && (!raw || taskKeys === undefined))) {
       return waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract }, extra, pullOwnerId);

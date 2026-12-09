@@ -624,8 +624,9 @@ export function createScopedMonitor({
         && (tree == null ? !own.running && !parents.has(child.agentId) && !managedReader(store, child)
           : tree.settled === true && tree.running === false && !tree.stale && !tree.observationError && !hasLiveNodes(tree));
       const childEnded = ['completed', 'failed', 'cancelled'].includes(child.task?.state);
-      const stoppedDelivery = childEnded && stoppedHeadlessDelivery(child, entry.view ?? {});
-      const pullReadyBypass = stoppedDelivery || (!own.running && !own.stale && !own.tree?.stale && observedStopped && childEnded);
+      const stoppedDelivery = childEnded && stoppedHeadlessDelivery(child);
+      const pullReadyBypass = stoppedDelivery || (!hasActiveHeadlessDispatch(child)
+        && !own.running && !own.stale && !own.tree?.stale && observedStopped && childEnded);
       const noticeSettled = notice => terminalNotice(notice) || (pullReadyBypass && notice?.state === 'pull_ready');
       const pendingReports = (child.task?.reports ?? []).some(report => !noticeSettled(report.delivery));
       const pendingQuestions = (entry.view?.questions ?? []).some(question => question.state === 'pending');

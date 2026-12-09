@@ -303,6 +303,7 @@ function compactRunOne(item = {}, { omitWakeCmd = false, current = false } = {})
   const receipt = {
     ...(item.name !== undefined ? { name: item.name } : {}),
     ...(typeof item.result === 'string' ? { result: item.result } : {}),
+    ...(item.previousReport ? { previousReport: item.previousReport } : {}),
     ...(item.taskKey ? { taskKey: item.taskKey } : {}),
     ...(!omitWakeCmd && item.wakeCmd ? { wakeCmd: item.wakeCmd } : {}),
     ...errorFields(item),

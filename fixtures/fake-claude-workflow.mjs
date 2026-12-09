@@ -2,8 +2,8 @@
 // A stand-in for the `claude` headless CLI, used only by tests.
 //
 // It exists so the real adapter (src/claude-cli-backend.mjs), the real runner
-// (src/claude-cli-runner.mjs), its detached worker and the real ask_parent /
-// report_parent MCP server can be exercised end to end without a real Claude
+// (src/claude-cli-runner.mjs), its detached worker and the real FAC_ask /
+// FAC_report MCP server can be exercised end to end without a real Claude
 // account, a real model call or a real CLI installation.
 //
 // It is not a claim about the real CLI. Everything it answers is fixture data:
@@ -21,9 +21,9 @@
 //          [--allowedTools <tools>] [--name <name>]
 //     The prompt arrives on stdin. stream-json events go to stdout.
 //
-// The --mcp-config file is the production `{mcpServers:{futureaide:{...}}}` object,
+// The --mcp-config file is the production `{mcpServers:{fac:{...}}}` object,
 // so the ask and report steps really connect to that stdio server as a client and
-// really call ask_parent / report_parent; the outcome is recorded with the turn.
+// really call FAC_ask / FAC_report; the outcome is recorded with the turn.
 //
 // Environment
 //   FAKE_CLAUDE_HOME           auth state, per-session turn records, invocation log
@@ -33,6 +33,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const selfPath = fileURLToPath(import.meta.url);
@@ -97,7 +98,7 @@ function logInvocation(entry) {
 
 function parseArgs(argv) {
   const options = { argv: [...argv], flags: {}, positional: [] };
-  const valueFlags = new Set(['--output-format', '--permission-mode', '--permission-prompts',
+  const valueFlags = new Set(['--output-format', '--input-format', '--permission-mode', '--permission-prompts',
     '--session-id', '--resume', '--model', '--effort', '--append-system-prompt', '--mcp-config',
     '--allowedTools', '--name']);
   for (let index = 0; index < argv.length; index++) {
@@ -117,11 +118,11 @@ function parseArgs(argv) {
 
 /**
  * The real stdio MCP server from `--mcp-config`. The production runner writes the
- * `futureaide` entry there, so this is the same client call a managed subagent makes.
+ * `fac` entry there, so this is the same client call a managed subagent makes.
  */
 async function callParentTool(mcpConfig, { name, args }) {
-  const server = mcpConfig?.mcpServers?.futureaide;
-  if (!server?.command) return { ok: false, error: 'no futureaide server in --mcp-config' };
+  const server = mcpConfig?.mcpServers?.fac;
+  if (!server?.command) return { ok: false, error: 'Missing fac server in --mcp-config' };
   try {
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
     const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
@@ -152,7 +153,6 @@ async function runPrint(options) {
     logInvocation({ command: 'print', argv: options.argv, exitCode: 1, refused: 'auth-required' });
     return 1;
   }
-  const prompt = (options.positional[0] ?? readStdin()).trim();
   const requestedSession = options.flags.resume ?? options.flags['session-id'];
   if (requestedSession && !/^[0-9a-f-]{36}$/i.test(requestedSession)) {
     err(`Invalid session id: ${requestedSession}\n`);
@@ -191,7 +191,27 @@ async function runPrint(options) {
   let exitCode = 0;
   emit({ type: 'system', subtype: 'init', session_id: sessionId, model: options.flags.model ?? 'claude-fixture-default',
     permissionMode: options.flags['permission-mode'] ?? null, cwd: process.cwd(),
-    tools: ['Bash', 'Read', 'Write'], mcp_servers: [{ name: 'futureaide', status: 'connected' }] });
+    tools: ['Bash', 'Read', 'Write'], mcp_servers: Object.keys(mcpConfig?.mcpServers ?? {})
+      .map(name => ({ name, status: 'connected' })) });
+
+  let prompt;
+  if (options.flags['input-format'] === 'stream-json') {
+    const settings = { model: options.flags.model ?? CLI_MODELS[0], effort: options.flags.effort ?? 'high' };
+    const responses = { initialize: {}, get_settings: { applied: settings },
+      list_models: { models: CLI_MODELS.map(resolvedModel => ({ resolvedModel, supportedEffortLevels: ['low', 'medium', 'high'] })) } };
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      const event = JSON.parse(line);
+      if (event.type === 'user') {
+        emit(event);
+        prompt = event.message.content;
+        break;
+      }
+      if (event.type !== 'control_request' || !Object.hasOwn(responses, event.request.subtype)) throw new Error('Unexpected control request');
+      emit({ type: 'control_response', response: { request_id: event.request_id,
+        subtype: 'success', response: responses[event.request.subtype] } });
+    }
+    if (prompt === undefined) return 0;
+  } else prompt = (options.positional[0] ?? readStdin()).trim();
 
   if (step.mode === 'hang') {
     emit(text(step.text ?? 'long running work'));
@@ -207,9 +227,9 @@ async function runPrint(options) {
     emit(text(step.text ?? 'working on it'));
     if (step.mode === 'ask') {
       const message = step.message ?? 'Which directory should I write to?';
-      emit(toolText('toolu_ask', 'mcp__futureaide__ask_parent', { message }));
-      const answer = await callParentTool(mcpConfig, { name: 'ask_parent', args: { message } });
-      calls.push({ tool: 'ask_parent', ...answer });
+      emit(toolText('toolu_ask', 'mcp__fac__FAC_ask', { message }));
+      const answer = await callParentTool(mcpConfig, { name: 'FAC_ask', args: { message } });
+      calls.push({ tool: 'FAC_ask', ...answer });
       emit(toolResult('toolu_ask', answer.ok === true ? JSON.stringify(answer.result) : String(answer.error), answer.ok !== true));
     } else if (step.mode === 'final') {
       if (step.waitForFile) {
@@ -222,11 +242,11 @@ async function runPrint(options) {
       const message = step.message ?? 'Fixture report: the work is done.';
       const final = step.final !== false;
       if (step.tryBlank) {
-        calls.push(await callParentTool(mcpConfig, { name: 'report_parent', args: { message: '  ', final: true } }));
+        calls.push(await callParentTool(mcpConfig, { name: 'FAC_report', args: { message: '  ', final: true } }));
       }
-      emit(toolText('toolu_report', 'mcp__futureaide__report_parent', { message, final }));
-      const answer = await callParentTool(mcpConfig, { name: 'report_parent', args: { message, final } });
-      calls.push({ tool: 'report_parent', ...answer });
+      emit(toolText('toolu_report', 'mcp__fac__FAC_report', { message, final }));
+      const answer = await callParentTool(mcpConfig, { name: 'FAC_report', args: { message, final } });
+      calls.push({ tool: 'FAC_report', ...answer });
       emit(toolResult('toolu_report', answer.ok === true ? JSON.stringify(answer.result) : String(answer.error), answer.ok !== true));
     } else if (step.mode === 'deny') {
       const reason = step.reason ?? 'Bash(git push) is not allowed by the current permission policy.';

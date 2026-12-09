@@ -172,7 +172,7 @@ async function fixture({ directory, snapshot, raceAnswer = false, loseStartReply
       return { accepted: true };
     },
     backendAdapters: { 'codex-desktop': (record, deps) => createCodexBackend(record, { ...deps, hostOptions: { nativeRequest: codex.request } }) },
-    codexProbeRegistration: async () => ({ ready: true, registered: true, tools: ['ask_parent', 'report_parent'], sessionVerified: false }),
+    codexProbeRegistration: async () => ({ ready: true, registered: true, tools: ['FAC_ask', 'FAC_report'], sessionVerified: false }),
     startSharedMonitor: () => true,
     removeTree: async () => {},
   });

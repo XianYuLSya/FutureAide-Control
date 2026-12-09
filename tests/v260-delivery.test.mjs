@@ -9,11 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createAgyCliBackend } from '../src/agy-cli-backend.mjs';
-import { registerScopedTools } from '../src/mcp-server.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
 import { RosterStore, submissionRef } from '../src/roster-store.mjs';
 import { ownerIdForSource, TRUSTED_CALLER } from '../src/calling-context.mjs';
@@ -100,17 +96,15 @@ function startCliWait(f, agentId, args) {
   return { result, entered };
 }
 
-async function mcpWait(t, service, extra, options = {}) {
-  const server = new McpServer({ name: 'delivery-test', version: '1' });
-  const client = new Client({ name: 'delivery-client', version: '1' });
-  registerScopedTools(server, { service, extraFor: () => extra, ...options });
-  const [left, right] = InMemoryTransport.createLinkedPair();
-  t.after(async () => { await client.close(); await server.close(); });
-  await server.connect(left);
-  await client.connect(right);
-  return async args => {
-    const response = await client.callTool({ name: 'fac_wait', arguments: { timeout_seconds: 0, ...args } });
-    return { error: response.isError === true, result: JSON.parse(response.content[0].text) };
+function serviceWait(service, extra) {
+  return async ({ name, timeout_seconds, ...args }) => {
+    const names = typeof name === 'string' ? [name] : name;
+    try {
+      const result = await service.wait({ names, timeoutSeconds: timeout_seconds ?? 0, ...args }, extra);
+      return { error: false, result };
+    } catch (error) {
+      return { error: true, result: { error } };
+    }
   };
 }
 
@@ -147,8 +141,8 @@ test('v2.6 compact wait preserves Unicode bodies and returns large finals togeth
   assert.deepEqual((await f.wait({ timeoutSeconds: 0 }, f.extra)).events, []);
 });
 
-test('public waits share exact Unicode finals and a single publication across selectors', { timeout: 30000 }, async t => {
-  for (const firstRead of ['MCP', 'CLI']) {
+test('service and CLI waits share exact Unicode finals and a single publication across selectors', { timeout: 30000 }, async t => {
+  for (const firstRead of ['service', 'CLI']) {
     const f = await fixture(t);
     await writeFile(f.config.configFile, JSON.stringify(f.config));
     const short = f.seed('short');
@@ -157,18 +151,18 @@ test('public waits share exact Unicode finals and a single publication across se
     const longText = shortText + '🙂';
     const shortId = f.complete(short.record, shortText);
     const longId = f.complete(long.record, longText);
-    const mcp = await mcpWait(t, f.service, f.extra);
-    const mcpNames = () => mcp({ name: ['short', 'long'] }).then(response => response.result.events);
-    const mcpKeys = () => mcp({ taskKeys: [short.key, long.key] }).then(response => response.result.events);
+    const wait = serviceWait(f.service, f.extra);
+    const serviceNames = () => wait({ name: ['short', 'long'] }).then(response => response.result.events);
+    const serviceKeys = () => wait({ taskKeys: [short.key, long.key] }).then(response => response.result.events);
     const names = ['--names', 'short,long'];
     const keys = ['--task-keys', [short.key, long.key].join(',')];
     const rawKeys = () => cliWait(f, ...keys, '--raw').then(result => result.events);
-    const modes = [mcpKeys, () => cliWait(f, ...names).then(result => result.results),
+    const modes = [serviceKeys, () => cliWait(f, ...names).then(result => result.results),
       () => cliWait(f, ...keys).then(result => result.results),
       () => cliWait(f, ...names, '--raw').then(result => result.events),
       () => cliWait(f, ...keys, '--follow-chain', '--raw').then(result => result.events)];
     let stablePath;
-    for (const read of firstRead === 'MCP' ? [mcpNames, rawKeys, ...modes] : [rawKeys, mcpNames, ...modes]) {
+    for (const read of firstRead === 'service' ? [serviceNames, rawKeys, ...modes] : [rawKeys, serviceNames, ...modes]) {
       const events = await read();
       const inline = events?.find(event => event.taskKey === short.key && event.type === 'final');
       const file = events?.find(event => event.taskKey === long.key && event.type === 'final');
@@ -247,7 +241,7 @@ test('CLI raw signs only after publication and reports genuine once reclamation 
     assert.equal(f.peer.save(ready), true);
   }
   attachSettledResult(member.record, id);
-  const wait = await mcpWait(t, f.service, f.extra);
+  const wait = serviceWait(f.service, f.extra);
   const signed = (await wait({ name: member.record.name })).result.events.find(event => event.type === 'final');
   assert.ok(signed?.reportFile);
   await f.service.flushSettlements();
@@ -347,14 +341,14 @@ test('raw CLI resumes its original rounds, adds newly available rounds and ackno
   assert.equal(f.store.submissionDebt(late.record.agentId), 0);
 });
 
-test('MCP naked wait returns 64 finals and can resume its signed cursor', async t => {
+test('an implicit service wait returns 64 finals and can resume its signed cursor', async t => {
   const f = await fixture(t);
   const members = finishTeam(f, 63);
   const long = f.seed('large-final');
   const body = '文🙂'.repeat(12501);
   f.complete(long.record, body);
   members.push(long);
-  const wait = await mcpWait(t, f.service, f.extra);
+  const wait = serviceWait(f.service, f.extra);
   const page = await wait({});
   assert.equal(page.error, false, JSON.stringify(page.result.error));
   assert.ok(page.result.nextCursor?.startsWith('_') && page.result.nextCursor.length <= 20000);
@@ -370,7 +364,7 @@ test('MCP naked wait returns 64 finals and can resume its signed cursor', async 
   assert.deepEqual(resumed.result.events, []);
 });
 
-test('MCP and CLI raw any deliver the durable failure before and after restart', { timeout: 30000 }, async t => {
+test('service and CLI raw any deliver the durable failure before and after restart', { timeout: 30000 }, async t => {
   const failure = { code: 'codex-turn-worker-lost', message: 'The turn record could not be recovered.' };
   const backendAdapters = { 'agy-cli': record => ({
     ...createAgyCliBackend(record),
@@ -380,7 +374,7 @@ test('MCP and CLI raw any deliver the durable failure before and after restart',
     },
     async model() { return undefined; },
   }) };
-  for (const transport of ['MCP', 'CLI']) {
+  for (const transport of ['service', 'CLI']) {
     const f = await fixture(t, backendAdapters);
     const member = f.seed('member');
     const other = f.seed('still-running');
@@ -393,13 +387,13 @@ test('MCP and CLI raw any deliver the durable failure before and after restart',
       if (input[0] === member.record.agentId) entered();
       return read(...input);
     };
-    const wait = await mcpWait(t, f.service, f.extra);
+    const wait = serviceWait(f.service, f.extra);
     await writeFile(f.config.configFile, JSON.stringify(f.config));
     const cli = transport === 'CLI' ? startCliWait(f, member.record.agentId, ['--timeout', '5', ...args]) : undefined;
     const pending = cli?.result ?? wait({ ...selector, timeout_seconds: 5 }).then(response => response.result);
     pending.catch(() => {});
     if (cli) await cli.entered();
-    else await Promise.race([waiting, pending.then(() => assert.fail('MCP returned before reading the active round'))]);
+    else await Promise.race([waiting, pending.then(() => assert.fail('Service returned before reading the active round'))]);
     const failedAt = performance.now();
     const failed = f.peer.get(member.record.agentId);
     failed.state = failed.task.state = failed.task.dispatches[0].state = 'failed';
@@ -420,14 +414,14 @@ test('MCP and CLI raw any deliver the durable failure before and after restart',
     const reopened = new RosterStore(f.file);
     try {
       const service = createScopedAgents(f.config, { store: reopened, backendAdapters, startSharedMonitor: async () => true });
-      const restarted = await mcpWait(t, service, f.extra);
-      const poll = (after, byKey = false) => transport === 'MCP'
+      const restarted = serviceWait(service, f.extra);
+      const poll = (after, byKey = false) => transport === 'service'
         ? restarted({ ...(byKey ? { taskKeys: [member.key], barrier: 'any' } : selector), ...(after ? { after } : {}) }).then(response => response.result)
         : cliWait(f, ...(byKey ? ['--task-keys', member.key, '--barrier', 'any', '--raw'] : args), ...(after ? ['--after', after] : []));
       assert.deepEqual((await poll(first.nextCursor)).events, []);
       assertFailure(await poll(), member.key);
       const foreign = { ...f.extra, [TRUSTED_CALLER]: { ...f.extra[TRUSTED_CALLER], conversationId: 'foreign' } };
-      const denied = await mcpWait(t, service, foreign);
+      const denied = serviceWait(service, foreign);
       assert.equal((await denied({ taskKeys: [member.key] })).result.error?.code, 'task-receipt-unavailable');
       await assert.rejects(invokeWaitCli(f, ['--timeout', '0', '--conv', 'foreign',
         '--task-keys', member.key, '--barrier', 'any', '--raw'], { extra: foreign }),
@@ -483,9 +477,9 @@ test('CLI wait without --timeout survives the admission clock and returns the wo
   assert.equal(result.events.find(event => event.type === 'failed')?.error.code, 'turn-timeout');
 });
 
-test('public MCP wait resolves name arrays through the SQLite diagnostic scope', async t => {
+test('service and CLI waits resolve name arrays in the caller’s roster', async t => {
   const f = await fixture(t);
-  const wait = await mcpWait(t, f.service, f.extra);
+  const wait = serviceWait(f.service, f.extra);
   assert.deepEqual((await wait({})).result.events, []);
   const members = finishTeam(f, 50);
   const names = members.map(member => member.record.name);
@@ -722,10 +716,7 @@ test('naked parallel waits claim ready results once, including new rounds', asyn
       assert.equal(events.filter(event => event.message === 'Final A').length, 1);
       assert.equal(events.filter(event => event.taskKey === c.key).length, 1);
       const receivedQuestion = result => result.events.some(event => event.questionId === submissionRef(question.submissionId));
-      for (const result of results) {
-        if (raw) assert.ok(receivedQuestion(result));
-
-      }
+      if (raw) assert.ok(results.every(receivedQuestion));
       if (!raw) {
         assert.equal(results.filter(receivedQuestion).length, 1);
         const remaining = results.find(result => !receivedQuestion(result));

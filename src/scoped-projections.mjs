@@ -107,7 +107,8 @@ function hasActiveHeadlessDispatch(record) {
     && record.task?.dispatches?.some(dispatch => dispatch.state === 'running');
 }
 
-function stoppedHeadlessDelivery(record, view = record.observation) {
+function stoppedHeadlessDelivery(record) {
+  const view = record.observation;
   return record.state === 'delivery_pending' && isHeadlessCli(targetOf(record)) && Boolean(terminalRound(record))
     && view?.running !== true && view?.tree?.running !== true && !hasActiveHeadlessDispatch(record)
     && !view?.tree?.nodes?.some(node => !node.archived && node.status === 'running');

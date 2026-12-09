@@ -14,7 +14,7 @@ import { createDirectoryWatchers, createWakeQueue, throttledSignal, waitForCommi
 import { captureObservation, owesFastPoll, retryDelayMs } from '../src/scoped-agents.mjs';
 
 const record = (overrides = {}) => ({
-  agentId: 'agent-a', ownerId: 'owner-a', name: 'worker', sessionId: 'session-a', state: 'running',
+  agentId: 'agent-a', ownerId: 'owner-a', name: 'worker', sessionId: 'session-a', state: 'running', target: 'codex-cli',
   task: { taskId: 'task-a', message: 'do the thing', dispatches: [], answers: [],
     reports: [{ id: 'report-a', final: true, message: 'done', delivery: { state: 'delivered' } }] },
   observation: { questions: [], tree: { settled: false, running: true } },
@@ -588,14 +588,18 @@ test('a mirror from before the task moved is not written back', () => {
     store.enqueueSubmission({ id: 'sub-mirror', ownerId: current.ownerId, agentId: current.agentId,
       taskId: 'task-old', kind: 'report', message: 'hi' });
     const stale = current; // what a replaced worker still holds
-    store.save({ ...current, state: 'running',
-      task: { taskId: 'task-next', message: 'again', dispatches: [], answers: [], reports: [] } });
+    assert.equal(store.save({ ...current, state: 'running',
+      task: { taskId: 'task-next', message: 'again', dispatches: [], answers: [], reports: [] } },
+    { expectedTurn: current, advanceTurn: true }), true);
 
     const [row] = store.submissionWork(current.agentId);
     assert.equal(store.saveSubmissionDelivery('sub-mirror', { state: 'delivered' },
-      { expected: row.deliveryVersion, record: stale }), true);
+      { expected: row.deliveryVersion, record: stale }), false);
     assert.equal(store.get(current.agentId).task.taskId, 'task-next', 'the stale mirror did not overwrite the newer task');
-    assert.equal(store.submissionDebt(current.agentId), 0, 'the notice itself was still recorded');
+    assert.equal(store.submissionDebt(current.agentId), 1, 'the stale transaction rolled back');
+    assert.equal(store.saveSubmissionDelivery('sub-mirror', { state: 'delivered' },
+      { expected: row.deliveryVersion }), true, 'the older notice can settle without touching the current task');
+    assert.equal(store.submissionDebt(current.agentId), 0);
   } finally { store.close(); }
 });
 

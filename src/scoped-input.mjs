@@ -734,14 +734,14 @@ export function createScopedInput({
       };
       const wasDeliveryPending = record.state === 'delivery_pending';
       const stopped = Boolean(terminalRound(record));
-      const final = record.task?.reports?.find(report => report.final && !report.failure);
-      if (!stopped && final && !finalReportReady(final)) throw finalError();
+      const finals = record.task?.reports?.filter(report => report.final && !report.failure) ?? [];
+      if (!stopped && finals.some(report => !finalReportReady(report))) throw finalError();
       const previousEnded = Boolean(record.task && (wasDeliveryPending || stopped || record.state === 'idle'));
       if (wasDeliveryPending || (assignmentOptions && previousEnded)) {
         await settleDelivery(record);
         refresh();
       }
-      if (assignmentOptions && record.lifetime === 'once' && (previousEnded || final)) throw closingError();
+      if (assignmentOptions && record.lifetime === 'once' && (previousEnded || finals.length)) throw closingError();
       if (assignmentOptions && previousEnded && record.lifetime === 'persistent') {
         if (!terminalRound(record) && !['idle', 'delivery_pending'].includes(record.state)) throw finalError();
         const abandoned = abandonPreviousDelivery(record);
@@ -760,7 +760,9 @@ export function createScopedInput({
       }
       if (!record.created) throw new Error('This subagent is still connecting; check its list status before sending a task.');
 
-      const prior = wasDeliveryPending && record.task.reports?.findLast(report => !report.failure);
+      const prior = (wasDeliveryPending || (assignmentOptions && previousEnded))
+        && (record.task.reports?.findLast(report => report.final && !report.failure)
+          ?? record.task.reports?.findLast(report => !report.failure));
       const previousReport = prior ? {
         delivered: prior.delivery?.state === 'delivered', summary: compactText(prior.message, 299),
       } : undefined;
@@ -774,7 +776,7 @@ export function createScopedInput({
           throw new Error('Wait for this task’s submitted reports before reusing the name.');
         }
       }
-      if (record.state !== 'idle' && !stoppedTask && final) throw finalError();
+      if (record.state !== 'idle' && !stoppedTask && finals.length) throw finalError();
       const target = targetOf(record);
       if (record.worktreeMerge) throw worktreeError("worktree-busy", "Finish the worktree merge before assigning another turn.");
       const activeTask = record.task && !stoppedTask && ACTIVE.has(record.state);
@@ -1107,21 +1109,6 @@ export function createScopedInput({
     throw worktreeError('name-in-use', MEMBER_NAME_IN_USE_MESSAGE);
   }
 
-  // A one-shot member is reclaimed when its current round ends; "once:" on an existing
-  // member makes the round it is given now its last one.
-  async function setLifetime(record, lifetime) {
-    if (record.lifetime === lifetime) return record;
-    return store.locked(record.agentId, async () => {
-      const fresh = store.get(record.agentId);
-      if (!fresh) return record;
-      if (fresh.lifetime !== lifetime) {
-        fresh.lifetime = lifetime;
-        store.save(fresh);
-      }
-      return fresh;
-    });
-  }
-
   async function run({ tasks, name, message, lifetime, target, model, effort, mode, priority, worktree, workdir, baseSha, workspaceMode, workspace_mode, proxy, surface: parameterSurface, requestId, [preflightBinding]: preparedBinding } = {}, extra, { surface = parameterSurface, fresh = false } = {}) {
     store.assertIntakeOpen();
     const oneShot = splitOnceName(name);
@@ -1365,10 +1352,10 @@ export function createScopedInput({
         { code: 'name-closing' });
     }
     if (existing.worktreeMerge) throw worktreeError('worktree-busy', 'Finish the worktree merge before assigning another turn.');
-    if (oneShot.once) existing = await setLifetime(existing, 'once');
     const result = await callSend({
       name: trimmedName,
       message,
+      [runAssignment]: { lifetime: oneShot.once ? 'once' : undefined },
       mode: 'urgent',
       priority: 'high',
       surface: CURRENT_SURFACE,
@@ -1376,9 +1363,10 @@ export function createScopedInput({
     const wakeCmd = result.wakeCmd ?? buildWakeCmd(owner, result.taskKey, { surface: CURRENT_SURFACE, extra });
     return {
       name: existing.name,
-      lifetime: existing.lifetime,
+      lifetime: store.get(existing.agentId)?.lifetime ?? existing.lifetime,
       target: targetOf(existing),
       state: result.state,
+      ...(result.previousReport ? { previousReport: result.previousReport } : {}),
       accepted: result.accepted === true,
       ...(result.priority ? { priority: result.priority } : {}),
       ...(result.requestId ? { requestId: result.requestId } : {}),

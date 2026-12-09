@@ -173,7 +173,7 @@ async function fixture({ release = 'complete', idleSessionCleanup, releaseAbsent
         } finally { call.finished = true; }
       } };
     } },
-    codexProbeRegistration: async () => ({ ready: true, registered: true, tools: ['ask_parent', 'report_parent'], sessionVerified: false }),
+    codexProbeRegistration: async () => ({ ready: true, registered: true, tools: ['FAC_ask', 'FAC_report'], sessionVerified: false }),
     startSharedMonitor: () => true,
     removeTree: async () => {},
   });
@@ -217,7 +217,7 @@ async function fixture({ release = 'complete', idleSessionCleanup, releaseAbsent
             return { state: 'waiting', reason: 'release-unsubscribe-accepted' };
           } };
         } },
-        codexProbeRegistration: async () => ({ ready: true, registered: true, tools: ['ask_parent', 'report_parent'], sessionVerified: false }),
+        codexProbeRegistration: async () => ({ ready: true, registered: true, tools: ['FAC_ask', 'FAC_report'], sessionVerified: false }),
         startSharedMonitor: () => true,
         removeTree: async () => {},
       });
@@ -615,10 +615,11 @@ test('a prior task submission in a pre-upgrade roster keeps its notice through a
   } finally { f.service.close(); }
 });
 
-test('a consumed question still blocks rollover after the helper read fails', async () => {
+test('a consumed question still blocks rollover after the helper read fails', async t => {
   const body = 'Accepted before the helper read failed.';
   let refuse = true;
-  const f = await fixture({ onNotice: text => text.includes(body) && refuse ? { isError: true } : undefined });
+  const f = await fixture({ onNotice: text => text.includes(body) && refuse ? { isError: true }
+    : { item: { id: 'accepted-notice', type: 'userMessage', content: [{ type: 'text', text }] } } });
   try {
     const lead = await f.start('lead', 'First task.');
     const receipt = await f.service.submitToParent({ kind: 'ask', message: body }, extra(lead.threadId));
@@ -636,7 +637,7 @@ test('a consumed question still blocks rollover after the helper read fails', as
     refuse = false;
     f.codex.setMissing(false);
     f.codex.endTurn(lead.threadId, 'now the old profile can be read again');
-    f.store.saveSubmissionDelivery(pending.id, { ...pending.delivery, nextAttemptAt: 0 });
+    t.mock.timers.enable({ apis: ['Date'], now: pending.delivery.nextAttemptAt + 1 });
     assert.equal((await f.service.send({ name: lead.name, message: 'Second task.' }, extra(BOSS))).queued, true);
     const [delivered] = f.store.submissions(lead.agentId, receipt.taskId);
     assert.equal(delivered.delivery.state, 'delivered');

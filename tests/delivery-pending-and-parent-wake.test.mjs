@@ -7,6 +7,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { registerScopedTools } from '../src/mcp-server.mjs';
 import { BACKEND_METHODS } from '../src/agent-backend.mjs';
 import { ownerIdForSource, TRUSTED_CALLER } from '../src/calling-context.mjs';
 import { RosterStore, submissionNoticeId, submissionRef } from '../src/roster-store.mjs';
@@ -288,9 +292,12 @@ test('an ended child with an old observation does not delay its parent final', a
   const child = f.seed('worker', { parent: lead });
   const final = f.row(child, 'report', 'Child report', { final: true });
   f.finish(child, final);
-  f.save(child, record => { record.observation = { taskId: 'prior-task', sessionId: child.sessionId, running: false }; });
+  f.save(child, record => { record.observation = { taskId: 'prior-task', sessionId: child.sessionId, running: true }; });
   const parentFinal = await f.callback(lead, { kind: 'report', final: true, message: reportText });
   Object.assign(f.worker.get(lead.agentId), { running: false, stale: true });
+  await f.poll(lead);
+  assert.equal(f.get(lead).observation.tree.running, true);
+  f.save(child, record => { record.observation.running = false; });
   await f.poll(lead);
   assert.equal(f.get(lead).observation.tree.running, false);
   f.worker.get(lead.agentId).stale = false;
@@ -301,6 +308,39 @@ test('an ended child with an old observation does not delay its parent final', a
   assert.equal(f.get(lead).task.reports.find(report => report.final).treeReleased, undefined);
   assert.equal(f.store.submissionForDelivery(parentFinal).delivery.state, 'delivered');
 });
+
+test('a pull-ready child with a live dispatch still holds its parent final', async t => {
+  const f = await fixture(t);
+  const lead = f.seed('lead');
+  const child = f.seed('worker', { parent: lead });
+  f.finish(child, f.row(child, 'report', reportText, { final: true }));
+  f.save(child, record => {
+    record.task.dispatches.at(-1).state = 'running';
+    record.observation = { sessionId: child.sessionId, taskId: record.task.taskId, running: false,
+      tree: { running: false, settled: true, nodes: [] } };
+  });
+  f.worker.get(lead.agentId).running = false;
+  await f.callback(lead, { kind: 'report', final: true, message: 'Parent report' });
+  await f.poll(lead);
+  assert.equal(f.get(lead).observation.tree.running, true);
+  assert.ok(f.get(lead).task.reports.find(report => report.final).delivery.waitingForTree);
+});
+
+async function publicRun(t, { service, extra }) {
+  const server = new McpServer({ name: 'delivery', version: '1' });
+  const client = new Client({ name: 'caller', version: '1' });
+  registerScopedTools(server, { service, extraFor: () => extra });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  await server.connect(left);
+  await client.connect(right);
+  t.after(async () => { await client.close(); await server.close(); });
+  return async args => {
+    const response = await client.callTool({ name: 'FAC_run', arguments: args });
+    const receipt = JSON.parse(response.content[0].text);
+    if (response.isError) throw new Error(receipt.message ?? receipt.error?.message);
+    return receipt;
+  };
+}
 
 for (const scope of ['top-level', 'failed parent', 'idle parent', 'reparented', 'failed round', 'cancelled round', 'idle round']) {
   test('FAC_run preserves old deliveries and starts a persistent member: ' + scope, async t => {
@@ -326,9 +366,10 @@ for (const scope of ['top-level', 'failed parent', 'idle parent', 'reparented', 
         if (state !== 'idle') record.task.state = state;
       });
     }
-    const run = await f.service.run({ name: child.name, message: 'Follow-up task' }, f.extra);
+    const assign = await publicRun(t, f);
+    const run = await assign({ name: child.name, message: 'Follow-up task' });
     assert.ok(run.taskKey, JSON.stringify(run));
-    if (!scope.endsWith('round')) assert.equal(run.previousReport?.delivered, false);
+    assert.equal(run.previousReport?.delivered, false);
     for (const notice of [progress, ask, unknown, final]) {
       const row = f.store.submissionForDelivery(notice.id);
       assert.equal(row.state, 'consumed');
@@ -348,12 +389,34 @@ for (const scope of ['top-level', 'failed parent', 'idle parent', 'reparented', 
   });
 }
 
+test('a failed rollover transaction leaves the old notices claimable and can be retried', async t => {
+  const f = await fixture(t);
+  const member = f.seed('worker');
+  const progress = f.row(member, 'report', 'Progress');
+  const final = f.row(member, 'report', reportText, { final: true });
+  f.finish(member, progress, final);
+  const assign = await publicRun(t, f);
+  f.store.db.exec(`CREATE TRIGGER reject_rollover BEFORE UPDATE OF delivery ON submissions
+    WHEN OLD.final=1 AND json_extract(NEW.delivery,'$.error.code')='delivery-unconfirmed'
+    BEGIN SELECT RAISE(ABORT,'rollover interrupted'); END`);
+  const input = { name: member.name, message: 'Next task' };
+  await assert.rejects(assign(input), /rollover interrupted/);
+  assert.equal(f.get(member).task.taskId, member.task.taskId);
+  assert.ok(f.get(member).task.reports.every(report => report.delivery.state === 'pull_ready'));
+  for (const row of [progress, final]) assert.equal(f.store.submissionForDelivery(row.id).delivery.state, 'pull_ready');
+  f.store.db.exec('DROP TRIGGER reject_rollover');
+  assert.ok((await assign(input)).taskKey);
+  assert.equal(f.store.submissionDebt(member.agentId, member.task.taskId), 0);
+  assert.equal(f.store.storedReportBody(f.ownerId, member.key, final.id).body, reportText);
+});
+
 test('FAC_run refuses a finished once member and an active tree with an unreleased final', async t => {
   const f = await fixture(t);
   const once = f.seed('reviewer', { lifetime: 'once' });
   const final = f.row(once, 'report', reportText, { final: true });
   f.finish(once, final);
-  await assert.rejects(f.service.run({ name: once.name, message: 'Second task' }, f.extra), /closing/);
+  const assign = await publicRun(t, f);
+  await assert.rejects(assign({ name: once.name, message: 'Second task' }), /closing/);
   await assert.rejects(f.service.run({ name: once.name, message: 'Second task', lifetime: 'persistent' }, f.extra), /closing/);
   assert.equal(f.get(once).lifetime, 'once');
   assert.equal(f.store.submissionForDelivery(final.id).delivery.state, 'pull_ready');
@@ -364,7 +427,7 @@ test('FAC_run refuses a finished once member and an active tree with an unreleas
   f.worker.get(lead.agentId).running = false;
   await f.poll(lead);
   assert.equal(f.get(lead).task.reports.find(report => report.final).delivery.waitingForTree, true);
-  await assert.rejects(f.service.run({ name: lead.name, message: 'Second task' }, f.extra), /submitted its final report/);
+  await assert.rejects(assign({ name: lead.name, message: 'Second task' }), /submitted its final report/);
   assert.equal(f.get(lead).task.taskId, lead.task.taskId);
   assert.equal(f.get(child).state, 'running');
   assert.ok(!['delivered', 'blocked'].includes(f.store.submissionForDelivery(waiting).delivery.state));
@@ -413,7 +476,8 @@ test('FAC_run recognizes a durable receipt before it assigns the next round', as
     pullAck: { ownerId: f.ownerId, callerAgentId: null } };
   assert.ok(f.store.saveSubmissionDelivery(final.id, notice));
   assert.equal(f.get(child).task.reports[0].delivery.state, 'pull_ready');
-  const result = await f.service.run({ name: child.name, message: 'Next round', lifetime: 'once' }, f.extra);
+  const assign = await publicRun(t, f);
+  const result = await assign({ name: 'once:' + child.name, message: 'Next round' });
   assert.equal(result.previousReport.delivered, true);
   assert.equal(f.get(child).lifetime, 'once');
   assert.deepEqual(f.store.historyTask(child.agentId, child.task.taskId).reports[0].delivery, notice);

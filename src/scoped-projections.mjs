@@ -131,7 +131,7 @@ function awaitingParentInput(store, parent) {
   const task = parent?.task;
   if (!task?.taskId) return false;
   const answers = task.answers ?? [];
-  if (answers.some(answer => !answer?.dispatched && answer?.questionIds?.length)) return true;
+  if (answers.some(answer => !answer?.dispatched && !answer?.undelivered && answer?.questionIds?.length)) return true;
 
   const expired = store.expiredQuestionIds?.(parent) ?? new Set();
   const answered = new Set(answers.flatMap(answer => answer?.questionIds ?? []));
@@ -142,7 +142,7 @@ function awaitingParentInput(store, parent) {
 
   const observed = parent.observation?.questions ?? [];
   if (observed.some(question => question?.state === 'pending' && unanswered(question.id))) return true;
-  return parent.state === 'awaiting_input' && !questions.length && !observed.length;
+  return parent.state === 'awaiting_input' && !questions.length && !observed.length && !expired.size && !answered.size;
 }
 
 /**

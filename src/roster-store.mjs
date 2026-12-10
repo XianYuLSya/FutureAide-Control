@@ -137,7 +137,8 @@ function workerCandidate(record, hasSupplement) {
     ...(task.autoCleanupPending ? { autoCleanupPending: true } : {}),
     hasSupplement, pendingReports: pending.length,
     ...(task.taskId == null ? {} : { task: {
-      ...pick(task, ['taskId', 'state', 'startedAt', 'cancelRequested', 'cancelVerified', 'cancelTreeSettled', 'cancelPending']),
+      ...pick(task, ['taskId', 'state', 'startedAt', 'cancelRequested', 'cancelVerified', 'cancelTreeSettled', 'cancelPending', 'treeUnavailable']),
+      ...(task.failure ? { failure: true } : {}),
       reports, dispatches, questionNotices: Object.fromEntries(questions.map(({ id }) => [id, notice(task.questionNotices?.[id])])),
     } }),
   };
@@ -2192,6 +2193,7 @@ export class RosterStore {
         json_extract(body,'$.state') AS state, json_extract(body,'$.closed') AS closed, json_extract(body,'$.callbackBlocked') AS callbackBlocked,
         json_extract(body,'$.sleep') AS sleep, json_extract(body,'$.task.taskId') AS taskId,
         json_extract(body,'$.task.state') AS taskState, json_extract(body,'$.task.startedAt') AS startedAt,
+        json_extract(body,'$.task.failure') AS taskFailure, json_extract(body,'$.task.treeUnavailable') AS treeUnavailable,
         json_extract(body,'$.updatedAt') AS updatedAt, json_extract(body,'$.transportNextAttemptAt') AS transportNextAttemptAt,
         json_extract(body,'$.releaseState') AS releaseState, json_extract(body,'$.lifetime') AS lifetime,
         json_extract(body,'$.cleanupDestroyIntent') AS cleanupDestroyIntent, json_extract(body,'$.nativeDestroyed') AS nativeDestroyed,
@@ -2209,7 +2211,8 @@ export class RosterStore {
           'nextAttemptAt',d.value->>'nextAttemptAt','transportNextAttemptAt',d.value->>'transportNextAttemptAt','compactSwitchFrom',d.value->>'compactSwitchFrom'))
           FROM json_each(body,'$.task.dispatches') d) AS dispatches,
         (SELECT json_group_object(q.value->>'id',json_object('state',n.value->>'state','createdAt',n.value->>'createdAt',
-          'nextAttemptAt',n.value->>'nextAttemptAt','transportNextAttemptAt',n.value->>'transportNextAttemptAt'))
+          'nextAttemptAt',n.value->>'nextAttemptAt','transportNextAttemptAt',n.value->>'transportNextAttemptAt',
+          'waitingForTree',n.value->>'waitingForTree','treeReleaseAt',n.value->>'treeReleaseAt'))
           FROM json_each(body,'$.observation.questions') q LEFT JOIN json_each(body,'$.task.questionNotices') n ON n.key=q.value->>'id'
           WHERE q.value->>'state'='pending' AND q.value->>'id' IS NOT NULL) AS notices, json_extract(body,'$.nextAttemptAt') AS nextAttemptAt,
         json_extract(body,'$.task.cancelRequested') AS cancelRequested,
@@ -2239,7 +2242,7 @@ export class RosterStore {
           nativeDestroyed: Boolean(row.nativeDestroyed), autoCleanupClosed: Boolean(row.autoCleanupClosed),
           cleanupSingleOnly: Boolean(row.cleanupSingleOnly),
           cleanupRosterTicket: Boolean(row.cleanupRosterTicket),
-          task: { ...row, state: row.taskState, cancelRequested: Boolean(row.cancelRequested),
+          task: { ...row, state: row.taskState, failure: row.taskFailure, cancelRequested: Boolean(row.cancelRequested),
             cancelVerified: Boolean(row.cancelVerified), cancelTreeSettled: Boolean(row.cancelTreeSettled),
             cancelPending: Boolean(row.cancelPending), reports: JSON.parse(row.reports),
             dispatches: JSON.parse(row.dispatches), questionNotices },
@@ -3080,7 +3083,7 @@ export class RosterStore {
       'SELECT 1 FROM wait_holds WHERE agent=? AND task=? AND expires>? AND since<=? LIMIT 1')
       .get(agentId, taskId, at, created));
   }
-  pendingSubmissionAgents(pullReadyDue) {
+  pendingSubmissionAgents(routeDue) {
     // Earliest notice a name still owes, for whatever round wrote it. A notice of an older
     // round that is waiting for its tree is due at once: that round is over, so an ordinary
     // send may take it now instead of the tree's own six-hour expiry.
@@ -3094,16 +3097,20 @@ export class RosterStore {
       WHERE ${backgroundSubmissionDebt}
         AND coalesce(json_extract(a.body,'$.closed'),0)=0
       GROUP BY s.agent`).all();
-    if (!pullReadyDue) return rows;
+    if (!routeDue) return rows;
     const due = new Map(rows.map(({ agentId, dueAt }) => [agentId, dueAt]));
-    const readied = this.#pollStatement(`SELECT s.agent AS agentId, s.task AS taskId, s.created
+    // Consumed asks may exist only in submissions, with no pending observation to schedule them.
+    const reroutable = this.#pollStatement(`SELECT s.agent AS agentId, s.task AS taskId, s.created, s.kind, s.delivery
       FROM submissions AS s JOIN agents AS a ON a.id=s.agent AND a.owner=s.owner
       JOIN owners AS o ON o.id=s.owner
-      WHERE ${submissionDebtSql('s')} AND s.state='consumed' AND json_extract(s.delivery,'$.state')='pull_ready'
-        AND coalesce(json_extract(o.body,'$.source'),'') NOT IN ('antigravity','managed-cli')
+      WHERE ${submissionDebtSql('s')} AND s.state='consumed' AND (
+        (json_extract(s.delivery,'$.state')='pull_ready'
+          AND coalesce(json_extract(o.body,'$.source'),'') NOT IN ('antigravity','managed-cli'))
+        OR (json_extract(s.delivery,'$.state')='pending' AND s.task=json_extract(a.body,'$.task.taskId')
+          AND json_extract(a.body,'$.parentAgentId') IS NOT NULL))
         AND coalesce(json_extract(a.body,'$.closed'),0)=0`).all();
-    for (const { agentId, taskId, created } of readied) {
-      if (due.get(agentId) !== 0 && pullReadyDue(agentId, taskId, created)) due.set(agentId, 0);
+    for (const { agentId, taskId, created, kind, delivery } of reroutable) {
+      if (due.get(agentId) !== 0 && routeDue(agentId, taskId, created, kind, JSON.parse(delivery))) due.set(agentId, 0);
     }
     // A receipt may outlive the process that was going to reconcile its task mirror.
     const staleFinals = this.#pollStatement(`SELECT DISTINCT a.id AS agentId FROM agents AS a

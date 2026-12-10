@@ -11,6 +11,7 @@ import { ownerIdForSource, TRUSTED_CALLER } from '../src/calling-context.mjs';
 import { verifyManagedCaller } from '../src/managed-cli-policy.mjs';
 import { RosterStore, submissionRef } from '../src/roster-store.mjs';
 import { createScopedAgents } from '../src/scoped-agents.mjs';
+import { managedReader } from '../src/scoped-projections.mjs';
 
 const exec = promisify(execFile);
 
@@ -191,8 +192,8 @@ async function team(t, { source = 'claude-desktop', beforeSend, withLead = true,
     row, rootWait, noticesAbout, submit, reminders };
 }
 
-async function builder(f, name = '\u540e\u7aef1', caller = f.managed('组长')) {
-  const result = await f.service.run({ name, target: 'codex-cli', lifetime: 'persistent', message: '实现接口' }, caller);
+async function builder(f, name = '\u540e\u7aef1', caller = f.managed('组长'), lifetime = 'persistent') {
+  const result = await f.service.run({ name, target: 'codex-cli', lifetime, message: '实现接口' }, caller);
   await f.service.poll(f.named(name).agentId);
   return result;
 }
@@ -631,9 +632,9 @@ test('a session wait leaves in-flight pushes to read-back and a fresh wait sees 
 });
 
 
-function stopLeadDispatch(f) {
-  f.cli.running.set(f.named('lead').agentId, false);
-  return changeMember(f, 'lead', record => {
+function completeDispatch(f, name = 'lead') {
+  f.cli.running.set(f.named(name).agentId, false);
+  return changeMember(f, name, record => {
     Object.assign(record.task.dispatches.at(-1), { state: 'completed', endSeq: 1 });
     record.observation = { ...record.observation, taskId: record.task.taskId, running: false };
   });
@@ -641,13 +642,15 @@ function stopLeadDispatch(f) {
 
 test('a parent paused for an answer remains the reader before and after its state is refreshed', async t => {
   const f = await team(t, { leadName: 'lead' });
-  const names = ['worker', 'questioner', 'failed-worker'];
-  for (const name of names) await builder(f, name, f.managed('lead'));
+  const names = ['worker', 'questioner', 'failed-worker', 'once-worker'];
+  for (const name of names) await builder(f, name, f.managed('lead'), name === 'once-worker' ? 'once' : 'persistent');
 
   f.cli.running.set(f.named('worker').agentId, false);
   const final = await f.callback('worker', { kind: 'report', final: true, message: 'Implementation complete.' });
   const question = await f.callback('questioner', { kind: 'ask', message: 'Which format?' });
   f.cli.running.set(f.named('failed-worker').agentId, false);
+  f.cli.running.set(f.named('once-worker').agentId, false);
+  const once = await f.callback('once-worker', { kind: 'report', final: true, message: 'One-shot task complete.' });
   for (const name of names) await f.settle(name);
 
   function assertParentOnly() {
@@ -655,6 +658,7 @@ test('a parent paused for an answer remains the reader before and after its stat
       f.row('worker', final.submissionId).delivery,
       f.row('questioner', question.submissionId).delivery,
       f.named('failed-worker').task.reports.find(report => report.failure).delivery,
+      f.row('once-worker', once.submissionId).delivery,
     ];
     for (const notice of notices) {
       assert.equal(notice.state, 'pull_ready');
@@ -667,7 +671,7 @@ test('a parent paused for an answer remains the reader before and after its stat
   assertParentOnly();
 
   const ask = f.submit('lead', { kind: 'ask', message: 'May I proceed?' });
-  const lead = stopLeadDispatch(f);
+  const lead = completeDispatch(f);
   assert.equal(lead.state, 'running', 'the parent poll has not seen the question yet');
   for (const name of names) await f.settle(name);
   assertParentOnly();
@@ -687,45 +691,103 @@ test('a parent paused for an answer remains the reader before and after its stat
   const picked = await f.service.wait({ timeoutSeconds: 0, barrier: 'all' }, f.managed('lead'));
   assert.ok(picked.events.some(event => event.name === 'worker'
     && event.type === 'final' && event.message === 'Implementation complete.'));
+  assert.ok(picked.events.some(event => event.name === 'once-worker'
+    && event.type === 'final' && event.message === 'One-shot task complete.'));
   await f.service.flushSettlements();
   assert.equal(f.row('worker', final.submissionId).delivery.state, 'delivered');
   assert.equal(f.named('worker').state, 'idle');
+  assert.equal(f.named('once-worker'), undefined);
   for (const name of names) assert.deepEqual(f.noticesAbout(name), []);
   assert.deepEqual(f.reminders, []);
 });
 
-test('a due-only monitor scan restores an unwritten report despite its old callback backoff', async t => {
+test('one monitor sweep restores unwritten reports, failures and consumed questions despite callback backoff', async t => {
   const f = await team(t, { leadName: 'lead' });
-  await builder(f, 'worker', f.managed('lead'));
+  const names = ['worker', 'failed-worker', 'questioner'];
+  for (const name of names) await builder(f, name, f.managed('lead'));
   f.submit('lead', { kind: 'ask', message: 'May I proceed?' });
-  stopLeadDispatch(f);
+  completeDispatch(f);
   await f.settle('lead', 1);
   assert.equal(f.named('lead').state, 'awaiting_input');
 
   f.cli.running.set(f.named('worker').agentId, false);
   const final = await f.callback('worker', { kind: 'report', final: true, message: 'Implementation complete.' });
   await f.settle('worker');
-  const worker = f.named('worker');
-  const report = worker.task.reports.find(report => report.id === submissionRef(final.submissionId));
-  const missingSince = new Date(Date.now() - 15 * 60_000).toISOString();
-  const notice = { ...report.delivery, state: 'pending', error: { code: 'callback-target-missing' },
-    callbackMissingSince: missingSince, reminder: { state: 'failed', missingSince },
-    nextAttemptAt: Date.now() + 5 * 60_000 };
-  report.delivery = notice;
-  assert.ok(f.store.saveSubmissionDelivery(final.submissionId, notice, { record: worker }));
-  assert.ok(f.row('worker', final.submissionId).delivery.nextAttemptAt > Date.now());
+  f.cli.running.set(f.named('failed-worker').agentId, false);
+  await f.settle('failed-worker');
+  const question = await f.callback('questioner', { kind: 'ask', message: 'Which format?' });
+  for (const name of names) completeDispatch(f, name);
 
-  await f.service.monitorScan({ only: [worker.agentId], sweep: false });
+  const missingSince = new Date(Date.now() - 15 * 60_000).toISOString();
+  const nextAttemptAt = Date.now() + 5 * 60_000;
+  const backoff = notice => {
+    assert.equal(notice.state, 'pull_ready');
+    return { ...notice, state: 'pending', error: { code: 'callback-target-missing' },
+      callbackMissingSince: missingSince, reminder: { state: 'failed', missingSince }, nextAttemptAt };
+  };
+  const worker = f.named('worker');
+  assert.equal(worker.state, 'delivery_pending');
+  const finalReport = worker.task.reports.find(report => report.id === submissionRef(final.submissionId));
+  finalReport.delivery = backoff(finalReport.delivery);
+  assert.ok(f.store.saveSubmissionDelivery(final.submissionId, finalReport.delivery, { record: worker }));
+
+  const failureNotice = record => record.task.reports.find(report => report.failure);
+  changeMember(f, 'failed-worker', record => {
+    assert.equal(record.state, 'failed');
+    const failure = failureNotice(record);
+    failure.delivery = backoff(failure.delivery);
+  });
+  const questionRef = submissionRef(question.submissionId);
+  const questioner = changeMember(f, 'questioner', record => {
+    record.state = record.task.state = 'awaiting_input';
+    record.nextAttemptAt = nextAttemptAt;
+    record.observation.questions = [];
+    record.task.questionNotices[questionRef] = backoff(record.task.questionNotices[questionRef]);
+  });
+  const questionRow = f.row('questioner', question.submissionId);
+  assert.equal(questionRow.state, 'consumed');
+  assert.ok(f.store.saveSubmissionDelivery(questionRow.id, questioner.task.questionNotices[questionRef]));
+  const candidate = f.store.listWorkerCandidates().find(record => record.agentId === questioner.agentId);
+  assert.deepEqual(candidate.task.questionNotices, {});
+
+  await f.service.monitorScan({ sweep: true });
   await f.service.drainPolls();
-  const recovered = f.row('worker', final.submissionId).delivery;
-  assert.equal(recovered.state, 'pull_ready');
-  assert.equal(recovered.error, undefined);
-  assert.equal(recovered.callbackMissingSince, undefined);
-  assert.equal(recovered.nextAttemptAt, undefined);
-  assert.equal(recovered.reminder, undefined);
-  assert.deepEqual(f.named('worker').task.reports.find(report => report.final).delivery, recovered);
-  assert.deepEqual(f.noticesAbout('worker'), []);
+  const recoveredFinal = f.row('worker', final.submissionId).delivery;
+  const recoveredQuestion = f.row('questioner', question.submissionId).delivery;
+  for (const notice of [recoveredFinal, failureNotice(f.named('failed-worker')).delivery, recoveredQuestion]) {
+    assert.equal(notice.state, 'pull_ready');
+    assert.equal(notice.error, undefined);
+    assert.equal(notice.callbackMissingSince, undefined);
+    assert.equal(notice.nextAttemptAt, undefined);
+    assert.equal(notice.reminder, undefined);
+  }
+  assert.deepEqual(f.named('worker').task.reports.find(report => report.final).delivery, recoveredFinal);
+  assert.deepEqual(f.named('questioner').task.questionNotices[questionRef], recoveredQuestion);
+  for (const name of names) assert.deepEqual(f.noticesAbout(name), []);
   assert.deepEqual(f.reminders, []);
+});
+
+test('a failed member’s leftover question keeps its callback retry schedule', async t => {
+  const f = await team(t, { leadName: 'lead' });
+  await builder(f, 'worker', f.managed('lead'));
+  const ask = await f.callback('worker', { kind: 'ask', message: 'Which format?' });
+  const ref = submissionRef(ask.submissionId);
+  const nextAttemptAt = Date.now() + 5 * 60_000;
+  const worker = failMember(f, 'worker');
+  const notice = { ...f.row('worker', ask.submissionId).delivery, state: 'pending', nextAttemptAt,
+    error: { code: 'callback-target-missing' } };
+  worker.task.questionNotices[ref] = notice;
+  worker.observation.questions = [{ id: ref, state: 'pending' }];
+  assert.ok(f.store.saveSubmissionDelivery(ask.submissionId, notice, { record: worker }));
+  assert.ok(managedReader(f.store, worker));
+  const poll = t.mock.method(f.service, 'poll');
+
+  await f.service.monitorScan({ sweep: true });
+  await f.service.drainPolls();
+  assert.ok(!poll.mock.calls.some(call => call.arguments[0] === worker.agentId));
+  assert.equal(f.service.releaseWakeAt(), nextAttemptAt);
+  assert.deepEqual(f.row('worker', ask.submissionId).delivery, notice);
+  assert.deepEqual(f.noticesAbout('worker'), []);
 });
 
 for (const ending of ['cancelled', 'failed', 'answer failed', 'answer blocked']) {
@@ -733,7 +795,7 @@ for (const ending of ['cancelled', 'failed', 'answer failed', 'answer blocked'])
     const f = await team(t, { leadName: 'lead' });
     await builder(f, 'worker', f.managed('lead'));
     const ask = f.submit('lead', { kind: 'ask', message: 'May I proceed?' });
-    const lead = stopLeadDispatch(f);
+    const lead = completeDispatch(f);
     await f.settle('lead', 1);
     assert.equal(f.named('lead').state, 'awaiting_input');
 
@@ -773,7 +835,7 @@ test('an expired question releases the child report before the parent state is r
   // Model the expiry receipt landing before the monitor refreshes the parent state.
   assert.ok(f.store.enqueueSubmission({ id: questionId, agentId: lead.agentId, ownerId: lead.ownerId,
     taskId: lead.task.taskId, kind: 'ask', message: 'May I proceed?', created }));
-  stopLeadDispatch(f);
+  completeDispatch(f);
   changeMember(f, 'lead', record => { record.state = record.task.state = 'awaiting_input'; });
 
   f.cli.running.set(f.named('worker').agentId, false);
@@ -789,6 +851,38 @@ test('an expired question releases the child report before the parent state is r
   assert.ok(picked.events.some(event => event.name === 'worker'
     && event.type === 'final' && event.message === 'Implementation complete.'));
   assert.equal(f.row('worker', final.submissionId).delivery.state, 'delivered');
+});
+
+test('an expired observation-only question releases the child report for a desktop push on sweep', async t => {
+  const f = await team(t, { leadName: 'lead' });
+  await builder(f, 'worker', f.managed('lead'));
+  const questionId = 'native-question';
+  const createdAt = new Date(Date.now() - (6 * 60 + 1) * 60_000).toISOString();
+  completeDispatch(f);
+  const lead = changeMember(f, 'lead', record => {
+    record.state = record.task.state = 'awaiting_input';
+    record.observation.questions = [{ id: questionId, state: 'pending', createdAt, message: 'May I proceed?' }];
+  });
+  assert.deepEqual(f.store.submissions(lead.agentId, lead.task.taskId), []);
+  f.cli.running.set(f.named('worker').agentId, false);
+  const final = await f.callback('worker', { kind: 'report', final: true, message: 'Implementation complete.' });
+  await f.settle('worker');
+  completeDispatch(f, 'worker');
+  assert.equal(managedReader(f.store, f.named('worker')).agentId, lead.agentId);
+  assert.equal(f.row('worker', final.submissionId).delivery.state, 'pull_ready');
+  assert.deepEqual(f.noticesAbout('worker'), []);
+
+  changeMember(f, 'lead', record => {
+    (record.task.questionNotices ??= {})[questionId] = { state: 'blocked', createdAt, error: { code: 'delivery-expired' } };
+  });
+  assert.equal(f.named('lead').state, 'awaiting_input');
+  assert.deepEqual(f.named('lead').observation.questions, []);
+  assert.equal(managedReader(f.store, f.named('worker')), undefined);
+
+  await f.service.monitorScan({ sweep: true });
+  await f.service.drainPolls();
+  assert.equal(f.noticesAbout('worker').length, 1);
+  assert.match(f.noticesAbout('worker')[0].text, /Implementation complete\./);
 });
 
 test('an ended native dispatch stops reading while its member still runs', async t => {

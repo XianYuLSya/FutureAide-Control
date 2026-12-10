@@ -3,7 +3,7 @@ import {
   terminalNotice, awaitingNoticeReceipt, EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, now, uid, treeSettled, publicResult, MISSING_THREAD_CODE, terminalRound,
   releaseDueFinals, REPORT_PROTOCOL, hasWaitingTreeFinal, isHeadlessCli, NATIVE_ANSWER_REFUSALS,
   rootSummary, attributedChanges, treeCoverage, publicTree, managedReader, hasRunningDescendants,
-  hasActiveHeadlessDispatch, stoppedHeadlessDelivery, pullReadyPushDue,
+  hasActiveHeadlessDispatch, stoppedHeadlessDelivery, pullReadyPushDue, failedOrCancelledRound,
 } from './scoped-projections.mjs';
 import { createHash } from 'node:crypto';
 import { withCodexInstrumentation } from './codex-instrumentation.mjs';
@@ -85,13 +85,25 @@ function noticeDue(notice, createdAt = notice?.createdAt) {
     awaitingNoticeReceipt(notice) && Number.isFinite(attempted) ? attempted + UNCONFIRMED_AFTER_MS : Infinity);
 }
 
+function noticeRouteDue(store, record, notice, createdAt, { taskId = record.task?.taskId, question = false } = {}) {
+  if (notice?.state === 'pull_ready') return pullReadyPushDue(store, record, taskId, createdAt);
+  return !awaitingNoticeReceipt(notice) && notice?.state === 'pending' && !notice.waitingForTree
+    && !(question && failedOrCancelledRound(record)) && Boolean(managedReader(store, record, taskId));
+}
+
+export function deliveryNoticeDue(store, record, notice, createdAt = notice?.createdAt, options) {
+  return noticeRouteDue(store, record, notice, createdAt, options) ? 0 : noticeDue(notice, createdAt);
+}
+
 function recordDeliveryDue(record, dueFor = noticeDue) {
   let due = Infinity;
   for (const report of record.task?.reports ?? []) {
     if (record.state === 'cleanup_failed' && !report.failure) continue;
     due = Math.min(due, dueFor(report.delivery, report.createdAt ?? report.delivery?.createdAt));
   }
-  if (!record.closed) for (const notice of Object.values(record.task?.questionNotices ?? {})) due = Math.min(due, dueFor(notice));
+  if (!record.closed) for (const notice of Object.values(record.task?.questionNotices ?? {})) {
+    due = Math.min(due, dueFor(notice, notice?.createdAt, true));
+  }
   return due;
 }
 
@@ -244,9 +256,8 @@ export function createScopedMonitor({
     return Math.max(releaseStamp ? 0 : record.nextAttemptAt ?? 0, record.transportNextAttemptAt ?? 0);
   }
 
-  const dueFor = (record, notice, createdAt = notice?.createdAt) => notice?.state === 'pull_ready'
-    && pullReadyPushDue(store, record, record.task?.taskId, createdAt) ? 0 : noticeDue(notice, createdAt);
-  const deliveryDue = record => recordDeliveryDue(record, (notice, createdAt) => dueFor(record, notice, createdAt));
+  const dueFor = (record, notice, createdAt, question) => deliveryNoticeDue(store, record, notice, createdAt, { question });
+  const deliveryDue = record => recordDeliveryDue(record, (notice, createdAt, question) => dueFor(record, notice, createdAt, question));
 
   function workAt(record, namedEvent = false) {
     const hostAt = businessRetryAt(record);
@@ -275,16 +286,16 @@ export function createScopedMonitor({
       if (dueFor(record, report.delivery, report.createdAt ?? report.delivery?.createdAt) <= Date.now()) keys.add('r:' + report.id);
     }
     for (const [id, notice] of Object.entries(record.task?.questionNotices ?? {})) {
-      if (dueFor(record, notice) <= Date.now()) keys.add('q:' + id);
+      if (dueFor(record, notice, notice?.createdAt, true) <= Date.now()) keys.add('q:' + id);
     }
     if (owesFastPoll(record) && workAt(record) <= Date.now()) keys.add('fast');
     return keys;
   }
 
   function pendingInbox() {
-    return new Map((store.pendingSubmissionAgents?.((agentId, taskId, createdAt) => {
+    return new Map((store.pendingSubmissionAgents?.((agentId, taskId, createdAt, kind, notice) => {
       const record = store.get(agentId);
-      return record && pullReadyPushDue(store, record, taskId, createdAt);
+      return record && noticeRouteDue(store, record, notice, createdAt, { taskId, question: kind === 'ask' });
     }) ?? []).map(({ agentId, dueAt }) => [agentId, dueAt]));
   }
 
@@ -1116,7 +1127,7 @@ export function createScopedMonitor({
         if (deliveryDue(record) <= Date.now()) {
           await deliverReports(record, options);
           await deliverQuestions(record, (record.observation?.questions ?? []).filter(q => q.state === 'pending'
-            && dueFor(record, task?.questionNotices?.[q.id] ?? {}) <= Date.now()));
+            && dueFor(record, task?.questionNotices?.[q.id] ?? {}, undefined, true) <= Date.now()));
         }
         return publicResult(record);
       }
@@ -1280,7 +1291,7 @@ export function createScopedMonitor({
         answerDispatchedThisPoll = await dispatchAnswers(record, view);
       }
       const unanswered = (view.questions ?? []).filter(question => question.state === 'pending');
-      await deliverQuestions(record, unanswered.filter(q => dueFor(record, task.questionNotices?.[q.id] ?? {}) <= Date.now()));
+      await deliverQuestions(record, unanswered.filter(q => dueFor(record, task.questionNotices?.[q.id] ?? {}, undefined, true) <= Date.now()));
       for (const dispatch of task.dispatches) {
         // An answer registered by this poll is recovered by the next poll: its own
         // proven rejection must not be retried before inspect, cancel or expiry can

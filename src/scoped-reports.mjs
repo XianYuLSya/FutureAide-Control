@@ -6,7 +6,7 @@ import {
   terminalNotice, MISSING_CODEX_TREE, now, receiptProcessIdentity, rootSummary, compactText,
   EXPIRE_UNSENT_AFTER_MS, UNCONFIRMED_AFTER_MS, uid, isPullOwner, CONFIRM_ABSENCE_AFTER_MS, targetOf,
   publicResult, treeSettled, bareReportId, releaseDueFinals, attributedChanges, treeCoverage, publicTree,
-  isHeadlessCli, blocksParentFinal, pullReadyPushDue, effectiveTrustedCaller, textMessage, managedReader, readsMemberNotices,
+  isHeadlessCli, blocksParentFinal, effectiveTrustedCaller, textMessage, managedReader, readsMemberNotices,
 } from './scoped-projections.mjs';
 import { open, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -21,7 +21,7 @@ import { finalReportReady, treeReleaseText, finalReportDeadline, TREE_RELEASE_MS
 import { presentedNativeQuestion } from './report-contract.mjs';
 import { readCodexOwnerTurns, readCodexOwnerItems } from './codex-notify.mjs';
 import { threadFromResult, callingThread, ownerIdForSource, ownerIdFor } from './calling-context.mjs';
-import { noticeDue, retryDelayMs } from './scoped-monitor.mjs';
+import { deliveryNoticeDue, retryDelayMs } from './scoped-monitor.mjs';
 import { legacyAntigravityFinalReady, readsWaitReceipt, retainedWaitMember } from './scoped-wait.mjs';
 import { submitFeedback, feedbackRecordError } from './feedback-client.mjs';
 import { isParentCallbackTool } from './tool-contract.mjs';
@@ -443,11 +443,7 @@ export function createScopedReports({
     }
   }
 
-  function dueFor(record, notice, createdAt = notice?.createdAt, taskId = record.task?.taskId) {
-    if (notice?.state === 'pull_ready' && pullReadyPushDue(store, record, taskId, createdAt)) return 0;
-    if (notice?.state === 'pending' && !notice.waitingForTree && managedReader(store, record, taskId)) return 0;
-    return noticeDue(notice, createdAt);
-  }
+  const dueFor = (record, notice, createdAt, options) => deliveryNoticeDue(store, record, notice, createdAt, options);
 
   // The submission owns delivery after absorption too. Current task bodies and
   // archives supply legacy evidence by submission ID, never a second sender.
@@ -496,7 +492,8 @@ export function createScopedReports({
       const notice = submissionNotice(item, report?.delivery ?? round?.questionNotices?.[ref]);
       // A final waiting on its tree must still adopt an early settlement or a
       // corrected release deadline. Terminal mirrors retain the normal repair path.
-      if (dueOnly && !terminalNotice(notice) && !notice.waitingForTree && dueFor(record, notice, notice.createdAt, item.taskId) > Date.now()) continue;
+      if (dueOnly && !terminalNotice(notice) && !notice.waitingForTree
+        && dueFor(record, notice, notice.createdAt, { taskId: item.taskId, question: item.kind === 'ask' }) > Date.now()) continue;
       let message;
       if (report?.treeRelease) Object.assign(notice, { treeRelease: report.treeRelease, treeReleaseAt: report.treeRelease.deadlineAt, treeReleased: true });
       const mirrorNotice = target => {
@@ -1421,7 +1418,7 @@ export function createScopedReports({
             !record.task.answers?.some(answer => answer.questionIds?.includes(pending.id)))) continue;
       record.task.questionNotices ??= {};
       const notice = record.task.questionNotices[question.id] ??= { state: 'pending', createdAt: question.createdAt ?? now() };
-      await deliver(record, notice, questionPrompt(record, question.message));
+      await deliver(record, notice, questionPrompt(record, question.message), { question: true });
     }
   }
 

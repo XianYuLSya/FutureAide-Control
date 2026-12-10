@@ -126,6 +126,25 @@ const blocksParentFinal = child => !child.closed && ACTIVE.has(child.state)
 // A helper's round that can still call its own wait.
 const READING_STATES = new Set(['creating', 'running', 'awaiting_input', 'awaiting_report', 'reconnecting']);
 
+// An explicit question can end a CLI turn while its task waits to resume.
+function awaitingParentInput(store, parent) {
+  const task = parent?.task;
+  if (!task?.taskId) return false;
+  const answers = task.answers ?? [];
+  if (answers.some(answer => !answer?.dispatched && answer?.questionIds?.length)) return true;
+
+  const expired = store.expiredQuestionIds?.(parent) ?? new Set();
+  const answered = new Set(answers.flatMap(answer => answer?.questionIds ?? []));
+  const unanswered = id => !answered.has(id) && !expired.has(id);
+  const questions = store.submissions(parent.agentId, task.taskId)
+    .filter(item => item.kind === 'ask' && item.ownerId === parent.ownerId);
+  if (questions.some(item => unanswered(submissionRef(item.id)))) return true;
+
+  const observed = parent.observation?.questions ?? [];
+  if (observed.some(question => question?.state === 'pending' && unanswered(question.id))) return true;
+  return parent.state === 'awaiting_input' && !questions.length && !observed.length;
+}
+
 /**
  * The managed helper that reads this member's questions and final reports itself, if
  * there is one. A member created by a headless CLI helper answers to that helper: the
@@ -148,9 +167,10 @@ function managedReader(store, record, taskId = record?.task?.taskId) {
   const observation = parent?.observation;
   if (!parent || parent.closed || parent.ownerId !== record.ownerId || !isHeadlessCli(targetOf(parent)) || !task?.taskId
       || !READING_STATES.has(parent.state) || terminalRound(parent) || isCancelledRound(parent)
-      || ['completed', 'failed', 'cancelled', 'blocked'].includes(dispatch?.state)
-      || (Number.isSafeInteger(dispatch?.endSeq) && observation?.running === false && !observation.stale
-        && (!observation.taskId || observation.taskId === task.taskId))
+      || ['failed', 'cancelled', 'blocked'].includes(dispatch?.state)
+      || ((dispatch?.state === 'completed' || (Number.isSafeInteger(dispatch?.endSeq)
+        && observation?.running === false && !observation.stale && (!observation.taskId || observation.taskId === task.taskId)))
+        && !awaitingParentInput(store, parent))
       || task.reports?.some(report => report.final)
       || store.submissions(parent.agentId, task.taskId).some(report => report.kind === 'report' && report.final)) return undefined;
   return parent;

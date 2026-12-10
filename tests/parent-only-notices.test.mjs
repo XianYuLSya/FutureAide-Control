@@ -44,6 +44,7 @@ function claudeSession(beforeSend) {
 function codexCli() {
   const running = new Map();
   const dispatched = new Map();
+  const rejections = new Map();
   const adapter = (record, deps) => {
     const load = deps.load ?? (() => record);
     const state = () => ({ requests: {}, answered: [], ...(deps.readNativeState?.() ?? {}) });
@@ -83,6 +84,10 @@ function codexCli() {
       },
       async deliver({ requestId }) {
         const current = load();
+        const rejection = rejections.get(current.agentId);
+        if (rejection) throw Object.assign(new Error('The route is unavailable.'), {
+          code: 'proxy-unavailable', terminal: true, ...(rejection === 'blocked' ? { notSent: true } : {}),
+        });
         const native = state();
         native.requests[requestId] = { status: 'accepted', taskId: current.task?.taskId, afterSeq: 0 };
         deps.writeNativeState(native);
@@ -109,19 +114,21 @@ function codexCli() {
       async cursor() { return { throughSeq: 0 }; },
     };
   };
-  return { adapter, running, dispatched };
+  return { adapter, running, dispatched, rejections };
 }
 
 /** A desktop session → codex-cli lead → codex-cli members, sharing one file roster. */
-async function team(t, { source = 'claude-desktop', beforeSend, withLead = true } = {}) {
+async function team(t, { source = 'claude-desktop', beforeSend, withLead = true, leadName = '\u7ec4\u957f' } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'fa-parent-notices-'));
   const config = { workspace: dir, stateDirectory: path.join(dir, 'state'), configFile: path.join(dir, 'config.json'),
     idleSessionCleanup: false, antigravityColdStartMonitor: false };
   const store = new RosterStore(path.join(config.stateDirectory, 'roster.sqlite'));
   const session = claudeSession(beforeSend);
   const cli = codexCli();
+  const reminders = [];
   const service = createScopedAgents(config, { store, claudeInbox: session.inbox, backendAdapters: { 'codex-cli': cli.adapter },
-    startSharedMonitor: async () => true, notifyDesktop: () => {}, removeTree: async () => {} });
+    startSharedMonitor: async () => true, checkWorkerCapacity: async () => {}, removeTree: async () => {},
+    notifyDesktop: notice => { reminders.push(notice); } });
   const sessionId = randomUUID();
   const rootOwnerId = ownerIdForSource(source, sessionId);
   const identity = source === 'antigravity' ? { conversationId: sessionId } : { nativeSessionId: sessionId };
@@ -174,14 +181,14 @@ async function team(t, { source = 'claude-desktop', beforeSend, withLead = true 
   const noticesAbout = name => session.sent.filter(item => item.text.includes(`「${name}」`));
 
   const addLead = async () => {
-    const lead = await service.run({ name: '组长', role_tier: 'lead', target: 'codex-cli', lifetime: 'persistent',
+    const lead = await service.run({ name: leadName, role_tier: 'lead', target: 'codex-cli', lifetime: 'persistent',
       message: '统筹三层树' }, root);
-    await service.poll(named('组长').agentId);
+    await service.poll(named(leadName).agentId);
     return lead;
   };
   const lead = withLead ? await addLead() : undefined;
   return { dir, config, store, service, session, cli, root, rootOwnerId, sessionId, lead, addLead, named, managed, callback, settle,
-    row, rootWait, noticesAbout, submit };
+    row, rootWait, noticesAbout, submit, reminders };
 }
 
 async function builder(f, name = '\u540e\u7aef1', caller = f.managed('组长')) {
@@ -621,6 +628,167 @@ test('a session wait leaves in-flight pushes to read-back and a fresh wait sees 
     release.resolve();
     await pushing;
   }
+});
+
+
+function stopLeadDispatch(f) {
+  f.cli.running.set(f.named('lead').agentId, false);
+  return changeMember(f, 'lead', record => {
+    Object.assign(record.task.dispatches.at(-1), { state: 'completed', endSeq: 1 });
+    record.observation = { ...record.observation, taskId: record.task.taskId, running: false };
+  });
+}
+
+test('a parent paused for an answer remains the reader before and after its state is refreshed', async t => {
+  const f = await team(t, { leadName: 'lead' });
+  const names = ['worker', 'questioner', 'failed-worker'];
+  for (const name of names) await builder(f, name, f.managed('lead'));
+
+  f.cli.running.set(f.named('worker').agentId, false);
+  const final = await f.callback('worker', { kind: 'report', final: true, message: 'Implementation complete.' });
+  const question = await f.callback('questioner', { kind: 'ask', message: 'Which format?' });
+  f.cli.running.set(f.named('failed-worker').agentId, false);
+  for (const name of names) await f.settle(name);
+
+  function assertParentOnly() {
+    const notices = [
+      f.row('worker', final.submissionId).delivery,
+      f.row('questioner', question.submissionId).delivery,
+      f.named('failed-worker').task.reports.find(report => report.failure).delivery,
+    ];
+    for (const notice of notices) {
+      assert.equal(notice.state, 'pull_ready');
+      assert.equal(notice.error, undefined);
+      assert.equal(notice.callbackMissingSince, undefined);
+    }
+    for (const name of names) assert.deepEqual(f.noticesAbout(name), []);
+    assert.deepEqual(f.reminders, []);
+  }
+  assertParentOnly();
+
+  const ask = f.submit('lead', { kind: 'ask', message: 'May I proceed?' });
+  const lead = stopLeadDispatch(f);
+  assert.equal(lead.state, 'running', 'the parent poll has not seen the question yet');
+  for (const name of names) await f.settle(name);
+  assertParentOnly();
+
+  await f.settle('lead', 1);
+  assert.equal(f.named('lead').state, 'awaiting_input');
+  for (const name of names) await f.settle(name);
+  const root = await f.rootWait();
+  assert.deepEqual([...root.events, ...root.items].filter(item => names.includes(item.name)), []);
+  assertParentOnly();
+
+  const answer = await f.service.answer({ name: 'lead', questionId: submissionRef(ask.submissionId), message: 'Proceed.' }, f.root);
+  assert.equal(answer.answered, true);
+  await f.settle('lead');
+  assert.equal(f.named('lead').task.taskId, lead.task.taskId);
+  assert.equal(f.named('lead').state, 'running');
+  const picked = await f.service.wait({ timeoutSeconds: 0, barrier: 'all' }, f.managed('lead'));
+  assert.ok(picked.events.some(event => event.name === 'worker'
+    && event.type === 'final' && event.message === 'Implementation complete.'));
+  await f.service.flushSettlements();
+  assert.equal(f.row('worker', final.submissionId).delivery.state, 'delivered');
+  assert.equal(f.named('worker').state, 'idle');
+  for (const name of names) assert.deepEqual(f.noticesAbout(name), []);
+  assert.deepEqual(f.reminders, []);
+});
+
+test('a due-only monitor scan restores an unwritten report despite its old callback backoff', async t => {
+  const f = await team(t, { leadName: 'lead' });
+  await builder(f, 'worker', f.managed('lead'));
+  f.submit('lead', { kind: 'ask', message: 'May I proceed?' });
+  stopLeadDispatch(f);
+  await f.settle('lead', 1);
+  assert.equal(f.named('lead').state, 'awaiting_input');
+
+  f.cli.running.set(f.named('worker').agentId, false);
+  const final = await f.callback('worker', { kind: 'report', final: true, message: 'Implementation complete.' });
+  await f.settle('worker');
+  const worker = f.named('worker');
+  const report = worker.task.reports.find(report => report.id === submissionRef(final.submissionId));
+  const missingSince = new Date(Date.now() - 15 * 60_000).toISOString();
+  const notice = { ...report.delivery, state: 'pending', error: { code: 'callback-target-missing' },
+    callbackMissingSince: missingSince, reminder: { state: 'failed', missingSince },
+    nextAttemptAt: Date.now() + 5 * 60_000 };
+  report.delivery = notice;
+  assert.ok(f.store.saveSubmissionDelivery(final.submissionId, notice, { record: worker }));
+  assert.ok(f.row('worker', final.submissionId).delivery.nextAttemptAt > Date.now());
+
+  await f.service.monitorScan({ only: [worker.agentId], sweep: false });
+  await f.service.drainPolls();
+  const recovered = f.row('worker', final.submissionId).delivery;
+  assert.equal(recovered.state, 'pull_ready');
+  assert.equal(recovered.error, undefined);
+  assert.equal(recovered.callbackMissingSince, undefined);
+  assert.equal(recovered.nextAttemptAt, undefined);
+  assert.equal(recovered.reminder, undefined);
+  assert.deepEqual(f.named('worker').task.reports.find(report => report.final).delivery, recovered);
+  assert.deepEqual(f.noticesAbout('worker'), []);
+  assert.deepEqual(f.reminders, []);
+});
+
+for (const ending of ['cancelled', 'failed', 'answer failed', 'answer blocked']) {
+  test('an orphaned failure notice reaches the session when a paused parent is ' + ending, async t => {
+    const f = await team(t, { leadName: 'lead' });
+    await builder(f, 'worker', f.managed('lead'));
+    const ask = f.submit('lead', { kind: 'ask', message: 'May I proceed?' });
+    const lead = stopLeadDispatch(f);
+    await f.settle('lead', 1);
+    assert.equal(f.named('lead').state, 'awaiting_input');
+
+    f.cli.running.set(f.named('worker').agentId, false);
+    await f.settle('worker');
+    const failure = () => f.named('worker').task.reports.find(report => report.failure).delivery;
+    assert.equal(failure().state, 'pull_ready');
+    assert.deepEqual(f.noticesAbout('worker'), []);
+
+    if (ending === 'cancelled') {
+      assert.equal((await f.service.cancel({ name: 'lead' }, f.root)).queued, true);
+      assert.equal(f.named('lead').task.cancelRequested, true);
+    } else if (ending === 'failed') {
+      failMember(f, 'lead');
+    } else {
+      const rejection = ending.slice('answer '.length);
+      f.cli.rejections.set(lead.agentId, rejection);
+      const result = await f.service.answer({ name: 'lead', questionId: submissionRef(ask.submissionId), message: 'Proceed.' }, f.root);
+      assert.equal(result.answered, false);
+      assert.equal(result.error.code, 'proxy-unavailable');
+      assert.equal(f.named('lead').state, 'awaiting_input');
+      assert.equal(f.named('lead').task.dispatches.at(-1).state, rejection);
+    }
+
+    await f.settle('worker');
+    assert.equal(failure().state, 'delivered');
+    assert.equal(f.noticesAbout('worker').length, 1);
+  });
+}
+
+test('an expired question releases the child report before the parent state is refreshed', async t => {
+  const f = await team(t, { source: 'antigravity', leadName: 'lead' });
+  const worker = await builder(f, 'worker', f.managed('lead'));
+  const lead = f.named('lead');
+  const questionId = randomUUID();
+  const created = new Date(Date.now() - (6 * 60 + 1) * 60_000).toISOString();
+  // Model the expiry receipt landing before the monitor refreshes the parent state.
+  assert.ok(f.store.enqueueSubmission({ id: questionId, agentId: lead.agentId, ownerId: lead.ownerId,
+    taskId: lead.task.taskId, kind: 'ask', message: 'May I proceed?', created }));
+  stopLeadDispatch(f);
+  changeMember(f, 'lead', record => { record.state = record.task.state = 'awaiting_input'; });
+
+  f.cli.running.set(f.named('worker').agentId, false);
+  const final = await f.callback('worker', { kind: 'report', final: true, message: 'Implementation complete.' });
+  await f.settle('worker');
+  assert.deepEqual((await f.rootWait({ taskKeys: [worker.taskKey] })).events, []);
+  assert.equal(f.row('worker', final.submissionId).delivery.state, 'pull_ready');
+
+  assert.ok(f.store.saveSubmissionDelivery(questionId, { state: 'blocked', createdAt: created,
+    error: { code: 'delivery-expired' } }));
+  assert.equal(f.named('lead').state, 'awaiting_input');
+  const picked = await f.rootWait({ taskKeys: [worker.taskKey] });
+  assert.ok(picked.events.some(event => event.name === 'worker'
+    && event.type === 'final' && event.message === 'Implementation complete.'));
+  assert.equal(f.row('worker', final.submissionId).delivery.state, 'delivered');
 });
 
 test('an ended native dispatch stops reading while its member still runs', async t => {

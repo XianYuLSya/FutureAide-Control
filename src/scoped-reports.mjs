@@ -443,8 +443,11 @@ export function createScopedReports({
     }
   }
 
-  const dueFor = (record, notice, createdAt = notice?.createdAt, taskId = record.task?.taskId) =>
-    notice?.state === 'pull_ready' && pullReadyPushDue(store, record, taskId, createdAt) ? 0 : noticeDue(notice, createdAt);
+  function dueFor(record, notice, createdAt = notice?.createdAt, taskId = record.task?.taskId) {
+    if (notice?.state === 'pull_ready' && pullReadyPushDue(store, record, taskId, createdAt)) return 0;
+    if (notice?.state === 'pending' && !notice.waitingForTree && managedReader(store, record, taskId)) return 0;
+    return noticeDue(notice, createdAt);
+  }
 
   // The submission owns delivery after absorption too. Current task bodies and
   // archives supply legacy evidence by submission ID, never a second sender.
@@ -1048,6 +1051,8 @@ export function createScopedReports({
       delete notice.blockedAt;
       delete notice.waitingForTree;
       delete notice.nextAttemptAt;
+      delete notice.callbackMissingSince;
+      if (notice.reminder?.state === 'failed') delete notice.reminder;
       if (JSON.stringify(notice) === before) return true;
       persist();
       return true;

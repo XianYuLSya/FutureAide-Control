@@ -260,7 +260,13 @@ for (const scenario of ['ready', 'benign', 'unavailable', 'expired lease', 'stil
       const app = ${JSON.stringify(applicationEnv)};
       const genericProxy = { HTTP_PROXY: 'http://127.0.0.1:21998', HTTPS_PROXY: 'http://127.0.0.1:21999',
         ALL_PROXY: 'http://127.0.0.1:22000', NO_PROXY: 'fixture.invalid' };
-      const env = { ...process.env, ...app, ...genericProxy, FUTUREAIDE_REPORT_PORT: '${port}' };
+      // A plain object retains both inherited http_proxy and fixture HTTP_PROXY.
+      // Replace each fixture key using the host's case-insensitive semantics.
+      const env = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (Object.hasOwn(genericProxy, key.toUpperCase()) || Object.hasOwn(app, key.toUpperCase())) delete env[key];
+      }
+      Object.assign(env, app, genericProxy, { FUTUREAIDE_REPORT_PORT: '${port}' });
       delete env.FUTUREAIDE_CODEX_FALLBACK_HOMES;
       env.futureaide_codex_fallback_homes = app.FUTUREAIDE_CODEX_FALLBACK_HOMES;
       const monitorKeys = [MONITOR_LEASE, MONITOR_READY_LEASE, MONITOR_PROCESS_LEASE];
@@ -499,18 +505,26 @@ for (const scenario of ['ready', 'benign', 'unavailable', 'expired lease', 'stil
           assert.deepEqual([health.pid, health.authenticatedCaller], [identity.pid, 'antigravity']);
           await noLaunchFiles();
 
-          const run = await fetch(reportUrl(${port}), { method: 'POST', headers: {
-            ...currentContractHeaders, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-            'x-futureaide-caller': 'antigravity', authorization: 'Bearer ' + token,
-            'x-antigravity-conversation-id': 'monitor-admission-fixture',
-            'x-antigravity-workspace-b64': Buffer.from(workspace).toString('base64'),
-          }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'fac_run',
-            arguments: { name: 'monitor-admission', target: 'agy-cli', lifetime: 'once', message: 'Offline fixture' },
-          } }) });
-          assert.equal(run.status, 200);
-          const rpc = await run.json();
-          assert.equal(rpc.error, undefined, JSON.stringify(rpc));
-          assert.notEqual(rpc.result?.isError, true, JSON.stringify(rpc));
+          async function callTool(id, name, args) {
+            const response = await fetch(reportUrl(${port}), { method: 'POST', headers: {
+              ...currentContractHeaders, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+              'x-futureaide-caller': 'antigravity', authorization: 'Bearer ' + token,
+              'x-antigravity-conversation-id': 'monitor-admission-fixture',
+              'x-antigravity-workspace-b64': Buffer.from(workspace).toString('base64'),
+            }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) });
+            assert.equal(response.status, 200);
+            const rpc = await response.json();
+            assert.equal(rpc.id, id);
+            assert.equal(rpc.error, undefined, JSON.stringify(rpc));
+            assert.notEqual(rpc.result?.isError, true, JSON.stringify(rpc));
+            return rpc.result.content[0].text;
+          }
+          assert.match(await callTool(1, 'FAC_new_T', { root: workspace }), /^team[0-9]+ 创建成功$/);
+          const receipt = JSON.parse(await callTool(2, 'FAC_new_A', {
+            name: 'once:monitor-admission', target: 'agy-cli', message: 'Offline fixture',
+          }));
+          assert.equal(receipt.name, 'monitor-admission');
+          assert.ok(receipt.taskKey);
           const proof = await waitFor(async () => JSON.parse(await readFile(${JSON.stringify(workerProof)}, 'utf8')), 'real CLI launched by the monitor');
           assert.deepEqual(proof.app, app);
           assert.equal(proof.systemRoot, systemRoot);

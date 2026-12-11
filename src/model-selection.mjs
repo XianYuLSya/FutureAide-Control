@@ -329,7 +329,7 @@ export function actualModelName(value) {
 }
 
 export const EFFORT_ORDER = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-export const FACTORY_MODEL_DEFAULT_EFFORTS = Object.freeze({ 'gpt-6.2-astra': 'high' });
+export const FACTORY_MODEL_DEFAULT_EFFORTS = Object.freeze({ 'gpt-6.3-astra': 'high' });
 
 function familyEffort(catalog, entry, effort) {
   const family = catalog?.visibleModelTarget === 'agy-cli' && agyFamily(entry.id);

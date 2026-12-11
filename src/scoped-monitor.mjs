@@ -151,6 +151,7 @@ function pollFacts(record) {
   const task = record.task ?? {};
   return JSON.stringify({
     state: record.state, taskState: task.state, error: record.error, usage: record.usage, taskUsage: task.usage,
+    usageDetails: task.usageDetails,
     nextAttemptAt: record.nextAttemptAt, retryAttempts: record.retryAttempts,
     cancel: [task.cancelAccepted, task.cancelPending, task.cancelVerified, task.cancelTreeSettled, task.cancelError],
     answers: task.answers?.map(({ message, ...answer }) => answer),
@@ -565,7 +566,7 @@ export function createScopedMonitor({
         ? previous.activityAt : new Date(clock - own.silentSeconds * 1000).toISOString();
     }
     const activityFacts = activityAt && activityStep ? { activityAt, activityStep } : undefined;
-    if (targetOf(record) === 'agy-cli') {
+    if (targetOf(record) === 'agy-cli' || own.usageDetails?.source === 'codex-cli') {
       // The backend replays the native requests for both totals. An omitted value
       // clears the old mirror, and usageDetails still describes unverified fields.
       record.usage = own.agentUsage;

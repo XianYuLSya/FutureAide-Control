@@ -351,10 +351,10 @@ test('the five public tools enforce strict schemas and reject all legacy tool na
   }
   assert.deepEqual(Object.keys(schemas.new_T.properties), ['root']);
   assert.deepEqual(schemas.new_T.required, ['root']);
-  assert.deepEqual(Object.keys(schemas.new_A.properties).sort(), ['effort', 'message', 'model', 'name', 'target']);
+  assert.deepEqual(Object.keys(schemas.new_A.properties).sort(), ['baseSha', 'effort', 'message', 'model', 'name', 'target', 'worktree']);
   assert.deepEqual(schemas.new_A.properties.target.enum, ['codex-cli', 'claude-cli', 'agy-cli']);
   assert.deepEqual(schemas.new_A.required, ['name', 'message']);
-  assert.deepEqual(Object.keys(schemas.run.properties).sort(), ['message', 'name']);
+  assert.deepEqual(Object.keys(schemas.run.properties).sort(), ['ifIdle', 'message', 'name']);
   assert.deepEqual(schemas.run.required, ['name', 'message']);
   assert.deepEqual(Object.keys(schemas.answer.properties).sort(), ['message', 'name', 'question_id']);
   assert.deepEqual(schemas.team.properties.action.enum, ['list', 'inspect', 'stop', 'delete', 'merge', 'reparent']);
@@ -372,6 +372,10 @@ test('the five public tools enforce strict schemas and reject all legacy tool na
     ['FAC_new_A', { name: 'member', message: 'task', model: ' ' }],
     ['FAC_new_A', { name: 'member', message: 'task', effort: '' }],
     ['FAC_new_A', { name: 'member', message: 'task', worktree: true }],
+    ['FAC_new_A', { name: 'member', message: 'task', baseSha: 'b'.repeat(40) }],
+    ['FAC_new_A', { name: 'member', message: 'task', worktree: false, baseSha: 'b'.repeat(40) }],
+    ['FAC_new_A', { name: 'member', message: 'task', worktree: true, baseSha: 'HEAD' }],
+    ['FAC_run', { name: 'member', message: 'task', ifIdle: 'true' }],
     ['FAC_new_A', { name: 'member', message: 'task', timeout: 'fast' }],
     ['FAC_new_A', { name: 'member', message: 'task', timeout_minutes: 30 }],
     ['FAC_new_A', { name: 'member', message: 'task', client: 'claude-cli' }],
@@ -424,6 +428,18 @@ test('the five public tools enforce strict schemas and reject all legacy tool na
   await contents(client, 'FAC_new_A', { name: 'member', message: 'task', target: 'claude-cli', model: 'm', effort: 'high' });
   assert.deepEqual(calls.pop(), ['newAgent', { name: 'member', message: 'task', target: 'claude-cli', model: 'm', effort: 'high' }]);
 
+  const isolated = { name: 'member', message: 'review', worktree: true, baseSha: 'a'.repeat(40) };
+  await contents(client, 'FAC_new_A', isolated);
+  assert.deepEqual(calls.pop(), ['newAgent', isolated]);
+  const guarded = { name: 'member', message: 'next', ifIdle: true };
+  await contents(client, 'FAC_run', guarded);
+  assert.deepEqual(calls.pop(), ['say', guarded]);
+  for (const [name, args] of [['FAC_new_A', isolated], ['FAC_run', guarded]]) {
+    const tool = tools.find(t => t.name === name);
+    assert.deepEqual(forwardCall(name, args, tools), { name, arguments: args });
+    const stale = { ...tool, inputSchema: { properties: { name: {}, message: {} } } };
+    assert.throws(() => forwardCall(name, args, [stale]), { code: 'surface-upgrade-required' });
+  }
   assert.deepEqual(await contents(client, 'FAC_run', { name: 'member', message: 'pivot now' }),
     { name: 'member', taskKey: 'urgent-receipt', wakeCmd: 'fac-wait' });
   assert.deepEqual(calls.pop(), ['say', { name: 'member', message: 'pivot now' }]);

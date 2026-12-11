@@ -1129,7 +1129,7 @@ test('removing the Home pool requires positive, read-only evidence before resumi
     assert.equal(turn.args[1] === 'resume', expectedResume);
     assert.equal(turn.args.includes(request.resumeThreadId), expectedResume);
     assert.equal(turn.prompt, expectedResume ? 'Continue the work'
-      : '受管子代理。普通回复上级收不到。\n遇阻停步调 fac 的 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。\n\nContinue the work');
+      : '受管子代理。普通回复上级收不到。\n先完成授权内能独立做的事。只在必须由上级决定时调 fac 的 FAC_ask({ message }) 并停步。进度报 FAC_report({ message, final: false })，完工调 FAC_report({ message, final: true })。\n\nContinue the work');
     assert.equal(await readFile(path.join(directory, 'prompt.txt'), 'utf8'), turn.prompt);
     if (saved) assert.equal(await readFile(filename, 'utf8'), savedText);
     else await assert.rejects(readFile(filename), { code: 'ENOENT' });

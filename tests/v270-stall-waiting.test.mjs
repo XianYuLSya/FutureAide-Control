@@ -441,7 +441,11 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
     await rm(workspace, { recursive: true, force: true });
   });
 
-  const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const team = async (args = {}) => {
+    const result = await client.callTool({ name: 'FAC_team', arguments: args });
+    assert.notEqual(result.isError, true, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
   // Register owner context in store first so direct inserts share the exact ownerId.
   const { ownerId } = await service.list(extra);
 
@@ -451,7 +455,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   const key = store.saveTaskKey(ownerId, lead.agentId, lead.task.requestId, lead.task.taskId);
 
   // Control: alone without helpers or in-flight wait -> stalled in list, wait, and service.inspect.
-  assert.equal((await call('fac_list')).items[0].stalled, true);
+  assert.equal((await team()).items[0].stalled, true);
   assert.equal((await service.inspect({ name: 'lead', view: 'summary' }, { ...extra, contract: '2.6' })).stalled, true);
 
   // Case A: runningChildren > 0 (helper active) across list, wait, changes, and inspect (summary & messages).
@@ -466,7 +470,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   liveObservations.set(helper.agentId, helper.observation);
   store.insert(helper);
 
-  const mcpList = await call('fac_list');
+  const mcpList = await team();
   assert.equal(mcpList.items.find(i => i.name === 'lead').stalled, false);
   assert.equal(mcpList.items.find(i => i.name === 'lead').activity.step, WAITING);
 
@@ -488,18 +492,18 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   assert.equal(waitLeadChild.stalled, undefined);
   assert.equal(waitLeadChild.activity, WAITING);
 
-  const inspectDefaultChild = await call('fac_inspect', { name: 'lead' });
+  const inspectDefaultChild = await team({ action: 'inspect', name: 'lead' });
   assert.equal(inspectDefaultChild.activity, WAITING);
   assert.equal(inspectDefaultChild.stalled, undefined);
   assert.doesNotMatch(JSON.stringify(inspectDefaultChild), /"stalled":true|已静默/);
 
-  const inspectMessagesChild = await call('fac_inspect', { name: 'lead', view: 'messages' });
+  const inspectMessagesChild = await team({ action: 'inspect', name: 'lead', view: 'messages' });
   assert.equal(inspectMessagesChild.activity, WAITING);
   assert.equal(inspectMessagesChild.stalled, undefined);
   assert.equal(inspectMessagesChild.tree.nodes[0].activity, WAITING);
   assert.equal(inspectMessagesChild.tree.nodes[0].stalled, undefined);
 
-  const inspectChangesMcp = await call('fac_inspect', { name: 'lead', view: 'changes' });
+  const inspectChangesMcp = await team({ action: 'inspect', name: 'lead', view: 'changes' });
   assert.doesNotMatch(JSON.stringify(inspectChangesMcp), /"stalled":true|已静默/);
 
   const rawInspectChild = await service.inspect({ name: 'lead', view: 'summary' }, { ...extra, contract: '2.6' });
@@ -524,7 +528,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   liveObservations.set(lead.agentId, inFlightObs);
   store.save(updatedLead);
 
-  const listInFlight = (await call('fac_list')).items.find(i => i.name === 'lead');
+  const listInFlight = (await team()).items.find(i => i.name === 'lead');
   assert.equal(listInFlight.stalled, false);
   assert.equal(listInFlight.activity.step, WAITING);
 
@@ -541,7 +545,7 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   assert.equal(rawWaitInFlight.tree.nodes[0].activity, WAITING);
   assert.equal(rawWaitInFlight.tree.nodes[0].stalled, undefined);
 
-  const inspectInFlight = await call('fac_inspect', { name: 'lead', view: 'messages' });
+  const inspectInFlight = await team({ action: 'inspect', name: 'lead', view: 'messages' });
   assert.equal(inspectInFlight.activity, WAITING);
   assert.equal(inspectInFlight.stalled, undefined);
   assert.equal(inspectInFlight.tree.nodes[0].activity, WAITING);
@@ -554,6 +558,6 @@ test('S04 publicTree, list, wait, changes and inspect unify waiting activity and
   liveObservations.set(lead.agentId, hungAfterWait);
   store.save(latestLead);
 
-  assert.equal((await call('fac_list')).items.find(i => i.name === 'lead').stalled, true);
+  assert.equal((await team()).items.find(i => i.name === 'lead').stalled, true);
   assert.equal((await service.inspect({ name: 'lead', view: 'summary' }, { ...extra, contract: '2.6' })).stalled, true);
 });

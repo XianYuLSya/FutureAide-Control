@@ -1472,7 +1472,7 @@ export async function spawnHeadlessWorker(script, directory, {
   }
 }
 
-async function nativeWorkerPid(child) {
+export async function nativeWorkerPid(child) {
   return new Promise((resolve, reject) => {
     let seen = '';
     const finish = (error, pid) => {
@@ -1481,7 +1481,16 @@ async function nativeWorkerPid(child) {
       child.off('exit', onExit);
       if (error) reject(error); else resolve(pid);
     };
-    const onExit = () => finish(new Error('The Windows worker launcher exited before acknowledging the worker.'));
+    const onExit = code => {
+      // RunLaunch returns 2 before creation or 3 if the suspended worker could
+      // not resume. Other exits can race the acknowledgement of a live worker.
+      if (code === 2 || code === 3) {
+        const action = code === 2 ? 'create' : 'resume';
+        return finish(Object.assign(new Error(`The Windows launcher could not ${action} the worker.`),
+          { code: 'worker-launch-failed', terminal: true, notSent: true }));
+      }
+      finish(new Error('The Windows worker launcher exited before acknowledging the worker.'));
+    };
     const timer = setTimeout(() => {
       child.kill();
       finish(new Error('The Windows worker launcher did not acknowledge the worker.'));

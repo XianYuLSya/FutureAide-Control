@@ -170,6 +170,12 @@ test('FAC_run preempts a running member with urgent high priority and never crea
   await f.service.poll(member.agentId);
   assert.equal(f.backend.sessions.get(member.agentId).running, true);
 
+  const guarded = await call(f.owner, 'FAC_run', { name: 'once:worker1', message: 'next task', ifIdle: true });
+  assert.equal(guarded.error.code, 'member-active');
+  assert.equal(f.record('worker1').task.taskId, member.task.taskId);
+  assert.equal(f.record('worker1').lifetime, 'persistent');
+  assert.equal(f.backend.events.preempt.length, 0);
+  assert.equal(f.backend.events.deliver.length, 1);
   const urgent = await call(f.owner, 'FAC_run', { name: 'worker1', message: 'stop and switch now' });
   assert.equal(urgent.name, 'worker1');
   assert.ok(urgent.taskKey);

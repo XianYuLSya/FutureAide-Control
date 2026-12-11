@@ -370,8 +370,14 @@ export async function callCodexOwner(threadId, toolName, args, options = {}) {
       throw Object.assign(new Error('Codex returned no thread metadata.'), { code: 'codex-native-rpc-invalid-response' });
     } catch (error) {
       if (isCodexThreadMissing(error)) throw codexThreadNotFound(threadId);
-      if (!isCodexRpcUnavailable(error) && !/no rollout|unknown thread/i.test(String(error?.message ?? ''))) throw error;
-      // Only an unavailable transport falls through to app-tools.
+      // Some Electron hosts expose the desktop bridge but not its MCP transport.
+      // Only this read may fall through. A rejected operation is still final.
+      const missingTransport = error?.code === 'codex-native-rpc-rejected'
+        && /"mcp-request" is not implemented in Electron\.?$/.test(String(error.rpcMessage ?? error.message));
+      if (missingTransport && settings.ownerMetadata && args?.threadId === threadId && !args.includeOutputs && !args.includeTurns) {
+        return settings.ownerMetadata(threadId);
+      }
+      if (!missingTransport && !isCodexRpcUnavailable(error) && !/no rollout|unknown thread/i.test(String(error?.message ?? ''))) throw error;
     }
   }
   if (rpcEnabled && toolName === 'send_message_to_thread' && typeof args?.prompt === 'string') {

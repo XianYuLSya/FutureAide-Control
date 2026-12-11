@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { callCodexOwner } from './codex-notify.mjs';
@@ -202,8 +204,46 @@ async function resolveManagedCliOwner(caller, { knownOwner, defaultWorkspace } =
   };
 }
 
+// Only the verified caller lookup can request this projection. The stdio app
+// server reads stored metadata without subscribing, resuming or starting a turn.
+async function readLocalCodexWorkspace(threadId) {
+  const { findCodexCli } = await import('./codex-cli-runner.mjs');
+  const cli = await findCodexCli();
+  const unavailable = () => Object.assign(new Error('Cannot read the calling project. Check the local Codex CLI and reopen the workspace.'),
+    { code: 'calling-context-unavailable' });
+  if (!cli || !path.isAbsolute(cli)) throw unavailable();
+  const child = spawn(cli, ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  const lines = createInterface({ input: child.stdout });
+  const timer = setTimeout(() => child.kill(), 8000);
+  const send = message => child.stdin.write(JSON.stringify(message) + '\n');
+  child.on('error', () => lines.close());
+  child.stdin.on('error', () => lines.close());
+  try {
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'futureaide_workspace', version: '1.0.0' } } });
+    for await (const line of lines) {
+      let reply;
+      try { reply = JSON.parse(line); } catch { throw unavailable(); }
+      if (reply.id === 1) {
+        if (!reply.result) throw unavailable();
+        send({ method: 'initialized' });
+        send({ id: 2, method: 'thread/read', params: { threadId, includeTurns: false } });
+      } else if (reply.id === 2) {
+        const thread = reply.result?.thread;
+        if (thread?.id !== threadId || !path.isAbsolute(thread.cwd ?? '')) throw unavailable();
+        return { thread: { id: thread.id, cwd: thread.cwd }, via: 'local-metadata' };
+      }
+    }
+    throw unavailable();
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+    child.stdin.end();
+    if (child.exitCode === null) child.kill();
+  }
+}
+
 /**
- * The host supplies identity; only the native desktop supplies the initial cwd.
+ * The host supplies identity, and Codex supplies the initial cwd.
  * A verified Claude or Antigravity caller takes precedence over the Codex metadata
  * path, and the owners are namespaced apart. A Codex caller is read over the native
  * RPC first; a desktop without a debug port falls back to its app-tools bridge,
@@ -232,11 +272,11 @@ export async function resolveCallingContext(extra, {
     if (knownOwner.ownerId !== ownerId || knownOwner.threadId !== threadId) throw new Error('Saved chat ownership does not match the caller.');
     return knownOwner;
   }
-  // The shared owner entry reads over native RPC first and falls back to app-tools
-  // only when no debug port exists. A confirmed missing thread is terminal.
+  // A missing owner or permission denial is final. An unsupported Electron
+  // transport can use the local metadata projection only for this lookup.
   const lookup = await callCodex(threadId, 'read_thread', {
     threadId, turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 100,
-  }, { nativeRequest, ...(codexInvoke ? { invoke: codexInvoke } : {}) });
+  }, { nativeRequest, ownerMetadata: readLocalCodexWorkspace, ...(codexInvoke ? { invoke: codexInvoke } : {}) });
   const thread = threadFromResult(lookup);
   if (thread?.id?.toLowerCase() !== threadId || typeof thread.cwd !== 'string' || !path.isAbsolute(thread.cwd)) {
     throw Object.assign(new Error('The calling Codex chat and its local project could not be verified.'), { code: 'calling-context-unavailable' });

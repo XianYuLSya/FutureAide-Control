@@ -162,31 +162,56 @@ test('inspect lists an accepted supplement with its real route and keeps legacy 
   } finally { f.service.close(); }
 });
 
+test('a regular supplement queues behind the active turn without consuming its question', async () => {
+  const f = await fixture();
+  try {
+    const helper = await start(f);
+    f.codex.state.question = { id: 'open', state: 'pending', message: 'Which branch?' };
+    const receipt = await f.service.send({ name: helper.name, message: 'Also check logs.' }, extra());
+    const row = inputFor(await view(f, helper.name), receipt.requestId);
+    for (const item of [receipt, row]) {
+      assert.equal(item.delivery, 'after-current');
+      assert.equal(item.afterTurnId, helper.turnA);
+      assert.equal(item.accepted, false);
+      assert.equal(item.queued, true);
+    }
+    assert.equal(f.codex.state.question.state, 'pending');
+    assert.equal(f.codex.calls.answer.length, 0);
+  } finally { f.service.close(); }
+});
+
+async function registerAnswer(f, helper, questionId) {
+  f.codex.state.question = { id: questionId, state: 'pending', message: 'Which branch?' };
+  const receipt = await f.service.answer({ name: helper.name, questionId, message: 'Use the release branch.' }, extra());
+  assert.equal(receipt.answered, true);
+  assert.equal(receipt.state, 'resuming');
+  assert.deepEqual(receipt.questionIds, [questionId]);
+  assert.ok(receipt.answerId);
+  assert.ok(receipt.taskKey);
+  assert.equal(f.codex.calls.answer.length, 1);
+  assert.equal(f.codex.calls.answer[0].answerId, receipt.answerId);
+  assert.equal(f.codex.calls.deliver.some(call => call.kind === 'answer'), false);
+  const pending = inputFor(await view(f, helper.name), receipt.answerId);
+  assert.ok(pending, 'the pending input is keyed by the answer receipt');
+  assert.equal(pending.delivery, 'answer-pending');
+  assert.equal(pending.accepted, false);
+  assert.equal(pending.queued, true);
+  assert.equal(pending.mode, 'steer');
+  assert.equal('turnId' in pending, false, 'registration alone proves no turn');
+  return receipt.answerId;
+}
+
 test('an answer is answer-pending until its actual dispatch, then answered with that turn', async () => {
   const f = await fixture();
   try {
     const helper = await start(f);
-    f.codex.state.question = { id: 'codex-question-pending', state: 'pending', message: 'Which branch?' };
-    const answer = await f.service.send({ name: helper.name, message: 'Use the release branch.' }, extra());
-    assert.equal(answer.delivery, 'answer-pending');
-    assert.equal(answer.accepted, false);
-    assert.equal(answer.queued, true);
-
-    const pending = inputFor(await view(f, helper.name), answer.requestId);
-    assert.ok(pending, 'the answer row is keyed by the requestId the caller kept');
-    assert.equal(pending.delivery, 'answer-pending');
-    assert.equal(pending.accepted, false);
-    assert.equal(pending.queued, true);
-    assert.equal(pending.mode, 'steer');
-    assert.equal('turnId' in pending, false, 'registration alone proves no turn');
-
-    // A ends; the next poll writes the answer into a new turn B. The answer dispatch
-    // has a different internal request id and is matched through answerIds/questionIds.
+    const answerId = await registerAnswer(f, helper, 'codex-question-pending');
+    // A ends; the next poll writes the answer into a new turn B.
     f.codex.state.running = false;
     await f.service.poll(helper.agentId);
     const turnB = `turn-${f.codex.state.turnSeq}`;
     assert.notEqual(turnB, helper.turnA);
-    const delivered = inputFor(await view(f, helper.name), answer.requestId);
+    const delivered = inputFor(await view(f, helper.name), answerId);
     assert.equal(delivered.delivery, 'answered');
     assert.equal(delivered.accepted, true);
     assert.equal(delivered.queued, false);
@@ -200,15 +225,13 @@ test('a failed answer dispatch stays blocked with its reason instead of reportin
   const f = await fixture({ failAnswerDelivery: true });
   try {
     const helper = await start(f);
-    f.codex.state.question = { id: 'codex-question-fail', state: 'pending', message: 'Which branch?' };
-    const answer = await f.service.send({ name: helper.name, message: 'Use the release branch.' }, extra());
-    assert.equal(answer.delivery, 'answer-pending');
+    const answerId = await registerAnswer(f, helper, 'codex-question-fail');
 
     f.codex.state.running = false;
     await f.service.poll(helper.agentId);
     assert.equal(f.codex.calls.deliver.some(call => call.kind === 'answer'), true, 'the answer write was attempted');
 
-    const failed = inputFor(await view(f, helper.name), answer.requestId);
+    const failed = inputFor(await view(f, helper.name), answerId);
     assert.ok(failed, 'the failed answer keeps its own input row');
     assert.notEqual(failed.delivery, 'answered', 'dispatched=true alone is not delivery evidence');
     assert.equal(failed.delivery, 'blocked');
@@ -223,12 +246,11 @@ test('accepted without a native route reports route-unknown, never answered/curr
   const f = await fixture({ answerRouteUnknown: true });
   try {
     const helper = await start(f);
-    f.codex.state.question = { id: 'codex-question-route', state: 'pending', message: 'Which branch?' };
-    const answer = await f.service.send({ name: helper.name, message: 'Use the release branch.' }, extra());
+    const answerId = await registerAnswer(f, helper, 'codex-question-route');
     f.codex.state.running = false;
     await f.service.poll(helper.agentId);
 
-    const row = inputFor(await view(f, helper.name), answer.requestId);
+    const row = inputFor(await view(f, helper.name), answerId);
     assert.equal(row.delivery, 'accepted-route-unknown');
     assert.equal(row.accepted, true);
     assert.equal(row.queued, false);

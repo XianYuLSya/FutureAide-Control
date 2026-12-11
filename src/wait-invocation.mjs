@@ -52,7 +52,7 @@ const CLI_STRING_OPTIONS = new Set([
   '--lifetime', '--base-sha', '--question-id',
 ]);
 const CLI_BOOLEAN_OPTIONS = new Set([
-  '--background', '--follow-chain', '--raw', '--no-activate',
+  '--background', '--follow-chain', '--raw', '--reports', '--no-activate',
   '--refresh', '--rebind', '--help', '-h',
   '--kill-tree', '--urgent', '--worktree', '--discard-worktree',
 ]);

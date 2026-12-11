@@ -41,12 +41,12 @@ export const isBatchDelete = (name, args) => name === 'FAC_team' && args?.action
 export const readOnlyCall = (name, args = {}) => name === 'FAC_team' && TEAM_READ_ACTIONS.includes(resolveTeamAction(args));
 
 export const SERVER_INSTRUCTIONS = `调度子代理。工具前缀 FAC_，直接调用无需读 schema。建团队用 FAC_new_T({ root })，root 为项目根目录绝对路径，只有最上层主控能建，之后本对话及全部下级新建的子代理都归这个团队。
-派发：FAC_new_A({ name, message }) 新建，name 用预设名加可选数字编号（如 worker1）套用预设，可另传 target/model/effort 直接指定执行端、模型、推理强度，同名自动编号，后续用回执里的 name；FAC_run({ name, message }) 续派已有成员，忙时插队打断当前轮。成员默认常驻，name 前加 once:（如 once:worker1）则这一轮做完即回收。
-等待：派发后关超时，后台跑一次回执里的 wakeCmd。
+派发：FAC_new_A({ name, message }) 新建，预设名可加数字（如 worker1），target/model/effort 按需覆盖，同名自动编号。指定版本隔离传 worktree:true 和完整 baseSha。默认常驻，前加 once: 则做完即回收。FAC_run({ name, message }) 用实际成员名，常规续派加 ifIdle:true，忙时拒绝。省略会插队打断当前轮。
+等待：派发后关超时，直属后台跑一次 wakeCmd。多项中任一完成即可推进时用 --barrier any。
 查管：FAC_team 默认列成员，传 action 做 inspect/stop/delete/merge/reparent；答问用 FAC_answer。
-子代理：遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。`;
+子代理：先办完能独立办的。仅需上级决定时调 FAC_ask 并停步。进度用 FAC_report({ message, final: false })，完工调 FAC_report({ message, final: true })。`;
 
-export const MANAGED_CALLBACK_INSTRUCTIONS = '子代理回传。遇阻调 FAC_ask 停步，完工调 FAC_report({ message, final: true })。';
+export const MANAGED_CALLBACK_INSTRUCTIONS = '子代理回传。先办完能独立办的。仅需上级决定时调 FAC_ask 并停步。进度用 FAC_report({ message, final: false })，完工调 FAC_report({ message, final: true })。';
 
 export const CLI_TARGETS = Object.freeze(['codex-cli', 'claude-cli', 'agy-cli']);
 export const priorities = ['high', 'normal', 'low'];
@@ -82,6 +82,7 @@ export const publicNewTeamSchema = z.strictObject({
     .describe('项目根目录绝对路径。'),
 });
 
+const fullCommit = z.string().regex(/^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$/);
 export const publicNewAgentSchema = z.strictObject({
   name: memberPath.describe('新成员名（预设名加可选数字编号，如 worker1），同名自动编号；前加 once: 则做完这一轮即回收，1-160字。'),
   message: text().describe('非空任务内容，1-100000字。'),
@@ -90,9 +91,16 @@ export const publicNewAgentSchema = z.strictObject({
     .describe('模型名，省略按预设。'),
   effort: z.string().min(1).max(40).refine(value => value.trim().length > 0, 'Provide a nonempty effort.').optional()
     .describe('推理强度，如 low/medium/high/xhigh，省略按预设。'),
+  worktree: z.literal(true).optional().describe('仅与 baseSha 配对使用，为指定提交建独立工作树。'),
+  baseSha: fullCommit.optional().describe('指定完整 Git 提交 SHA，须同时传 worktree:true。'),
+}).superRefine((args, ctx) => {
+  if ((args.worktree === true) !== (args.baseSha !== undefined)) {
+    issue(ctx, 'Provide worktree:true and a full baseSha together for an isolated checkout.');
+  }
 });
 
 export const publicRunSchema = z.strictObject({
+  ifIdle: z.boolean().optional().describe('常规续派传 true，忙时拒绝且不插队。省略则打断当前轮。'),
   name: memberPath.describe('已有成员名/路径；前加 once: 则这一轮做完即回收，1-160字。'),
   message: text().describe('非空任务内容，1-100000字。'),
 });
@@ -231,6 +239,9 @@ export function forwardCall(name, args, advertised) {
       throw Object.assign(new Error('This operation needs a FutureAide service with team support. Restart the FutureAide monitor, then open a new chat.'),
         { code: 'surface-upgrade-required' });
     }
+    // Do not let an older relay silently drop isolation or the non-preemption guard.
+    if ((name === 'FAC_new_A' && args.worktree && (!definition.inputSchema?.properties?.baseSha || !definition.inputSchema?.properties?.worktree))
+        || (name === 'FAC_run' && args.ifIdle && !definition.inputSchema?.properties?.ifIdle)) throw upgradeRequired();
     if (isBatchDelete(name, args) && !supportsBatchDelete(definition)) {
       throw upgradeRequired();
     }
@@ -283,6 +294,6 @@ export const runSchema = z.strictObject({
   priority: z.enum(priorities).optional(),
   worktree: z.boolean().optional(),
   workdir: z.string().min(1).refine(value => value.trim() && !value.includes('\0')).optional(),
-  baseSha: z.string().regex(/^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$/).optional(),
+  baseSha: fullCommit.optional(),
   proxy: proxyValue.optional(),
 });

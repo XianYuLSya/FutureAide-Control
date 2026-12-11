@@ -35,28 +35,72 @@ function projectCachedFailure(requestId, failure, native) {
   return { failure: detail, lastActivity: native.lastActivity, callbackImpossible: native.callbackImpossible === true };
 }
 
-function sumUsageList(items) {
-  const valid = items.filter(item => item && typeof item === 'object');
-  if (!valid.length) return undefined;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedTokens = 0;
-  let totalTokens = 0;
-  let durationSec = 0;
-  for (const u of valid) {
-    inputTokens += Number(u.inputTokens) || 0;
-    outputTokens += Number(u.outputTokens) || 0;
-    cachedTokens += Number(u.cachedTokens) || 0;
-    totalTokens += Number(u.totalTokens) || 0;
-    durationSec += Number(u.durationSec) || 0;
+const tokenFields = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens'];
+const archivedUsage = new Map();
+
+function captureUsage(request, native) {
+  let changed = false;
+  for (const key of ['usage', 'usageInfo']) {
+    if (!native?.[key] || JSON.stringify(native[key]) === JSON.stringify(request[key])) continue;
+    request[key] = { ...native[key] };
+    changed = true;
   }
-  return {
-    inputTokens: Math.round(inputTokens),
-    outputTokens: Math.round(outputTokens),
-    cachedTokens: Math.round(cachedTokens),
-    totalTokens: Math.round(totalTokens),
-    durationSec: Math.round(durationSec * 100) / 100,
-  };
+  return changed;
+}
+
+function reconcileTokens(info, usage, baselines, inTask) {
+  const id = info?.threadId;
+  if (info?.scope === 'request' && usage) {
+    // A request-local reading cannot serve as the next absolute baseline.
+    baselines.delete(id);
+    return { member: usage, task: usage };
+  }
+  if (!id) {
+    if (!inTask) for (const base of baselines.values()) base.foreignGap = true;
+    return {};
+  }
+  const previous = baselines.get(id) ?? (info.newThread ? { counters: {} } : undefined);
+  if (info.scope !== 'thread' || !usage) {
+    // A later total can close a gap for the member, but cannot split it
+    // between tasks if another task may have consumed part of that delta.
+    if (previous) {
+      if (!inTask) previous.foreignGap = true;
+      baselines.set(id, previous);
+    }
+    return {};
+  }
+  const delta = {};
+  if (previous) {
+    for (const field of tokenFields) {
+      delta[field] = usage[field] - (previous.counters[field] ?? 0);
+      if (!Number.isFinite(delta[field]) || delta[field] < 0) {
+        // An unexplained decrease is neither a fresh thread nor proof of a reset.
+        baselines.delete(id);
+        return {};
+      }
+    }
+  }
+  baselines.set(id, { counters: usage });
+  if (!previous) return {}; // Adopted thread: establish its first known baseline.
+  return { member: delta, task: previous.foreignGap ? undefined : delta };
+}
+
+function sumUsageList(items) {
+  const totals = {};
+  const unknownRequests = {};
+  let known = false;
+  for (const field of [...tokenFields, 'durationSec']) {
+    let sum = 0;
+    let missing = 0;
+    for (const item of items) {
+      if (!Number.isFinite(item[field])) { missing++; continue; }
+      sum += item[field];
+      known = true;
+    }
+    if (missing) unknownRequests[field] = missing;
+    totals[field] = field === 'durationSec' ? Math.round(sum * 100) / 100 : Math.round(sum);
+  }
+  return { usage: known ? totals : undefined, unknownRequests };
 }
 
 function formatRunningActivity(native, nowMs = Date.now()) {
@@ -145,6 +189,44 @@ export function createCodexCliBackend(record, deps = {}) {
     }
   }
 
+  async function readUsage(id, request) {
+    const current = { info: request.usageInfo, usage: request.usage };
+    if (request.usageInfo?.scope || !runner.readCodexArchivedUsage || !deps.requestDirectory
+        || !(request.terminal || request.preempted)) return current;
+    const dir = directory(id);
+    const cached = archivedUsage.get(dir);
+    if (cached && cached.taskId === request.taskId) return cached.sample;
+    const sample = await runner.readCodexArchivedUsage(dir, id, request.taskId).catch(() => undefined);
+    if (sample) {
+      archivedUsage.set(dir, { taskId: request.taskId, sample });
+      if (archivedUsage.size > 128) archivedUsage.delete(archivedUsage.keys().next().value);
+    }
+    return sample ?? current;
+  }
+
+  async function observeUsage(value, current) {
+    const baselines = new Map();
+    const memberUsages = current.codexPriorSessionsUsage ? [current.codexPriorSessionsUsage] : [];
+    const taskUsages = [];
+    const sequence = r => r.afterSeq ?? (r.terminal ? r.terminal.endSeq - 1 : Number.MAX_SAFE_INTEGER);
+    const entries = Object.entries(value.requests)
+      .filter(([, r]) => r.status === 'accepted' || r.usage)
+      .sort(([, a], [, b]) => sequence(a) - sequence(b));
+    for (const [id, request] of entries) {
+      const { info, usage } = await readUsage(id, request);
+      const inTask = request.taskId === current.task?.taskId;
+      const tokens = reconcileTokens(info, usage, baselines, inTask);
+      // Seconds belong to a request, even when the token counters belong to its thread.
+      const durationSec = usage?.durationSec ?? request.usage?.durationSec;
+      memberUsages.push({ ...tokens.member, durationSec });
+      if (inTask) taskUsages.push({ ...tokens.task, durationSec });
+    }
+    const { usage: taskUsage, unknownRequests } = sumUsageList(taskUsages);
+    const { usage: agentUsage, unknownRequests: agentUnknownRequests } = sumUsageList(memberUsages);
+    return { taskUsage, agentUsage,
+      usageDetails: { source: 'codex-cli', tokenUnit: 'tokens', durationUnit: 'seconds', unknownRequests, agentUnknownRequests } };
+  }
+
   async function refresh(value, native, reusedPids, observation) {
     const id = value.active ?? pendingCliStopId(value, load().task);
     if (!id) return undefined;
@@ -176,10 +258,7 @@ export function createCodexCliBackend(record, deps = {}) {
       value.threadId = native.threadId;
       changed = true;
     }
-    if (native.usage && JSON.stringify(native.usage) !== JSON.stringify(request.usage)) {
-      request.usage = { ...native.usage };
-      changed = true;
-    }
+    if (captureUsage(request, native)) changed = true;
     const observedModel = native.model || native.requestedModel || request.model?.model || null;
     const observedEffort = native.actualEffort ?? request.model?.reasoningEffort ?? undefined;
     if (observedModel && (observedModel !== value.currentModel?.model
@@ -291,9 +370,7 @@ export function createCodexCliBackend(record, deps = {}) {
       const current = load();
       const status = running ? 'running' : 'idle';
       const liveActivity = running ? formatRunningActivity(native, nowFn()) : { stalled: false, waitingInFlight: false, activity: 'idle' };
-      const allRequests = Object.values(value.requests);
       const taskEntries = Object.entries(value.requests).filter(([, request]) => request.taskId === current.task?.taskId);
-      const taskRequests = taskEntries.map(([, request]) => request);
       const [lastRequestId, lastBusiness] = taskEntries.findLast(([id]) =>
         !current.task?.dispatches?.some(dispatch => dispatch.requestId === id && dispatch.reminder)) ?? [];
       const cached = !running && lastBusiness?.terminal?.failure;
@@ -303,8 +380,7 @@ export function createCodexCliBackend(record, deps = {}) {
       const turnFailure = failed && { requestId: lastRequestId, ...failed,
         ...(projected.callbackImpossible ? { callbackImpossible: true } : {}),
         ...(projected.lastActivity ? { lastActivity: projected.lastActivity } : {}) };
-      const taskUsage = sumUsageList(taskRequests.map(r => r.usage));
-      const agentUsage = sumUsageList(allRequests.map(r => r.usage));
+      const { taskUsage, agentUsage, usageDetails } = await observeUsage(value, current);
       const inbox = await submissions(value, current.task?.taskId);
       if (observation && observation === currentObservation && active && active === observation.requestId
           && current.task?.taskId === value.requests[active].taskId && !current.task?.cancelRequested
@@ -327,6 +403,7 @@ export function createCodexCliBackend(record, deps = {}) {
         modelSelectionObserved: false,
         ...(taskUsage ? { usage: taskUsage } : {}),
         ...(agentUsage ? { agentUsage } : {}),
+        usageDetails,
         changes: [],
         coverage,
         ...inbox,
@@ -593,6 +670,7 @@ export function createCodexCliBackend(record, deps = {}) {
         if (error.code !== 'codex-turn-not-found') throw error;
       }
       // Preserve native session evidence without settling the parent task.
+      captureUsage(request, native);
       const sessionId = native?.threadId ?? value["threadId"] ?? null;
       const sessionResumable = Boolean(sessionId && (Boolean(sessionId)));
       if (sessionResumable) {

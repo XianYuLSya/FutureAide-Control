@@ -11,7 +11,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { appendFile, lstat, mkdir, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, open, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -102,6 +102,7 @@ const IDENTITY_TIMEOUT_MS = 20000;
 
 export const CODEX_TURN_FILES = Object.freeze({
   owner: 'owner.json',
+  workerPid: 'worker-pid.json',
   turn: 'turn.json',
   prompt: 'prompt.txt',
   stdout: 'stdout.stream.jsonl',
@@ -245,7 +246,8 @@ export function normalizeCodexUsage(raw, prev = null, { startedAt, durationMs: e
     src.cached_input_tokens ?? src.cache_read_tokens ?? src.cache_read_input_tokens ?? src.cachedTokens,
     prev?.cachedTokens ?? 0,
   );
-  const rawTotal = src.total_tokens ?? src.totalTokens;
+  // A duration-only completion must not add cached input to the previous total.
+  const rawTotal = src.total_tokens ?? src.totalTokens ?? (raw == null ? prev?.totalTokens : undefined);
   const cachedIsSubset = src.cached_input_tokens !== undefined
     && src.cache_read_tokens === undefined
     && src.cache_read_input_tokens === undefined;
@@ -2079,7 +2081,7 @@ export function codexCallbackPrompt({ serverName = DEFAULT_CODEX_CALLBACK_SERVER
   const server = String(serverName || DEFAULT_CODEX_CALLBACK_SERVER);
   const lines = [
     name ? '受管子代理（' + name + '）。普通回复上级收不到。' : '受管子代理。普通回复上级收不到。',
-    '遇阻停步调 ' + server + ' 的 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。',
+    '先完成授权内能独立做的事。只在必须由上级决定时调 ' + server + ' 的 FAC_ask({ message }) 并停步。进度报 FAC_report({ message, final: false })，完工调 FAC_report({ message, final: true })。',
   ];
   if (typeof prompt === 'string' && prompt.trim()) lines.push('', prompt.trim());
   lines.push('', String(message ?? ''));
@@ -2382,6 +2384,7 @@ export function createCodexTurnState({
     warnings: [],
     rawTail: [],
     usage: null,
+    usageScope: null,
     turnCompleted: false,
     turnFailed: false,
     failureMessage: null,
@@ -2553,6 +2556,7 @@ export function applyCodexLine(state, line) {
   if (type === 'token_count') {
     const rawUsage = value.info?.total_token_usage ?? value.usage;
     if (rawUsage && typeof rawUsage === 'object') {
+      state.usageScope = value.info?.total_token_usage ? 'thread' : 'request';
       state.usage = normalizeCodexUsage(rawUsage, state.usage, { startedAt: state.startedAt });
     }
     return { kind: 'usage' };
@@ -2563,7 +2567,16 @@ export function applyCodexLine(state, line) {
     state.turnCompleted = true;
     state.lastStep = '回合已完成';
     const rawUsage = value.usage ?? value.token_usage ?? value.info?.total_token_usage;
-    if ((rawUsage && typeof rawUsage === 'object') || value.duration_seconds !== undefined || value.duration_ms !== undefined || state.usage) {
+    if (rawUsage && typeof rawUsage === 'object') {
+      // Native codex exec --json emits thread totals on resume. Compatibility
+      // formats (e.g. prompt_tokens/completion_tokens) retain request semantics.
+      state.usageScope = rawUsage === value.info?.total_token_usage
+        || (type === 'turn.completed' && rawUsage === value.usage && rawUsage.input_tokens != null && rawUsage.output_tokens != null
+          && rawUsage.cache_read_tokens == null && rawUsage.cache_read_input_tokens == null)
+        ? 'thread' : 'request';
+    }
+    if (rawUsage || value.duration_seconds !== undefined || value.duration_ms !== undefined
+        || value.durationSec !== undefined || value.durationMs !== undefined || state.usage) {
       state.usage = normalizeCodexUsage(rawUsage, state.usage, {
         startedAt: state.startedAt,
         durationMs: value.duration_ms ?? value.durationMs,
@@ -3084,7 +3097,13 @@ async function startCodexTurnWithSlot({
     ? claimedTurn.workerPid
     : (Number.isSafeInteger(worker?.pid) ? worker.pid : null);
   turn.workerPid = workerPid;
-  if (!pool) await writeJsonFile(directory, CODEX_TURN_FILES.turn, { ...turn, ...(claimedTurn ?? {}), workerPid }).catch(() => undefined);
+  if (pool) {
+    // The child owns the per-attempt Home and thread binding in turn.json.
+    // Keep the launch acknowledgement separate until it passes admission.
+    if (workerPid > 0) await writeJsonFile(directory, CODEX_TURN_FILES.workerPid, { requestId, workerPid }, { retryMs: 3000 });
+  } else {
+    await writeJsonFile(directory, CODEX_TURN_FILES.turn, { ...turn, ...(claimedTurn ?? {}), workerPid }).catch(() => undefined);
+  }
 
   return { accepted: true, duplicate: false, workerPid };
 }
@@ -3144,7 +3163,7 @@ const POLL_STATE_FIELDS = [
   'requestId', 'sessionId', 'threadId', 'state', 'phase', 'workerPid', 'pid',
   'heartbeatAt', 'updatedAt', 'startedAt', 'lastEventAt', 'executionStartedAt', 'endedAt',
   'waitingInFlight', 'lastStep', 'lastActivity', 'error', 'notSent', 'sessionStarted',
-  'model', 'requestedModel', 'actualEffort', 'requestedEffort', 'usage', 'diagnosticsRedacted',
+  'model', 'requestedModel', 'actualEffort', 'requestedEffort', 'usage', 'usageScope', 'diagnosticsRedacted',
 ];
 
 function publishedLegacySnapshot(version) {
@@ -3205,6 +3224,41 @@ async function readTurnState(directory, turn, { checkTerminal = false, readState
     return await readTerminalSnapshot(directory, turn, readState) ?? state;
   }
   return state;
+}
+
+function codexUsageInfo(turn, state) {
+  return {
+    threadId: state.threadId ?? turn?.threadId,
+    newThread: turn?.resume === false && !turn.threadId,
+    scope: state.usageScope,
+  };
+}
+
+// Older receipts lack per-request thread identity and usage scope. Replay
+// only a matching closed turn, never the member's current thread or clock.
+export async function readCodexArchivedUsage(directory, requestId, taskId) {
+  if (!await isRegularFile(path.join(directory, CODEX_TURN_FILES.turn))) return undefined;
+  const turn = await readTurnRecord(directory, CODEX_TURN_FILES.turn);
+  if (turn?.requestId !== requestId || turn.taskId !== taskId) return undefined;
+  const state = await readTurnState(directory, turn, { checkTerminal: true });
+  if (!TERMINAL_STATES.includes(state?.state) || (state.taskId && state.taskId !== taskId)) return undefined;
+  if (state.usageScope) return { info: codexUsageInfo(turn, state), usage: state.usage };
+  const stream = path.join(directory, CODEX_TURN_FILES.stdout);
+  const replay = createCodexTurnState();
+  replay.startedAt = null;
+  if (await isRegularFile(stream)) {
+    const input = await open(stream, 'r');
+    try {
+      for await (const line of input.readLines()) {
+        if (/"(?:thread\.started|session_configured|turn\.completed|task_complete|token_count)"/.test(line)) applyCodexLine(replay, line);
+      }
+    } finally {
+      await input.close();
+    }
+  }
+  if (replay.threadId && state.threadId && replay.threadId !== state.threadId) return undefined;
+  replay.threadId ??= state.threadId;
+  return { info: codexUsageInfo(turn, replay), usage: { ...replay.usage, durationSec: state.usage?.durationSec } };
 }
 
 function collectDiagnosticProxies(value, proxies) {
@@ -3307,6 +3361,25 @@ async function workerLostError(directory, message, diagnostics, poll) {
   return { code: 'codex-turn-worker-lost', message: diagnostic ? `${message} Worker error: ${diagnostic}` : message };
 }
 
+async function pooledWorkerLaunch(directory, turn, state) {
+  if (!turn?.codexHomePool || !turn.requestId || state?.requestId !== turn.requestId
+      || TERMINAL_STATES.includes(state.state)) return undefined;
+  const launch = await readTurnRecord(directory, CODEX_TURN_FILES.workerPid).catch(error => {
+    if (!(error instanceof SyntaxError)) throw error;
+  });
+  return launch?.requestId === turn.requestId ? launch : undefined;
+}
+
+function turnLiveness(turn, state, isAlive) {
+  const workerPid = recordedWorkerPid(turn, state);
+  const codexPid = Number.isSafeInteger(state.pid) && state.pid > 0 ? state.pid : null;
+  const owned = [...new Set([workerPid, codexPid].filter(pid => pid !== null))];
+  const alivePids = owned.filter(pid => isAlive(pid));
+  const heartbeat = Date.parse(state.heartbeatAt ?? state.updatedAt ?? state.startedAt ?? '');
+  const fresh = Number.isFinite(heartbeat) && Date.now() - heartbeat <= LOST_HEARTBEAT_MS;
+  return { workerPid, codexPid, owned, alivePids, fresh };
+}
+
 export async function readCodexTurn(directory, { isAlive = processAlive, expectedRequestId, view } = {}) {
   let turn, state, alive, recordError;
   const lifecycle = view === 'lifecycle';
@@ -3380,25 +3453,26 @@ export async function readCodexTurn(directory, { isAlive = processAlive, expecte
   const marker = await readTurnCancellation(directory).catch(error => {
     if (!(error instanceof SyntaxError)) throw error;
   });
-  const workerPid = recordedWorkerPid(turn, state);
-  const codexPid = Number.isSafeInteger(state.pid) && state.pid > 0 ? state.pid : null;
-  const owned = [...new Set([workerPid, codexPid].filter(pid => pid !== null))];
-  const live = new Map(owned.map(pid => [pid, isAlive(pid)]));
-  const alivePids = owned.filter(pid => live.get(pid));
-  const workerAlive = workerPid !== null && live.get(workerPid) === true;
-  const heartbeat = Date.parse(state.heartbeatAt ?? state.updatedAt ?? state.startedAt ?? '');
-  const fresh = Number.isFinite(heartbeat) && Date.now() - heartbeat <= LOST_HEARTBEAT_MS;
-
-  if ((!workerAlive || !fresh) && !TERMINAL_STATES.includes(state.state)) {
+  let evidence = turnLiveness(turn, state, isAlive);
+  if ((!evidence.alivePids.includes(evidence.workerPid) || !evidence.fresh) && !TERMINAL_STATES.includes(state.state)) {
     const latest = await readTurnState(directory, turn, { readState, checkTerminal: true }).catch(error => {
       if (!(error instanceof SyntaxError)) throw error;
-      if (!alivePids.length && error.completeRecordFile) {
+      if (!evidence.alivePids.length && error.completeRecordFile) {
         recordError = { code: 'codex-turn-worker-lost', message: error.message };
-        callbackImpossible = currentRequest && workerPid !== null;
+        callbackImpossible = currentRequest && evidence.workerPid !== null;
       }
     });
-    if (TERMINAL_STATES.includes(latest?.state)) state = latest;
+    if (latest) {
+      state = latest;
+      // A worker can claim the turn or publish a heartbeat between the two reads.
+      if (!TERMINAL_STATES.includes(state.state)) evidence = turnLiveness(turn, state, isAlive);
+    }
   }
+  if (!evidence.owned.length) {
+    const launch = await pooledWorkerLaunch(directory, turn, state);
+    if (launch) evidence = turnLiveness(launch, state, isAlive);
+  }
+  const { workerPid, codexPid, owned, alivePids, fresh } = evidence;
 
   const diagnostics = await snapshotDiagnosticContext(directory, turn, state, {
     poll: recoveredTurn ? undefined : poll, recoveredTurn,
@@ -3436,6 +3510,7 @@ export async function readCodexTurn(directory, { isAlive = processAlive, expecte
     requestedModel: state.requestedModel ?? turn?.model ?? null,
     actualEffort: state.actualEffort ?? state.requestedEffort ?? turn?.effort ?? null,
     usage: state.usage ?? null,
+    ...(Object.hasOwn(state, 'usageScope') ? { usageInfo: codexUsageInfo(turn, state) } : {}),
     ...(poll ? {} : { messages: redactMessages(state.messages ?? [], diagnostics), messagesDropped: state.messagesDropped ?? 0 }),
     ...(error ? { error: redactSnapshotError(error, diagnostics) } : {}),
     ...(callbackImpossible && error === recordError ? { callbackImpossible: true } : {}),

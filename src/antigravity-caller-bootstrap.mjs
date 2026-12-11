@@ -14,8 +14,7 @@
 //      `cleanProxyEnv()`) when allowed (`coldStartMonitor !== false`). Users requiring
 //      strict cross-tree air-gap isolation can disable cold-starting via `--no-cold-start`
 //      or `antigravityColdStartMonitor: false` in config.json.
-//   5. Supports streaming SSE + `notifications/progress` forwarding for `futureaide_wait_agents`
-//      and bounded 2s timeout handling for `futureaide_feedback`.
+//   5. Relays SSE progress notifications for the requesting MCP tool call.
 import { existsSync } from 'node:fs';
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -928,9 +927,18 @@ export async function startAntigravityCallerBridge({
     catch (error) { return failure(error.code ?? 'report-service-unavailable', error.message, { operation: name }); }
 
     const exitRequestId = exitRequestFor(name, args);
-    const invokeOnce = targetEndpoint => sendRpc(targetEndpoint, conversationId, workspace, 'tools/call', exitRequestId
-      ? { ...routed.input, _meta: { 'futureaide/exitRequestId': exitRequestId } } : routed.input,
-      { contractHeaders: routed.contractHeaders });
+    const progressToken = extra?._meta?.progressToken;
+    const meta = {};
+    if (exitRequestId) meta['futureaide/exitRequestId'] = exitRequestId;
+    if (progressToken !== undefined) meta.progressToken = progressToken;
+    const onProgress = progressToken === undefined ? undefined : params => {
+      if (params.progressToken === progressToken) {
+        return extra.sendNotification?.({ method: 'notifications/progress', params });
+      }
+    };
+    const invokeOnce = targetEndpoint => sendRpc(targetEndpoint, conversationId, workspace, 'tools/call',
+      exitRequestId || progressToken !== undefined ? { ...routed.input, _meta: meta } : routed.input,
+      { contractHeaders: routed.contractHeaders, onProgress });
     const recoverExit = () => inspectLostExit(exitRequestId, args, async input => {
       extra?.signal?.throwIfAborted();
       const prepared = await prepareEndpoint({ forceRefresh: true });

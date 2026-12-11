@@ -782,6 +782,11 @@ export function createScopedInput({
       const target = targetOf(record);
       if (record.worktreeMerge) throw worktreeError("worktree-busy", "Finish the worktree merge before assigning another turn.");
       const activeTask = record.task && !stoppedTask && ACTIVE.has(record.state);
+      // Decide on the locked record before changing lifetime, resuming a question or preempting.
+      if (activeTask && assignmentOptions?.ifIdle) {
+        throw Object.assign(new Error('The current task is still active. Wait for its receipt, or answer its open question with FAC_answer.'),
+          { code: 'member-active' });
+      }
       if (activeTask && assignmentOptions?.lifetime && record.lifetime !== assignmentOptions.lifetime) {
         record.lifetime = assignmentOptions.lifetime;
         if (!store.save(record)) throw dispatchRefused();
@@ -939,14 +944,14 @@ export function createScopedInput({
       // The selected model is frozen with the task: a desktop first dispatch is
       // delayed through the worker queue and must not read a later pin change.
       const requestId = uid('request');
-      const agy = target === 'agy-cli';
-      const archivedUsage = agy ? undefined : sumTwoUsages(record.historicalUsage, record.task?.usage);
+      const replayUsage = target === 'agy-cli' || target === 'codex-cli';
+      const archivedUsage = replayUsage ? undefined : sumTwoUsages(record.historicalUsage, record.task?.usage);
       const effectivePriority = priorityFor(record);
       const next = { ...record, lifetime: assignmentOptions?.lifetime ?? record.lifetime,
         state: 'running', observation: undefined, error: undefined,
         priority: effectivePriority,
         nextAttemptAt: undefined, retryAttempts: 0, sleep: undefined,
-        ...(agy ? { historicalUsage: undefined, usage: undefined }
+        ...(replayUsage ? { historicalUsage: undefined, usage: target === 'codex-cli' ? record.usage : undefined }
           : archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
         ...((isHeadlessCli(target) || request.model !== undefined) && pin ? { modelPin: nameModelPin(record, pin) } : {}),
         pendingEffort: undefined,
@@ -973,7 +978,7 @@ export function createScopedInput({
     };
     const nameOptions = { extended: modern, ...(requestedMode === 'urgent' ? {} : { waitMs: 0 }) };
     try { return await withName(extra, name, operation, nameOptions); } catch (error) {
-      if (enteredOperation || error.code !== 'agent-busy') throw error;
+      if (enteredOperation || assignmentOptions?.ifIdle || error.code !== 'agent-busy') throw error;
       const owner = await context(extra);
       assignment = assignmentFor(owner);
       setReceiptOwner?.(owner);
@@ -1054,8 +1059,8 @@ export function createScopedInput({
    * Create a new member and send its first task; a taken name gets the next number.
    * An explicit target, model or effort wins over the preset the name selects.
    */
-  async function entryNewAgent({ name, message, target, model, effort } = {}, extra) {
-    const result = await run({ name, message, target, model, effort }, extra, { surface: CURRENT_SURFACE, fresh: true });
+  async function entryNewAgent({ name, message, target, model, effort, worktree, baseSha } = {}, extra) {
+    const result = await run({ name, message, target, model, effort, worktree, baseSha }, extra, { surface: CURRENT_SURFACE, fresh: true });
     return { ...result, ...await capacityWatermarks() };
   }
 
@@ -1332,7 +1337,7 @@ export function createScopedInput({
     }, { extended: true });
   }
 
-  async function entrySay({ name, message } = {}, extra) {
+  async function entrySay({ name, message, ifIdle } = {}, extra) {
     store.assertIntakeOpen();
     textMessage(message);
     const owner = await queryContext(extra);
@@ -1357,7 +1362,7 @@ export function createScopedInput({
     const result = await callSend({
       name: trimmedName,
       message,
-      [runAssignment]: { lifetime: oneShot.once ? 'once' : undefined },
+      [runAssignment]: { lifetime: oneShot.once ? 'once' : undefined, ifIdle },
       mode: 'urgent',
       priority: 'high',
       surface: CURRENT_SURFACE,

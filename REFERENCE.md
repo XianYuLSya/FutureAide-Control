@@ -10,7 +10,9 @@
 
 ## 新建、续派与答复
 
-- `FAC_new_A({ name, message, target?, model?, effort? })` 新建成员并发首个任务。`target` 取 `codex-cli`/`claude-cli`/`agy-cli`，`model` 为模型名，`effort` 为推理强度（如 `low`/`medium`/`high`/`xhigh`）；传了的覆盖预设，没传的按预设补，都没有走默认。名字在本对话团队树里已被占用、或团队里已有同名目录时自动编号：`worker` 依次取 `worker2`、`worker3`，`worker1` 取 `worker2`。回执 `name` 为实际名字，另带 `result`（`<name> 创建成功`）、`taskKey` 与 `wakeCmd`；并发新建同名成员各得一个编号。
+- 要在指定版本独立工作，给 `FAC_new_A` 同时传 `worktree:true` 和完整的 `baseSha`（40 或 64 位提交 SHA）。未传两项时仍按预设。隔离失败先查明原因，不能在另一份代码上验收。
+- 常规续派用 `FAC_run({name, message, ifIdle:true})`。成员尚在工作或等答复时返回 `member-active`，不改任务、不排队、不打断。答疑用 `FAC_answer`。只有明确需要抢占时才用默认的紧急续派。
+- `FAC_new_A({ name, message, target?, model?, effort?, worktree?, baseSha? })` 新建成员并发首个任务。`target` 取 `codex-cli`/`claude-cli`/`agy-cli`，`model` 为模型名，`effort` 为推理强度（如 `low`/`medium`/`high`/`xhigh`）；传了的覆盖预设，没传的按预设补，都没有走默认。名字在本对话团队树里已被占用、或团队里已有同名目录时自动编号：`worker` 依次取 `worker2`、`worker3`，`worker1` 取 `worker2`。回执 `name` 为实际名字，另带 `result`（`<name> 创建成功`）、`taskKey` 与 `wakeCmd`；并发新建同名成员各得一个编号。
 - `FAC_run({ name, message })` 默认插队（`urgent`）直接发给已有成员：运行中抢占当前轮次优先投递（后端无法确认当前轮次能否安全停止时，可以拒绝请求），空闲/已停/失败成员立即高优续发；成员不存在报 `agent-not-found`，不自动创建。
 - 后端、模型、推理强度、隔离工作树与附带提示词在配置 `presets` 预设；前三项也可在 `FAC_new_A` 直接传。成员默认常驻（`persistent`），做完保留，可继续用 `FAC_run` 派活；`name` 前加 `once:`（如 `once:worker1`）为一次性：`FAC_new_A` 新建一次性成员，`FAC_run` 把已有成员改为一次性，这一轮做完即回收。预设的 `lifetime` 也可设 `once`。受管 CLI 底层仍支持 `queue`（将新任务排在当前输入之后）与 `steer`。
 - `FAC_answer({ name, message, question_id? })` 答复提问，省略 `question_id` 答最早一条。
@@ -80,6 +82,7 @@ agy 的 `gemini-4-carbon` 支持 `low`/`medium`/`high`，`gemini-4-neon` 另支�
 ## 等待与查管
 
 - 等待：派发后关宿主超时，后台跑一次回执里的 `wakeCmd`；多批在途时用一条 `fac-wait` 覆盖全部成员名与任务键（多成员默认 `all`，遇提问与失败提前返回）。Claude 多会话工作区用 `-c`（`--conv`）传 ≥8 位唯一前缀。受管子代理等下级时可收 `parentAnswers`。
+- 需要中途放行时，给当前回执的 `wakeCmd` 追加 `--reports`，或用 `fac-wait --task-keys K1,K2 --barrier any --reports`。收到本轮未读的 `FAC_report({ message, final: false })` 时立即返回，`results` 含成员名、任务键及消息摘要（最多 500 个 UTF-16 码元后加省略号）。此时 `done: false`，成员仍在执行。用原命令继续等，同一进度只返回一次。已有终态时优先返回终态。省略该选项时进度保持静默。`--reports` 不能与 `--raw`、`--keys` 或 `--follow-chain` 同用。
 - 异常唤醒：启动/执行失败以及子代理退出未调回调，都会在 `events` 返回 `{ name, type: "failed", taskKey, error }`。
 - 查管 `FAC_team`：省略 `action` 时，带 `view`/`task`/`max_messages`/`offset`/`limit` 走 `inspect`，否则默认 `list`。
 
@@ -96,7 +99,7 @@ agy 的 `gemini-4-carbon` 支持 `low`/`medium`/`high`，`gemini-4-neon` 另支�
 
 ## 受管子代理
 
-受管 CLI 子代理持有 `FAC_ask`、`FAC_report` 与 `FAC_new_A`、`FAC_run`、`FAC_answer`、`FAC_team`（只管自身子树，禁止越权与所有者操作，不能建团队）。遇阻调 `FAC_ask({ message })` 停步，进度调 `FAC_report({ message, final: false })`，完工调 `FAC_report({ message, final: true })`。
+受管 CLI 子代理持有 `FAC_ask`、`FAC_report` 与 `FAC_new_A`、`FAC_run`、`FAC_answer`、`FAC_team`（只管自身子树，禁止越权与所有者操作，不能建团队）。必须请上级作决定时才调 `FAC_ask({ message })` 停步，进度调 `FAC_report({ message, final: false })`，完工调 `FAC_report({ message, final: true })`。
 
 ## MCP 表面与命令行
 

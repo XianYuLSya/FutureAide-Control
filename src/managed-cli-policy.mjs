@@ -321,9 +321,18 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
   if (caller.rootOwnerId && caller.rootOwnerId !== verified.rootOwnerId) {
     throw denied('The caller’s team binding changed. Reopen the active dispatch.');
   }
+  const waitTool = tool === 'fac_wait' || tool === 'futureaide_wait_agents';
   if (tool === 'FAC_new_T') throw denied('Only the top-level lead can create a team.');
-  if (!MANAGED_TOOLS.includes(tool)) throw denied('This tool is unavailable to managed callers. List the available tools.');
+  if (!waitTool && !MANAGED_TOOLS.includes(tool)) {
+    throw denied('This tool is unavailable to managed callers. List the available tools.');
+  }
   if (isParentCallbackTool(tool)) return verified;
+
+  const waitNames = waitTool
+    ? (Array.isArray(args.names) ? args.names : Array.isArray(args.name) ? args.name
+      : typeof args.name === 'string' && args.name.trim() ? [args.name.trim()] : undefined)
+    : undefined;
+  if (waitTool && !waitNames?.length && !args.taskKeys?.length) return verified;
 
   const teamAction = tool === 'FAC_team' ? resolveTeamAction(args) : undefined;
   if (tool === 'FAC_team' && !TEAM_ACTIONS.includes(teamAction)) {
@@ -344,6 +353,15 @@ export function authorizeManagedTool(store, caller, tool, args = {}, extra) {
       throw error;
     }
   };
+  if (waitTool) {
+    for (const name of waitNames ?? []) select({ name }, { lookupArchives: archive });
+    for (const taskKey of args.taskKeys ?? []) {
+      const mapping = store.resolveTaskKey?.(verified.ownerId, taskKey, { readOnly: true });
+      if (mapping && store.readsManagedWaitReceipt?.(mapping, verified)) continue;
+      select({ taskKey }, { lookupArchives: archive });
+    }
+    return verified;
+  }
   // Creating never takes a name from outside the subtree: a taken name gets the next number.
   if (tool === 'FAC_new_A') {
     const batch = Array.isArray(args.tasks) ? args.tasks.map(item => mergeRunTaskDefaults(args, item)) : [args];

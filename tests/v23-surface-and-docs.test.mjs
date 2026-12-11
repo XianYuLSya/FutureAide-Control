@@ -71,14 +71,14 @@ test('MCP v3.0 advertises the strict five FAC_* tools and rejects legacy names a
   const { tools } = await mcp.client.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), ['FAC_answer', 'FAC_new_A', 'FAC_new_T', 'FAC_run', 'FAC_team']);
   const run = tools.find(tool => tool.name === 'FAC_new_A').inputSchema;
-  assert.deepEqual(Object.keys(run.properties).sort(), ['effort', 'message', 'model', 'name', 'target']);
+  assert.deepEqual(Object.keys(run.properties).sort(), ['baseSha', 'effort', 'message', 'model', 'name', 'target', 'worktree']);
   assert.deepEqual(run.required, ['name', 'message']);
   for (const field of ['tasks', 'role', 'role_tier', 'timeout', 'timeout_minutes', 'proxy', 'detail']) {
     assert.ok(!Object.hasOwn(run.properties, field), field + ' is excluded from FAC_new_A');
   }
   assert.deepEqual(tools.find(tool => tool.name === 'FAC_new_T').inputSchema.required, ['root']);
   const say = tools.find(tool => tool.name === 'FAC_run').inputSchema;
-  assert.deepEqual(Object.keys(say.properties).sort(), ['message', 'name']);
+  assert.deepEqual(Object.keys(say.properties).sort(), ['ifIdle', 'message', 'name']);
   assert.deepEqual(say.required, ['name', 'message']);
   const team = tools.find(tool => tool.name === 'FAC_team').inputSchema;
   assert.ok(team.properties.name);

@@ -375,7 +375,7 @@ export function createScopedWait({
     return () => { waitListeners.delete(wake); if (!waitListeners.size) { waitWatcher?.close(); waitWatcher = undefined; clearInterval(waitTimer); waitTimer = undefined; } };
   }
 
-  async function waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract }, extra, pullOwnerId) {
+  async function waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract, includeReports }, extra, pullOwnerId) {
     const startedAt = Date.now();
     const compact = currentContract && !raw;
     let implicit = currentContract && names === undefined && taskKeys === undefined;
@@ -683,6 +683,20 @@ export function createScopedWait({
             settled++;
             continue;
           }
+          // Explicit FAC_report progress is stored silently, outside normal notice delivery.
+          if (includeReports && pullRound && !position.terminal && !state && !final && !projectedFinal
+              && !task.cancelRequested && !task.preemption) {
+            for (let order = boundary?.count ?? mapping?.baseline?.count ?? 0; order < submissions.length; order++) {
+              const row = submissions[order];
+              if (row.kind !== 'report' || row.final || row.ownerId !== owner.ownerId || !row.delivery?.silent
+                  || row.delivery.waitRead || row.delivery.state !== 'delivered' || row.state !== 'consumed') continue;
+              blockers = true;
+              candidates.push({ index, order, progress: true, event: {
+                id: row.id, taskKey: binding.key, name: record.name, type: 'report', final: false,
+                message: compactText(row.message, 500),
+              } });
+            }
+          }
           const finalId = final?.id ?? bareReportId(projectedFinal?.id);
           const reportReady = !pushSuppressed?.(finalId, final?.delivery, projectedFinal?.delivery) && (finalReportReady(projectedFinal)
             || ['delivered', 'pull_ready'].includes(final?.delivery?.state)
@@ -769,8 +783,17 @@ export function createScopedWait({
           const nextCursor = compact && allowExtendedTimeout ? undefined : cursor(nextPositions);
           const prepare = (skipped = new Set(), configFile) => {
             for (const item of returned) {
-              if (skipped.has(item.event.id) || typeof item.finalText !== 'string') continue;
+              if (skipped.has(item.event.id)) continue;
               const binding = bindings[item.index];
+              if (item.progress) {
+                const current = store.get(binding.id);
+                if (!ownsDelivery(owner, current, binding.task) || !canSee(current) || terminalRound(current)
+                    || !store.claimWaitReport(owner.ownerId, binding.id, binding.task, item.event.id)) {
+                  skipped.add(item.event.id);
+                }
+                continue;
+              }
+              if (typeof item.finalText !== 'string') continue;
               if (!binding.key) {
                 const current = store.get(binding.id);
                 if (!canSee(current) || binding.owner !== owner.ownerId || !ownsDelivery(owner, current, binding.task)
@@ -797,6 +820,8 @@ export function createScopedWait({
           if (currentContract && !reportResult) prepare();
           const parentAnswers = reportResult?.parentAnswers ?? [];
           const visible = reportResult?.skipped.size ? events.filter(event => !reportResult.skipped.has(event.id)) : events;
+          // A competing waiter may have claimed the same progress after this scan.
+          if (includeReports && reportResult?.skipped.size && !visible.length && !parentAnswers.length && !allSettled) continue;
           if (currentContract && answerReady && !parentAnswers.length && !visible.length && !timedOut && !allSettled) continue;
           if (mcpWait) {
             if (activeBinding && timedOut && !ready && !visible.length && !parentAnswers.length) emptyMcpWaits.set(caller, activeBinding);
@@ -824,7 +849,7 @@ export function createScopedWait({
 
   async function entryWait({ names, taskKeys, after, timeoutSeconds,
     barrier, allowExtendedTimeout = false,
-    legacyKeys = false, followChain = false, surface, raw = false } = {}, extra, pullOwnerId) {
+    legacyKeys = false, followChain = false, surface, raw = false, includeReports = false } = {}, extra, pullOwnerId) {
     const startedAt = Date.now();
     const currentContract = !legacyKeys && extra?.contract === '2.6';
     barrier ??= currentContract ? 'all' : 'any';
@@ -838,7 +863,8 @@ export function createScopedWait({
     if (names && taskKeys) throw Object.assign(new Error('Use names or taskKeys, not both.'), { code: 'invalid-arguments' });
     if (followChain || (names !== undefined && surface === 'v2.5')
         || (currentContract && (!raw || taskKeys === undefined))) {
-      return waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract }, extra, pullOwnerId);
+      return waitChain({ names, taskKeys, after, timeoutSeconds, barrier, raw, allowExtendedTimeout, currentContract,
+        includeReports: includeReports && allowExtendedTimeout && currentContract && !raw && !followChain }, extra, pullOwnerId);
     }
     const owner = waitOwner(await (allowExtendedTimeout || currentContract ? queryContext(extra) : context(extra)), extra);
     const pushSuppressed = currentContract ? pushVisibility(startedAt) : undefined;

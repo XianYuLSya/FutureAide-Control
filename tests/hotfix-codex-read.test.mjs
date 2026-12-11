@@ -7,7 +7,7 @@ import test from 'node:test';
 import { createCodexCliBackend } from '../src/codex-cli-backend.mjs';
 import { RosterStore } from '../src/roster-store.mjs';
 import { createScopedMonitor } from '../src/scoped-monitor.mjs';
-import { readCodexTurn, LOST_HEARTBEAT_MS } from '../src/codex-cli-runner.mjs';
+import { readCodexTurn, startCodexTurn, LOST_HEARTBEAT_MS } from '../src/codex-cli-runner.mjs';
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(tmpdir(), 'codex-poll-'));
@@ -119,6 +119,76 @@ test('lifecycle evidence follows same-size same-time atomic replacements, heartb
   await fs.unlink(file('terminal.json'));
   await assert.rejects(poll(), SyntaxError);
 });
+
+test('pooled launch acknowledgement leaves the child’s current attempt intact', async t => {
+  const { directory, root, write, file } = await fixture(t);
+  const child = { requestId: 'r', workerPid: 43, threadId: 'child-attempt' };
+  const state = { ...child, state: 'running', phase: 'running' };
+  const result = await startCodexTurn({ directory, workspace: root, cli: process.execPath, requestId: 'r',
+    message: 'offline', config: { cliRoutes: { 'codex-cli': 'direct' }, codexFallbackHomes: [] } }, {
+    env: { CODEX_HOME: path.join(root, 'isolated') },
+    spawnWorker: async () => {
+      await write('turn.json', child);
+      await write('state.json', state);
+      return { pid: 42 };
+    },
+  });
+  assert.equal(result.workerPid, 43);
+  assert.deepEqual(JSON.parse(await fs.readFile(file('turn.json'), 'utf8')), child);
+  assert.deepEqual(JSON.parse(await fs.readFile(file('state.json'), 'utf8')), state);
+});
+
+for (const view of [undefined, 'lifecycle']) {
+  test(`${view ?? 'full'} pooled Codex keeps its acknowledged PID while admission is pending`, async t => {
+    const { directory, root, write, file } = await fixture(t);
+    const input = { directory, workspace: root, cli: process.execPath, requestId: 'r', message: 'offline',
+      config: { cliRoutes: { 'codex-cli': 'direct' }, codexFallbackHomes: [] } };
+    const env = { CODEX_HOME: path.join(root, 'isolated') };
+    const result = await startCodexTurn(input, { env, spawnWorker: () => ({ pid: 42 }) });
+    assert.equal(result.workerPid, 42);
+    const starting = JSON.parse(await fs.readFile(file('state.json'), 'utf8'));
+    const read = (isAlive = pid => pid === 42) => readCodexTurn(directory, { view, expectedRequestId: 'r', isAlive });
+    assert.equal((await read(() => false)).error?.code, 'codex-turn-worker-lost');
+    t.mock.method(Date, 'now', () => Date.parse(starting.heartbeatAt) + LOST_HEARTBEAT_MS + 1000);
+    const live = await read();
+    assert.deepEqual([live.state, live.workerPid, live.executionPending], ['running', 42, true]);
+    await write('state.json', { ...starting, workerPid: 43 });
+    assert.equal((await read()).error?.code, 'codex-turn-worker-lost', 'a later worker claim takes precedence');
+    await write('state.json', starting);
+    await write('worker-pid.json', { requestId: 'other', workerPid: 42 });
+    assert.equal((await read()).error?.code, 'codex-turn-worker-lost');
+    await write('worker-pid.json', { requestId: 'r', workerPid: 42 });
+    await write('terminal.json', { requestId: 'r', state: 'completed', phase: 'exited' });
+    assert.equal((await read()).state, 'ended');
+  });
+
+  test(`${view ?? 'full'} liveness recheck uses a new heartbeat or live PID only for the same request`, async t => {
+    const { directory, file, write, state } = await fixture(t);
+    const stale = { ...state, heartbeatAt: new Date(Date.now() - LOST_HEARTBEAT_MS - 1000).toISOString() };
+    const original = fs.readFile;
+    // Publish between the first state read and the terminal recheck, after any cache validation.
+    t.mock.method(fs, 'readFile', async (filename, ...args) => {
+      if (filename === file('cancel.json')) await fs.rename(file('next.json'), file('state.json'));
+      return original(filename, ...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    const read = async next => {
+      await write('state.json', stale);
+      await write('next.json', next);
+      return readCodexTurn(directory, { view, expectedRequestId: 'r', isAlive: pid => pid === 12345 });
+    };
+    const fresh = { ...state, heartbeatAt: state.startedAt, lastStep: 'resumed' };
+    const claimed = { ...stale, workerPid: 12345 };
+    const beat = await read(fresh);
+    const live = await read(claimed);
+    assert.deepEqual([beat.state, beat.lastStep, live.state, live.workerPid], ['running', 'resumed', 'running', 12345]);
+    assert.equal((await read(stale)).error.code, 'codex-turn-worker-lost');
+    assert.equal((await read({ ...claimed, requestId: 'other' })).error.code, 'codex-turn-worker-lost');
+    await write('terminal.json', { requestId: 'r', state: 'completed', phase: 'exited' });
+    assert.equal((await read(fresh)).state, 'ended');
+  });
+}
 
 test('legacy poll reuses unchanged log evidence and sees new credentials and evidence removal', async t => {
   const { write, file, state, directory, poll } = await fixture(t);

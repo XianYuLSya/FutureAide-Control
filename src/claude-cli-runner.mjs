@@ -244,8 +244,8 @@ export function claudeSystemPrompt({ serverName = DEFAULT_MCP_SERVER_NAME, name,
   const server = String(serverName || DEFAULT_MCP_SERVER_NAME);
   const lines = [
     '受管子代理' + (name ? '（' + name + '）' : '') + '。普通回复上级收不到。',
-    `遇阻停步调 ${mcpToolName(server, 'FAC_ask')}({ message })。`,
-    `完工调 ${mcpToolName(server, 'FAC_report')}({ message, final: true })。`,
+    `先完成授权内能独立做的事。只在必须由上级决定时调 ${mcpToolName(server, 'FAC_ask')}({ message }) 并停步。`,
+    `进度用 final:false，完工调 ${mcpToolName(server, 'FAC_report')}({ message, final: true })。`,
   ];
   if (typeof prompt === 'string' && prompt.trim()) lines.push('', prompt.trim());
   return lines.join('\n');

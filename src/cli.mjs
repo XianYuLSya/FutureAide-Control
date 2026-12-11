@@ -31,7 +31,7 @@ const { values, positionals } = parseArgs({
     conv: { type: 'string', short: 'c' }, conversation: { type: 'string' },
     keys: { type: 'string' }, names: { type: 'string' }, 'task-keys': { type: 'string' },
     'follow-chain': { type: 'boolean' }, 'task-key': { type: 'string' },
-    raw: { type: 'boolean' },
+    raw: { type: 'boolean' }, reports: { type: 'boolean' },
     barrier: { type: 'string' }, after: { type: 'string' }, target: { type: 'string' }, proxy: { type: 'string' },
     event: { type: 'string' }, summary: { type: 'string' }, evidence: { type: 'string' },
     'agent-preset': { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' },
@@ -446,7 +446,7 @@ const usage = `fac <team|board|wait|proxy|auth|models|profiles|profile-create|co
   team <kick|reparent|strays|sweep> [NAME] [--parent NAME] [--kill-tree]
   board <post|read> [TEXT] [--conv ID|--owner OWNER-ID] [--author NAME] [--limit 50] [--after-seq 0]
   board post TEXT --urgent --conv ID
-  wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout SECONDS] [--raw] [--after CURSOR]
+  wait [-c ID] [--task-keys K1,K2 [--follow-chain] | --names N1,N2] [--barrier any|all] [--timeout SECONDS] [--reports | --raw] [--after CURSOR]
   proxy status [codex-cli|claude-cli|agy-cli|all]
   proxy bind <codex-cli|claude-cli|agy-cli|all> <port|url|direct>
   auth login <claude-cli|codex-cli|agy-cli> [--claude-home PATH|LABEL | --codex-home PATH|LABEL] [-- CLI_ARGS]  （别名：claude、codex、agy）
@@ -567,6 +567,9 @@ if (import.meta.main && (values.help || !positionals.length)) {
             || (values['follow-chain'] && values['task-keys'] === undefined)) {
           throw invalid('Select names or keys. Use --task-keys with --follow-chain.');
         }
+        if (values.reports && (values.raw || legacyKeys || followChain)) {
+          throw invalid('--reports requires a compact wait without --keys or --follow-chain.');
+        }
         const effectiveBarrier = values.barrier ?? ((names?.length ?? taskKeys?.length) === 1 ? 'any' : 'all');
         if (!['any', 'all'].includes(effectiveBarrier)) throw invalid('Wait barrier must be any or all.');
         const timeoutSec = values.timeout !== undefined ? number('timeout') : number('timeout-seconds');
@@ -613,6 +616,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
             allowExtendedTimeout: true,
             legacyKeys,
             ...(values.raw ? { raw: true } : {}),
+            ...(values.reports ? { includeReports: true } : {}),
             ...(names || followChain ? { surface: CURRENT_SURFACE, followChain } : {}),
           };
           const deadline = timeoutSec === undefined ? undefined : Date.now() + timeoutSec * 1000;
@@ -620,7 +624,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
           while (true) {
             rawWait = await scoped.wait(waitOptions, callerExtra, host?.ownerId);
             const { events, items, nextCursor } = rawWait;
-            if (waitOptions.timeoutSeconds === 0 || rawWait.timedOut || rawWait.error || rawWait.settled
+            if (values.reports || waitOptions.timeoutSeconds === 0 || rawWait.timedOut || rawWait.error || rawWait.settled
                 || rawWait.notListed?.length || rawWait.parentAnswers?.length || !events?.length
                 || events.some(event => event?.type !== 'report' || event.final === true || event.advance === false)
                 || !items?.some(item => waitStates.has(item.state) || item.state === 'queued')
@@ -731,7 +735,7 @@ if (import.meta.main && (values.help || !positionals.length)) {
             const done = !timedOut && questions.length === 0 && !notListed && !anyStillRunning && pendingKeys.size === 0
               && !receiptProgress
               && (noTargets || allResultsFinal || (effectiveBarrier === 'all' && rawWait.reason === 'event'));
-            const legacyVerboseFlags = Boolean((values.conversation || values['task-keys']) && !values.conv && !values.keys);
+            const legacyVerboseFlags = !values.reports && Boolean((values.conversation || values['task-keys']) && !values.conv && !values.keys);
             result = {
               done,
               results,

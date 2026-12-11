@@ -531,7 +531,7 @@ export function agyCallbackPrompt({ name, message, isResume = false, prompt } = 
   if (isResume) return String(message ?? '');
   const lines = [
     `受管子代理${name ? `（${name}）` : ''}。普通回复上级收不到。`,
-    '遇阻停步调 FAC_ask({ message })；完工调 FAC_report({ message, final: true })。',
+    '先完成授权内能独立做的事。只在必须由上级决定时调 FAC_ask({ message }) 并停步。进度报 FAC_report({ message, final: false })，完工调 FAC_report({ message, final: true })。',
   ];
   if (typeof prompt === 'string' && prompt.trim()) lines.push('', prompt.trim());
   lines.push('', String(message ?? ''));

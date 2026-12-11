@@ -620,6 +620,98 @@ test('production progress stays in report history with no debt or wait event', a
   }
 });
 
+test('CLI --reports wakes for one new FAC_report, stays in flight, and preserves the final', async t => {
+  const f = await fixture(t);
+  await writeFile(f.config.configFile, JSON.stringify(f.config));
+  const { record, key } = f.seed('building');
+  const sibling = f.seed('sibling');
+  const args = ['--task-keys', [key, sibling.key].join(','), '--barrier', 'any', '--reports'];
+  const waiting = startCliWait(f, record.agentId, [...args, '--timeout', '5']);
+  await waiting.entered();
+  const receipt = f.peer.submitParentMessage(record.agentId, { kind: 'report', message: 'package A ready', final: false });
+  assert.equal(receipt.silent, true);
+  const progress = await waiting.result;
+  assert.deepEqual(progress, { done: false, timedOut: false, results: [
+    { name: record.name, taskKey: key, type: 'report', final: false, message: 'package A ready' },
+  ] });
+  assert.equal(f.store.get(record.agentId).state, 'running');
+  assert.equal(f.store.submissionDebt(record.agentId), 0);
+  const second = await cliWait(f, ...args);
+  assert.equal(second.timedOut, true);
+  assert.equal(second.results.some(row => row.type === 'report'), false);
+  f.complete(record, 'finished A');
+  const last = await cliWait(f, ...args);
+  assert.equal(last.done, true);
+  assert.deepEqual(last.results.map(row => [row.type, row.final, row.message]), [['final', true, 'finished A']]);
+  assert.equal(f.store.get(sibling.record.agentId).state, 'running');
+});
+
+test('CLI wakeCmd --reports is opt-in and ignores older input, finished rounds and foreign readers', async t => {
+  const f = await fixture(t);
+  await writeFile(f.config.configFile, JSON.stringify(f.config));
+  const { record, key } = f.seed('active');
+  const progress = message => f.peer.submitParentMessage(record.agentId, { kind: 'report', final: false, message });
+  progress('before new input');
+  const supplement = f.store.saveTaskKey(f.ownerId, record.agentId, 'next-input', record.task.taskId);
+  progress('本轮进度'.repeat(200));
+  assert.equal((await cliWait(f, '--task-keys', key)).timedOut, true);
+  assert.equal((await cliWait(f, '--task-keys', key, '--raw')).timedOut, true);
+  await assert.rejects(cliWait(f, '--conv', 'foreign', '--task-keys', key, '--reports'));
+  for (const legacy of ['--raw', '--follow-chain']) {
+    await assert.rejects(cliWait(f, '--task-keys', key, '--reports', legacy),
+      error => /invalid-arguments/.test(error.stdout + error.stderr));
+  }
+  const selected = await cliWait(f, '--task-keys', supplement, '--reports');
+  assert.deepEqual(selected.results.map(row => row.message), ['本轮进度'.repeat(125) + '…']);
+  f.seed('other');
+  const implicit = await cliWait(f, '--reports');
+  assert.equal(implicit.done, false);
+  assert.deepEqual(implicit.results.map(row => row.message), ['before new input']);
+  assert.equal((await cliWait(f, '--reports')).timedOut, true);
+  progress('now superseded');
+  f.complete(record, 'ready');
+  const last = await cliWait(f, '--reports', '--task-keys', key);
+  assert.deepEqual(last.results.map(row => row.message), ['ready']);
+  assert.equal(last.done, true);
+});
+
+test('concurrent CLI --reports claims a progress submission once and the losing waiter times out', async t => {
+  const f = await fixture(t);
+  await writeFile(f.config.configFile, JSON.stringify(f.config));
+  const { record, key } = f.seed('race');
+  f.peer.submitParentMessage(record.agentId, { kind: 'report', final: false, message: 'unlock once' });
+  const args = ['--reports', '--task-keys', key, '--barrier', 'any'];
+  // Hold each real CLI process after its first read so both see the same unread submission.
+  const contender = index => {
+    const source = `
+      import { existsSync, writeFileSync } from 'node:fs';
+      import { RosterStore } from ${JSON.stringify(new URL('../src/roster-store.mjs', import.meta.url).href)};
+      const read = RosterStore.prototype.submissionsInOrder;
+      RosterStore.prototype.submissionsInOrder = function (...args) {
+        const snapshot = read.apply(this, args);
+        if (args[0] !== ${JSON.stringify(record.agentId)}) return snapshot;
+        RosterStore.prototype.submissionsInOrder = read;
+        writeFileSync(${JSON.stringify(path.join(f.dir, 'reader-' + index))}, '');
+        const until = Date.now() + 5000;
+        while (!existsSync(${JSON.stringify(path.join(f.dir, 'reader-' + (1 - index)))})) {
+          if (Date.now() > until) throw Error('Second wait did not take its snapshot');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+        return snapshot;
+      };
+    `;
+    return invokeWaitCli(f, [...args, '--timeout', '0'], {
+      preload: 'data:text/javascript;base64,' + Buffer.from(source).toString('base64'),
+    });
+  };
+  const replies = await Promise.all([contender(0), contender(1)]);
+  assert.equal(replies.filter(reply => reply.timedOut).length, 1);
+  assert.deepEqual(replies.flatMap(reply => reply.results.filter(row => row.type === 'report').map(row => row.message)),
+    ['unlock once']);
+  assert.equal(f.peer.submissionDebt(record.agentId), 0);
+  assert.equal(f.peer.submissionsInOrder(record.agentId, record.task.taskId)[0].delivery.silent, true);
+});
+
 test('fatal failure on another connection interrupts an all barrier while its subtree runs', async t => {
   const f = await fixture(t);
   const stalled = f.seed('stalled', { lifetime: 'once' });

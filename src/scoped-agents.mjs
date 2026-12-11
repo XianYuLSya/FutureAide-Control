@@ -84,8 +84,8 @@ export function createScopedAgents(config, {
   // One shared Codex-owner entry for reads and sends: native RPC first, app-tools
   // only when the debug port is unavailable. Tests may inject the transport seams,
   // but never replace this routing with a callCodex override.
-  const codexOwnerCall = callCodex ?? ((threadId, toolName, args) => callCodexOwner(threadId, toolName, args,
-    { ...(nativeRequest ? { nativeRequest } : {}), ...(codexInvoke ? { invoke: codexInvoke } : {}) }));
+  const codexOwnerCall = callCodex ?? ((threadId, toolName, args, { ownerMetadata } = {}) => callCodexOwner(threadId, toolName, args,
+    { ownerMetadata, ...(nativeRequest ? { nativeRequest } : {}), ...(codexInvoke ? { invoke: codexInvoke } : {}) }));
   // A snapshot write started by a dispatch is not awaited by it, so its promise is kept
   // per task: reading the baseline and shutting down both wait for it here.
   const baselineWrites = new Map();

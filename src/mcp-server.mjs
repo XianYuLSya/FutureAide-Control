@@ -187,11 +187,11 @@ export function registerScopedTools(server, options = {}) {
 
   register('FAC_new_A', publicNewAgentSchema,
     (s, a, e) => s.newAgent({ name: a.name, message: a.message,
-      ...Object.fromEntries(['target', 'model', 'effort'].filter(key => a[key] !== undefined).map(key => [key, a[key]])) }, e),
+      ...Object.fromEntries(['target', 'model', 'effort', 'worktree', 'baseSha'].filter(key => a[key] !== undefined).map(key => [key, a[key]])) }, e),
     result => compactRun(result, { current: true }));
 
   register('FAC_run', publicRunSchema,
-    (s, a, e) => s.say({ name: a.name, message: a.message }, e),
+    (s, a, e) => s.say(a, e),
     result => compactRun(result, { current: true }));
 
   register('FAC_answer', publicAnswerSchema,

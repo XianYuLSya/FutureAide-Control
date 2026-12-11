@@ -2058,8 +2058,11 @@ export function createScopedTeam({
       };
       const target = targetOf(previous);
       const agy = target === 'agy-cli';
-      const archivedUsage = agy ? undefined : sumTwoUsages(previous.historicalUsage, previous.task?.usage);
-      const nativeUsage = agy && !newAccount ? (await observeOwn(previous).catch(() => undefined))?.agentUsage : undefined;
+      const observed = (agy && !newAccount) || target === 'codex-cli'
+        ? await observeOwn(previous).catch(() => undefined) : undefined;
+      const codexReplay = (observed?.usageDetails ?? previous.task?.usageDetails)?.source === 'codex-cli';
+      const nativeUsage = observed ? observed.agentUsage : codexReplay ? previous.usage : undefined;
+      const archivedUsage = agy || codexReplay ? undefined : sumTwoUsages(previous.historicalUsage, previous.task?.usage);
       const cleaned = {
         ...previous,
         modelPin: isHeadlessCli(target) ? storedModelPin(previous) : previous.modelPin,
@@ -2070,8 +2073,11 @@ export function createScopedTeam({
         nextAttemptAt: undefined,
         retryAttempts: 0,
         task: undefined,
-        ...(agy ? { historicalUsage: undefined, usage: nativeUsage }
+        ...(agy || codexReplay ? { historicalUsage: undefined, usage: nativeUsage }
           : archivedUsage ? { historicalUsage: archivedUsage, usage: archivedUsage } : {}),
+        // Only account handoff discards the native request list. Carry its
+        // reconciled member total once, never its last thread counter.
+        ...(newAccount && codexReplay ? { codexPriorSessionsUsage: nativeUsage } : {}),
         updatedAt: now(),
         ...(newAccount ? { sessionId: uid('session-codex'), created: false, host: undefined,
           profileId: currentRoute?.profileId } : {}),

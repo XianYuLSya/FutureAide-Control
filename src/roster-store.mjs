@@ -1261,6 +1261,14 @@ export class RosterStore {
       .run(record.ownerId, record.agentId, record.task.taskId).changes > 0;
   }
 
+  // Progress is already silent and debt-free. Only mark its explicit CLI read, in the wait transaction.
+  claimWaitReport(ownerId, agentId, taskId, submissionId) {
+    return this.db.prepare(`UPDATE submissions SET delivery=json_set(delivery,'$.waitRead',1)
+      WHERE owner=? AND agent=? AND task=? AND id=? AND kind='report' AND final=0 AND state='consumed'
+        AND json_extract(delivery,'$.silent')=1 AND json_extract(delivery,'$.state')='delivered'
+        AND json_extract(delivery,'$.waitRead') IS NULL`).run(ownerId, agentId, taskId, submissionId).changes === 1;
+  }
+
   waitCursorKey() {
     return this.db.prepare("SELECT value FROM schema_meta WHERE key='wait-cursor-key'").get()?.value;
   }

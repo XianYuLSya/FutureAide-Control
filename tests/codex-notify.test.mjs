@@ -14,6 +14,49 @@ test('an owner read of a not-loaded thread becomes a terminal missing thread', a
   }), { code: 'codex-thread-not-found', terminal: true });
 });
 
+test('an owner read can use app-tools if Electron does not implement the MCP transport', async () => {
+  const id = randomUUID(), args = { threadId: id, includeOutputs: false, turnLimit: 1 };
+  const calls = [];
+  const reply = await callCodexOwner(id, 'read_thread', args, {
+    nativeRequest: async () => { throw Object.assign(
+      new Error('Native Desktop rejected thread/read: Error invoking remote method \'codex_desktop:message-from-view\': Error: "mcp-request" is not implemented in Electron.'),
+      { code: 'codex-native-rpc-rejected' }); },
+    invoke: async (thread, tool, request) => { calls.push([thread, tool, request]); return { thread: { id } }; },
+  });
+  assert.deepEqual(calls, [[id, 'read_thread', args]]);
+  assert.equal(reply.thread.id, id);
+});
+
+test('an owner read cannot retry a permission or application rejection through app-tools', async () => {
+  for (const rpcMessage of ['permission denied: thread/read', 'thread/read is not implemented in Electron.']) {
+    const rejection = Object.assign(new Error(rpcMessage), { code: 'codex-native-rpc-rejected', rpcMessage });
+    await assert.rejects(callCodexOwner(randomUUID(), 'read_thread', {}, {
+      nativeRequest: async () => { throw rejection; },
+      invoke: async () => assert.fail('unexpected app-tools read'),
+    }), error => error === rejection);
+  }
+});
+
+test('an owner read uses the local projection only for the same host thread without turns', async () => {
+  const id = randomUUID(), calls = [];
+  const transport = Object.assign(new Error('Native Desktop rejected: "mcp-request" is not implemented in Electron.'),
+    { code: 'codex-native-rpc-rejected' });
+  const opts = {
+    nativeRequest: async () => { throw transport; },
+    ownerMetadata: async key => { calls.push(key); return { thread: { id: key, cwd: testRoot } }; },
+    invoke: async () => ({ other: true }),
+  };
+  assert.equal((await callCodexOwner(id, 'read_thread', { threadId: id, includeOutputs: false }, opts)).thread?.id, id);
+  for (const args of [{ threadId: randomUUID() }, { threadId: id, includeOutputs: true }, { threadId: id, includeTurns: true }]) {
+    assert.deepEqual(await callCodexOwner(id, 'read_thread', args, opts), { other: true });
+  }
+  const denied = Object.assign(new Error('permission denied'), { code: 'codex-native-rpc-rejected' });
+  await assert.rejects(callCodexOwner(id, 'read_thread', { threadId: id }, {
+    ...opts, nativeRequest: async () => { throw denied; },
+  }), error => error === denied);
+  assert.deepEqual(calls, [id]);
+});
+
 const testRoot = path.dirname(fileURLToPath(import.meta.url));
 const windows = process.platform === 'win32';
 const entryPoint = String.raw`C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__test\app\resources\plugins\openai-bundled\plugins\codex-app-tools\server.mjs`;

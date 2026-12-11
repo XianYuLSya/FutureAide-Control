@@ -1,7 +1,7 @@
 // Verification suite for Antigravity caller identity, proxy env cleaning,
 // loopback Bearer/header auth on claude-report-server.mjs, antigravity-caller-bootstrap.mjs
 // (including on-demand monitor wake, --no-cold-start air-gap mode, MCP roots/list workspace
-// resolution, SSE progress streaming for futureaide_wait_agents, and pull-only report delivery).
+// resolution, SSE progress streaming for tool calls, and pull-only report delivery).
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -13,6 +13,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
   ownerIdFor,
@@ -22,9 +23,10 @@ import {
   trustedCaller,
 } from '../src/calling-context.mjs';
 import { cleanProxyEnv, monitorSpawn } from '../src/shared-monitor.mjs';
-import { startHttpService, startReportService, trustedContextOf } from '../src/claude-report-server.mjs';
+import { createClaudeReportServer, startHttpService, startReportService, trustedContextOf } from '../src/claude-report-server.mjs';
 import {
   parseBootstrapArgs,
+  postLoopbackJsonRpc,
   rootUriToPath,
   startAntigravityCallerBridge,
 } from '../src/antigravity-caller-bootstrap.mjs';
@@ -341,42 +343,62 @@ test('antigravity-caller-bootstrap wakes shared monitor on demand when coldStart
 });
 
 // ---------------------------------------------------------------------------
-// 5. MCP roots/list workspace discovery & SSE progress forwarding for wait
+// 5. MCP roots/list workspace discovery & SSE progress forwarding for FAC_team
 // ---------------------------------------------------------------------------
 
-test('antigravity-caller-bootstrap resolves workspace via MCP roots/list and streams SSE wait progress', async t => {
+test('antigravity-caller-bootstrap resolves workspace via MCP roots/list and streams FAC_team SSE progress', async t => {
   const dir = await withTempDir(t, 'agy-roots-sse-');
   const workspaceDir = path.join(dir, 'my-project');
   const tokenFile = path.join(dir, 'antigravity-caller.json');
   assert.equal(rootUriToPath(pathToFileURL(workspaceDir).href), path.resolve(workspaceDir));
 
-  let seenWorkspace;
-  const service = await startHttpService({
-    port: 0,
-    antigravityCallerTokenFile: tokenFile,
-    resolveCaller: async () => { throw Object.assign(new Error('not claude'), { code: 'caller-unresolved' }); },
-    management: ({ server, trusted }) => {
-      server.registerTool('FAC_team', { description: '查管成员。', inputSchema: {} }, async (_args, extra) => {
-        const ctx = await trusted();
-        seenWorkspace = ctx.workspace;
-        const progressToken = extra?._meta?.progressToken;
-        if (progressToken !== undefined && extra?.sendNotification) {
-          await extra.sendNotification({
-            method: 'notifications/progress',
-            params: { progressToken, progress: 1, message: 'Still waiting' },
-          });
-        }
-        return { content: [{ type: 'text', text: JSON.stringify({ events: [{ type: 'final' }], workspace: ctx.workspace }) }] };
-      });
+  let seenWorkspace, seenProgressToken, seenExitRequestId;
+  const management = scopedManagement({ service: {
+    async list(extra) {
+      seenWorkspace = extra[TRUSTED_CALLER].workspace;
+      const { progressToken } = extra._meta;
+      seenProgressToken = progressToken;
+      if (progressToken !== undefined) {
+        await extra.sendNotification({
+          method: 'notifications/progress',
+          params: { progressToken, progress: 1, message: 'Still waiting' },
+        });
+      }
+      return { items: [{ name: 'lead', state: 'done' }], total: 1 };
     },
+    async manageTeam({ action, name }, extra) {
+      seenExitRequestId = extra._meta['futureaide/exitRequestId'];
+      seenProgressToken = extra._meta.progressToken;
+      return { action, name, deleted: true };
+    },
+  } });
+  const service = await startHttpService({
+    port: 0, antigravityCallerTokenFile: tokenFile, management,
+    resolveCaller: async () => { throw Object.assign(new Error('not claude'), { code: 'caller-unresolved' }); },
   });
   t.after(() => service.close());
 
+  // The report service uses JSON. Exercise the same registered tool on a real
+  // streaming MCP transport for the caller that requested progress.
+  const stream = http.createServer(async (req, res) => {
+    const mcp = createClaudeReportServer({ management, resolveCaller: async () => ({
+      source: 'antigravity', conversationId: req.headers['x-antigravity-conversation-id'],
+      workspace: Buffer.from(req.headers['x-antigravity-workspace-b64'], 'base64').toString('utf8'),
+    }) });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.once('close', () => { void mcp.close(); });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  await new Promise(resolve => stream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => stream.close(resolve)));
   const bridge = await startAntigravityCallerBridge({
     port: service.port,
     tokenFile,
     coldStartMonitor: false,
     env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-roots-1' },
+    request: options => postLoopbackJsonRpc(options.body.params?._meta?.progressToken === undefined
+      ? options : { ...options, port: stream.address().port }),
     cwd: dir,
     log: () => {},
   });
@@ -394,6 +416,10 @@ test('antigravity-caller-bootstrap resolves workspace via MCP roots/list and str
   await client.connect(clientTransport);
   t.after(() => client.close());
 
+  const plain = await client.callTool({ name: 'FAC_team', arguments: {} });
+  assert.equal(plain.isError, undefined);
+  assert.equal(seenWorkspace, path.resolve(workspaceDir));
+  assert.equal(seenProgressToken, undefined);
   const progressUpdates = [];
   const callRes = await client.callTool(
     { name: 'FAC_team', arguments: {} },
@@ -402,10 +428,19 @@ test('antigravity-caller-bootstrap resolves workspace via MCP roots/list and str
   );
   assert.equal(callRes.isError, undefined);
   assert.equal(seenWorkspace, path.resolve(workspaceDir));
+  assert.notEqual(seenProgressToken, undefined);
   assert.equal(progressUpdates.length, 1);
+  assert.equal(progressUpdates[0].progress, 1);
   assert.equal(progressUpdates[0].message, 'Still waiting');
+  assert.deepEqual(callRes.content, plain.content);
   const payload = JSON.parse(callRes.content[0].text);
-  assert.equal(payload.events[0].type, 'final');
+  assert.equal(payload.items[0].name, 'lead');
+  assert.equal(payload.items[0].state, 'done');
+
+  const deletion = await bridge.callTool('FAC_team', { action: 'delete', name: 'lead' }, {}, { _meta: { progressToken: 0 } });
+  assert.equal(deletion.isError, undefined);
+  assert.equal(seenProgressToken, 0);
+  assert.match(seenExitRequestId, /^[0-9a-f-]{36}$/);
 });
 
 // ---------------------------------------------------------------------------

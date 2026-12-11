@@ -355,7 +355,7 @@ function beforeAbort(pending, signal) {
   });
 }
 
-async function verifyEndpoint(proxyUrl, { timeoutMs = 1500, expectedPid, expectedPort, injectedProbe } = {}) {
+async function verifyEndpoint(proxyUrl, { timeoutMs = 8000, expectedPid, expectedPort, injectedProbe } = {}) {
   let endpoint;
   try {
     const spec = typeof proxyUrl === 'string' && normalizeProxySpec(proxyUrl);
@@ -369,7 +369,7 @@ async function verifyEndpoint(proxyUrl, { timeoutMs = 1500, expectedPid, expecte
     return { ok: false, host: null, port: null, code: 'invalid-proxy-config', error: error.message };
   }
   const { hostname: host, port } = endpoint;
-  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(Math.ceil(timeoutMs), 2 ** 31 - 1) : 1500;
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(Math.ceil(timeoutMs), 2 ** 31 - 1) : 8000;
   const signal = AbortSignal.timeout(budget);
   let listening = false;
   const unavailable = error => ({ ok: false, host, port, code: 'proxy-unavailable', error, ...(listening ? { listening } : {}) });

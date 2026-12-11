@@ -182,6 +182,24 @@ test('B7 current run ignores legacy named tiers and batch overrides', { timeout:
   assert.deepEqual(overridden.items.map(item => item.timeoutMinutes), [undefined, undefined, undefined]);
 });
 
+test('newAgent checks out exactly the requested commit over an inherited workspace preset', { timeout: 60000 }, async t => {
+  const { service, store, extra, ownerId, workspace } = await runtimeService(t, {
+    presets: { reader: { target: 'codex-cli', worktree: false } },
+  });
+  const cwd = workspace;
+  await gitText(cwd, ['init', '-q']);
+  await gitText(cwd, ['-c', 'user.name=Runtime Fixture', '-c', 'user.email=runtime@example.invalid',
+    'commit', '--allow-empty', '-qm', 'base']);
+  const base = await gitText(cwd, ['rev-parse', 'HEAD']);
+  await gitText(cwd, ['-c', 'user.name=Runtime Fixture', '-c', 'user.email=runtime@example.invalid',
+    'commit', '--allow-empty', '-qm', 'newer head']);
+  const result = await service.newAgent({ name: 'reader', message: 'review previous', worktree: true, baseSha: base }, extra);
+  const reader = store.named(ownerId, result.name);
+  assert.ok(reader.worktreePath);
+  assert.equal(await gitText(reader.worktreePath, ['rev-parse', 'HEAD']), base);
+  assert.notEqual(await gitText(cwd, ['rev-parse', 'HEAD']), base);
+});
+
 test('B6 batch rejects malformed base before writing, then retains a single Git failure and runs the queue tail', { timeout: 60000 }, async t => {
   const { service, store, extra, ownerId, workspace } = await runtimeService(t);
   const { cwd, base } = await repository(workspace);

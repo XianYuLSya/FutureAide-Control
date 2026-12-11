@@ -67,11 +67,11 @@ A finished worker's bound v1 request can schedule up to five fresh native sessio
 | Tool | Use |
 | --- | --- |
 | `FAC_new_T` | (Top-level chats) Create the chat's team folder under a project root (`root`). |
-| `FAC_new_A` | Create a helper and send its first task (`name`, `message`, optional `target`, `model`, `effort` that override the preset); a taken name gets the next number. |
-| `FAC_run` | Continue or resume an existing helper, preempting a running turn (`name`, `message`). |
+| `FAC_new_A` | Create a helper and send its first task (`name`, `message`, optional `target`, `model`, `effort` that override the preset). Pair `worktree:true` with a full `baseSha` to check out a specific commit. A taken name gets the next number. |
+| `FAC_run` | Set `ifIdle:true` for a follow-up that leaves an active turn alone. The default `name`, `message` call preempts a running turn. |
 | `FAC_answer` | Reply to a member’s question. |
 | `FAC_team` | Query (`list`, `inspect`) and manage (`stop`, `delete`, `merge`, `reparent`) team members. |
-| `FAC_ask` | (Managed helpers) Ask the direct parent when blocked. |
+| `FAC_ask` | (Managed helpers) Ask the direct parent for decisions outside the assigned scope. |
 | `FAC_report` | (Managed helpers) Send progress (`final: false`) or final result (`final: true`) to the parent. |
 
 See the [reference](REFERENCE.md) for configuration and arguments. Release history is in the [change log](CHANGELOG.md).

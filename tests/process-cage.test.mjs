@@ -12,6 +12,8 @@
 //      with bit-exact StartTime.ToFileTimeUtc() parity.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { startLoopbackConnectProxy } from './helpers/loopback-connect-proxy.mjs';
 import { tmpdir } from 'node:os';
@@ -36,7 +38,7 @@ import {
   readCodexTurn,
   startCodexTurn,
 } from '../src/codex-cli-runner.mjs';
-import { attachCurrentProcessToJobCage, isProcessAlive, killProcessCage } from '../src/process-cage.mjs';
+import { attachCurrentProcessToJobCage, isProcessAlive, killProcessCage, nativeWorkerPid } from '../src/process-cage.mjs';
 
 const execFileAsync = promisify(execFile);
 const SESSION_ID = '22222222-3333-4444-8555-666666666666';
@@ -105,6 +107,29 @@ after(async () => {
   for (const dir of tempDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
+});
+
+test('Windows worker launcher only proves non-delivery for create and resume failures', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const launcher = () => Object.assign(new EventEmitter(), { stdout: new PassThrough(), kill() {} });
+  for (const code of [2, 3, 0, 1, null]) {
+    const child = launcher();
+    const result = nativeWorkerPid(child);
+    child.emit('exit', code);
+    if (code === 2 || code === 3) {
+      await assert.rejects(result, { code: 'worker-launch-failed', notSent: true, terminal: true });
+    } else {
+      await assert.rejects(result, error => !error.notSent && !error.terminal);
+    }
+  }
+  const timedOut = nativeWorkerPid(launcher());
+  t.mock.timers.runAll();
+  await assert.rejects(timedOut, error => !error.notSent && !error.terminal);
+  const child = launcher();
+  const result = nativeWorkerPid(child);
+  child.stdout.write('LAUNCHED\t42\r\n');
+  child.emit('exit', 2);
+  assert.equal(await result, 42);
 });
 
 test('buildCodexCliArgs shields global futureaide MCP collision and injects reportConfig.env & callerEnv', () => {
